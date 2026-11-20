@@ -122,7 +122,8 @@ function explainSections(md: string): PageData["explain"] {
     const rank = (sec: string) => { const i = ["(README.md)", "(QUICKSTART.md)", "(SITUATIONS.md)"].findIndex((d) => sec.split("\n")[0].includes(d)); return i < 0 ? 9 : i; };
     const para = hit.split(/\n(?=## )/).map((sec, i) => ({ sec, i })).sort((a, b) => rank(a.sec) - rank(b.sec) || a.i - b.i)
       .flatMap(({ sec }) => sec.split("\n").slice(1).join("\n").split(/\n\s*\n/))
-      .filter((p) => !/^\s*(\||    |```)/.test(p) && !/[┌│└├─►◄]/.test(p) && !/\b[\w/.-]+\.(ts|js|py|json)\b/.test(p))
+      // 21 Nov: list items and command lines read as fragments on a card ("- aiw qa env …") – prose paragraphs only
+      .filter((p) => !/^\s*(\||    |```|[-*+]\s|\d+\.\s|`?aiw\s)/.test(p) && !/[┌│└├─►◄]/.test(p) && !/\b[\w/.-]+\.(ts|js|py|json)\b/.test(p))
       .map(plain).find((p) => p.length > 60 && p.length < 700 && e.must.test(p));
     return { title: e.title, text: safe(para ?? e.fallback, 420) };
   });
