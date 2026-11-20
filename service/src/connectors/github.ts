@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readZipTexts } from "../core/zip.js";
 import { httpJson, truncate, sha256, HttpError } from "../core/util.js";
 import { getMeta, setMeta } from "../core/db.js";
 import { getSecret } from "../core/secrets.js";
@@ -44,6 +45,8 @@ export interface GitHubClient {
   prChecks?(repo: string, sha: string): Promise<CiCheck[]>;
   /** What a failing check printed: the failing job step, its command and the log around the error (Actions), or the check's summary. */
   checkFailure?(repo: string, check: CiCheck): Promise<string>;
+  /** The text reports a failing check's CI run uploaded (artifacts: .md / .json / .txt inside their zips), largest first, each cut. */
+  checkReports?(repo: string, check: CiCheck): Promise<{ artifact: string; path: string; text: string }[]>;
   replyToReviewComment?(repo: string, num: number, commentId: number, body: string): Promise<{ url: string }>;
   commentOnPr?(repo: string, num: number, body: string): Promise<{ url: string }>;
   createIssue?(repo: string, i: { title: string; body: string }): Promise<{ number: number; url: string }>;
@@ -99,7 +102,7 @@ const API = process.env.AIW_GITHUB_API ?? "https://api.github.com";
 
 export function tokenFromGhCli(): string | undefined {
   try {
-    return execFileSync("gh", ["auth", "token"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    return execFileSync("gh", ["auth", "token"], { windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
   } catch { return undefined; }
 }
 
@@ -263,6 +266,24 @@ export function createGitHubClient(token?: string): GitHubClient | undefined {
       let text = "";
       try { const res = await fetch(`${API}/repos/${repo}/actions/jobs/${check.jobId}/logs`, { headers, redirect: "follow" }); if (res.ok) text = await res.text(); } catch { /* logs may be expired */ }
       return truncate(describeFailure(text, steps, check.summary), 14_000);
+    },
+    async checkReports(repo, check) {
+      // 20 Nov: a regression replay's log was cut off; its full report was in the run's uploaded "regression-report"
+      if (!check.jobId) return [];
+      const out: { artifact: string; path: string; text: string }[] = [];
+      try {
+        const j = await gh(`/repos/${repo}/actions/jobs/${check.jobId}`);
+        if (!j?.run_id) return [];
+        const list = await gh(`/repos/${repo}/actions/runs/${j.run_id}/artifacts?per_page=30`);
+        for (const a of (list.artifacts ?? []).filter((x: any) => !x.expired && x.size_in_bytes < 30_000_000).slice(0, 5)) {
+          try {
+            const res = await fetch(a.archive_download_url, { headers, redirect: "follow" });
+            if (!res.ok) continue;
+            for (const e of readZipTexts(Buffer.from(await res.arrayBuffer()), /\.(md|json|txt|log)$/i, 400_000)) out.push({ artifact: a.name, path: e.name, text: e.text });
+          } catch { /* next artifact */ }
+        }
+      } catch { /* no run, no artifacts */ }
+      return out.sort((x, y) => (/\.md$/i.test(y.path) ? 1 : 0) - (/\.md$/i.test(x.path) ? 1 : 0)).slice(0, 6);
     },
     async replyToReviewComment(repo, num, commentId, body) {
       const r = await gh(`/repos/${repo}/pulls/${num}/comments/${commentId}/replies`, { method: "POST", body: JSON.stringify({ body }) });

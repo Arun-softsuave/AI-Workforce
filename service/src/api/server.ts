@@ -32,8 +32,18 @@ r("POST", /^\/api\/qa$/, async (_m, b) => {
   return { ok: true, message };
 });
 r("POST", /^\/api\/fix$/, async (_m, b) => {
+  const mode = b.issues ? "issues" : b.ci ? "ci" : "comments";
+  // 20 Nov: `aiw fix KAN-54@nue-backend --ci` made a loose FIX-149 beside the ticket (a duplicate of the ticket's own
+  // job, and its decisions landed on the wrong item). Same route as Teams: the fix is a job on the ticket's own item.
+  if (mode !== "issues") {
+    const { runTool } = await import("../conductor/tools.js");
+    const who = String(b.by ?? approver());
+    const r = await runTool({ tool: "fix_pr", args: { ref: b.ticket ? String(b.ticket) : undefined, text: String(b.pr ?? b.ticket ?? ""), mode } } as any, { who, original: `fix ${mode === "ci" ? "ci" : "comments"} ${b.ticket ?? b.pr ?? ""}` } as any);
+    await tick();
+    return { ok: r.ok, message: r.reply ?? "" };
+  }
   const { startFixFromText } = await import("../engine/prFix.js");
-  const message = await startFixFromText(String(b.pr ?? ""), b.ticket ? String(b.ticket) : undefined, String(b.by ?? approver()), b.issues ? "issues" : b.ci ? "ci" : "comments", "claude-code");
+  const message = await startFixFromText(String(b.pr ?? ""), b.ticket ? String(b.ticket) : undefined, String(b.by ?? approver()), mode, "claude-code");
   await tick();
   return { ok: true, message };
 });

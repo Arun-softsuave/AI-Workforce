@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import YAML from "yaml";
 import type { ProjectConfig } from "../core/config.js";
 import { db } from "../core/db.js";
@@ -132,13 +133,45 @@ const IMPORT_NAMES: Record<string, string> = {
   protobuf: "google.protobuf", "email-validator": "email_validator", "pydantic-settings": "pydantic_settings", "google-cloud-storage": "google.cloud.storage",
 };
 
+/**
+ * Does a requirement's environment marker (`; python_full_version < '3.11.3'`, `; sys_platform == 'win32'`) hold here?
+ * Only python version and platform markers are judged; anything else counts as "applies".
+ */
+export function markerApplies(marker: string | undefined, pythonVersion?: string, platform: string = process.platform): boolean {
+  if (!marker?.trim()) return true;
+  if (/\bor\b/.test(marker)) return true;                                   // keep it simple: only "and" chains are judged
+  const sysPlatform = platform === "win32" ? "win32" : platform;
+  const system = platform === "win32" ? "Windows" : platform === "darwin" ? "Darwin" : "Linux";
+  for (const part of marker.split(/\band\b/)) {
+    const m = /^\s*\(?\s*(python_full_version|python_version|sys_platform|platform_system|os_name)\s*(<=|>=|==|!=|<|>)\s*["']([^"']+)["']\s*\)?\s*$/.exec(part);
+    if (!m) continue;
+    const [, key, op, want] = m;
+    let cmp: number;
+    if (key.startsWith("python")) {
+      if (!pythonVersion) continue;
+      const a = parseVersion(pythonVersion) ?? [], b = parseVersion(want) ?? [];
+      const n = key === "python_version" ? 2 : Math.max(a.length, b.length);
+      cmp = 0;
+      for (let i = 0; i < n && !cmp; i++) cmp = (a[i] ?? 0) - (b[i] ?? 0);
+    } else {
+      const have = key === "sys_platform" ? sysPlatform : key === "platform_system" ? system : platform === "win32" ? "nt" : "posix";
+      cmp = have === want ? 0 : have < want ? -1 : 1;
+      if (op !== "==" && op !== "!=") continue;
+    }
+    const ok = op === "<" ? cmp < 0 : op === "<=" ? cmp <= 0 : op === ">" ? cmp > 0 : op === ">=" ? cmp >= 0 : op === "==" ? cmp === 0 : cmp !== 0;
+    if (!ok) return false;
+  }
+  return true;
+}
+
 /** Top-level Python packages the repository needs (requirements.txt, else pyproject), as distribution names. */
-export function pythonPackages(dir: string, max = 8): string[] {
+export function pythonPackages(dir: string, max = 8, pythonVersion?: string): string[] {
   const names: string[] = [];
   const req = read(dir, "requirements.txt");
   if (req) for (const l of req.split(/\r?\n/)) {
     const t = l.trim();
     if (!t || /^(#|-|git\+|https?:)/.test(t)) continue;
+    if (!markerApplies(t.split(";")[1], pythonVersion)) continue;         // e.g. only for older Pythons
     const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(t);
     if (m) names.push(m[1]);
   }
@@ -146,7 +179,8 @@ export function pythonPackages(dir: string, max = 8): string[] {
   if (!names.length && py) {
     const proj = /\[project\]([\s\S]*?)(?:\n\[|$)/.exec(py)?.[1] ?? "";
     const arr = /^\s*dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(proj)?.[1] ?? "";
-    for (const m of arr.matchAll(/["']\s*([A-Za-z0-9][A-Za-z0-9._-]*)/g)) names.push(m[1]);
+    // each item up to its own closing quote (a marker may hold the other quote: "tomli ; python_version < '3.11'")
+    for (const m of arr.matchAll(/(["'])\s*([A-Za-z0-9][A-Za-z0-9._-]*)(.*?)(?:\1|$)/g)) if (markerApplies(m[3].split(";")[1], pythonVersion)) names.push(m[2]);
     const poetry = /\[tool\.poetry\.dependencies\]([\s\S]*?)(?:\n\[|$)/.exec(py)?.[1] ?? "";
     for (const m of poetry.matchAll(/^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*=/gm)) if (m[1].toLowerCase() !== "python") names.push(m[1]);
   }
@@ -157,12 +191,11 @@ const importName = (dist: string) => IMPORT_NAMES[dist.toLowerCase()] ?? dist.to
 /** One line of Python (no double quotes, safe in cmd.exe and sh): prints MISSING:<names that are not installed or don't import>. */
 const IMPORT_CHECK = "exec('import importlib,importlib.metadata as m,importlib.util as u,sys\\nb=[]\\nfor a in sys.argv[1:]:\\n d,i=a.split(chr(58))\\n try: m.distribution(d)\\n except Exception:\\n  b.append(d); continue\\n try:\\n  if u.find_spec(i): importlib.import_module(i)\\n except Exception: b.append(d)\\nprint(chr(77)+chr(73)+chr(83)+chr(83)+chr(73)+chr(78)+chr(71)+chr(58)+chr(44).join(b))')";
 
-function venvPython(dir: string): { py: string; venv: string } | undefined {
-  for (const v of [".venv", "venv", ".venv-local", "env"]) {
-    const py = path.join(dir, v, win ? "Scripts" : "bin", win ? "python.exe" : "python");
-    if (fs.existsSync(py)) return { py, venv: v };
-  }
-  return undefined;
+/** Every project environment folder that has an interpreter, in the order they are tried (a broken one is skipped). */
+function venvPythons(dir: string): { py: string; venv: string }[] {
+  return [".venv", "venv", ".venv-local", "env"]
+    .map((v) => ({ py: path.join(dir, v, win ? "Scripts" : "bin", win ? "python.exe" : "python"), venv: v }))
+    .filter((c) => fs.existsSync(c.py));
 }
 
 function pythonSetupFix(dir: string): string {
@@ -184,6 +217,29 @@ export function envNames(dir: string, file: string): string[] | undefined {
   const text = read(dir, file);
   if (text === undefined) return undefined;
   return text.split(/\r?\n/).map((l) => /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l)?.[1]).filter((x): x is string => !!x);
+}
+
+/**
+ * Of the given setting NAMES, those the code gives a default value: pydantic / dataclass fields (`NAME: int = 30`),
+ * `os.getenv("NAME", x)` / `os.environ.get("NAME", x)`, and `process.env.NAME ?? x` / `|| x`. Searches the tracked
+ * files with git grep (names only – no value is read).
+ */
+export function settingsWithDefaults(dir: string, names: string[]): Set<string> {
+  const out = new Set<string>();
+  const safe = names.filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+  for (let i = 0; i < safe.length; i += 40) {
+    const batch = safe.slice(i, i + 40);
+    const alt = batch.join("|");
+    const pattern = [
+      `^\\s*(${alt})\\s*:[^=]*=`,                                              // NAME: type = default
+      `(getenv|environ\\.get)\\(\\s*['"](${alt})['"]\\s*,`,                     // os.getenv("NAME", default)
+      `process\\.env(\\.(${alt})|\\[['"](${alt})['"]\\])\\s*(\\?\\?|\\|\\|)`,  // process.env.NAME ?? default
+    ].join("|");
+    const r = spawnSync("git", ["grep", "-h", "-o", "-I", "-E", pattern, "--", "*.py", "*.ts", "*.tsx", "*.js", "*.mjs", "*.cjs"],
+      { cwd: dir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    for (const line of (r.stdout ?? "").split(/\r?\n/)) for (const n of batch) if (new RegExp(`(^|[^A-Za-z0-9_])${n}([^A-Za-z0-9_]|$)`).test(line)) out.add(n);
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ services (docker-compose)
@@ -275,14 +331,27 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
   // ---- Python
   let python: string | undefined;
   if (isPy) {
-    const venv = venvPython(repo);
+    const venvs = venvPythons(repo);
     const req = requiredPython(repo);
-    const candidates = venv ? [venv.py] : [win ? "python" : "python3", "python"];
+    // the first environment that STARTS is used (e.g. .venv-local when .venv was made on another computer)
+    let venv: { py: string; venv: string } | undefined;
+    const broken: string[] = [];
     let version: string | undefined;
-    for (const c of candidates) {
+    const tryPython = async (c: string) => {
       const r = await exec(`${q(c)} --version`, repo, 30_000).catch(() => ({ code: 1, output: "" }));
-      if (r.code === 0 && /Python\s+\d/i.test(r.output)) { python = c; version = /Python\s+([\d.]+)/i.exec(r.output)![1]; break; }
+      return r.code === 0 && /Python\s+\d/i.test(r.output) ? /Python\s+([\d.]+)/i.exec(r.output)![1] : undefined;
+    };
+    for (const c of venvs) {
+      version = await tryPython(c.py);
+      if (version) { python = c.py; venv = c; break; }
+      broken.push(c.venv);
     }
+    if (!python && venvs.length) venv = venvs[0];                          // all broken: report the first one
+    if (!venvs.length) for (const c of [win ? "python" : "python3", "python"]) {
+      version = await tryPython(c);
+      if (version) { python = c; break; }
+    }
+    if (python && broken.length) checks.push({ name: "Other Python environment", ok: true, warn: true, detail: `${broken.join(", ")} does not start here, so ${venv!.venv} is used`, fix: `Optional: ${pythonSetupFix(repo)}` });
     if (!python) {
       checks.push(venv ? { name: "Python version", ok: false, detail: `The project's Python (${venv.venv}) does not start.`, fix: `Remove ${venv.venv} and set it up again: ${pythonSetupFix(repo)}` }
         : { name: "Python version", ok: false, detail: "Python is not installed (or not on PATH).", fix: `Install Python${req ? ` ${req.spec}` : ""}.` });
@@ -292,7 +361,7 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
         : { name: "Python version", ok: true, detail: `Python ${version}${req ? ` (${req.from} asks for ${req.spec})` : ""}.` });
     }
     // packages: installed and importable
-    const pkgs = pythonPackages(repo);
+    const pkgs = pythonPackages(repo, 8, version);
     let missing: string[] | undefined;
     if (python && pkgs.length) {
       const r = await exec(`${q(python)} -c "${IMPORT_CHECK}" ${pkgs.map((d) => `${d}:${importName(d)}`).join(" ")}`, repo, 120_000).catch(() => ({ code: 1, output: "" }));
@@ -341,9 +410,13 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
     const need = envNames(repo, example) ?? [];
     if (!has(repo, ".env") && !has(repo, ".env.local")) checks.push({ name: ".env", ok: false, detail: "No .env file.", fix: `Copy ${example} to .env and fill in the values.` });
     else {
-      const missing = need.filter((k) => !present.has(k));
-      checks.push(missing.length ? { name: ".env", ok: false, detail: `Missing in .env: ${missing.slice(0, 6).join(", ")}${missing.length > 6 ? ` (+${missing.length - 6} more)` : ""}.`, fix: `Add ${missing.length === 1 ? "it" : "them"} to .env (see ${example}).` }
-        : { name: ".env", ok: true, detail: `All ${need.length} settings from ${example} are set.` });
+      const absent = need.filter((k) => !present.has(k));
+      const defaulted = settingsWithDefaults(repo, absent);
+      const missing = absent.filter((k) => !defaulted.has(k));
+      const note = defaulted.size ? ` ${defaulted.size} other${defaulted.size > 1 ? "s" : ""} not in .env use the default in the code.` : "";
+      // reported, never a stop: whether a setting is really needed shows in the tests themselves
+      checks.push(missing.length ? { name: ".env", ok: true, warn: true, detail: `Not in .env and no default found in the code: ${missing.slice(0, 6).join(", ")}${missing.length > 6 ? ` (+${missing.length - 6} more)` : ""}.${note}`, fix: `If the app needs ${missing.length === 1 ? "it" : "them"}, add ${missing.length === 1 ? "it" : "them"} to .env (see ${example}).` }
+        : { name: ".env", ok: true, detail: `All ${need.length} settings from ${example} are set${defaulted.size ? ` or have a default in the code (${defaulted.size})` : ""}.` });
     }
   } else if (has(repo, ".env")) checks.push({ name: ".env", ok: true, detail: ".env found (no example file to compare with)." });
 

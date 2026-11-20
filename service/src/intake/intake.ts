@@ -119,8 +119,18 @@ async function handleEvent(project: ProjectConfig, e: GateEvent, prev: Snapshot 
     }
     case "ready_for_qa": return createTask({ ...base, kind: "ready_for_qa", role: "qa-engineer" });
     case "epic_created": return createTask({ ...base, kind: "epic_created", role: "business-analyst" });
+    case "status_changed": {
+      // the dashboard shows each ticket's Jira status – keep it current
+      for (const t of activeTasksForIssue(i.id)) mergeData(t.id, { ticket: { ...(t.data.ticket ?? {}), status: i.status } });
+      return undefined;
+    }
     case "unassigned": case "closed": {
       for (const t of activeTasksForIssue(i.id)) {
+        // never started: nothing to pause – it simply leaves your list
+        if (t.state === "AWAITING_START" && !t.data.userStarted) {
+          transition(t.id, "CANCELLED", e.type === "closed" ? "done in Jira before it was started" : "reassigned in Jira before it was started");
+          continue;
+        }
         // engine v2: a raised PR is looked after until it is merged or closed – the ticket moving on does not cancel it
         if (engineVersion() === "v2" && AFTER_PR.includes(t.state)) continue;
         // C8: paused (never thrown away) – you decide: carry on, or cancel and clean up
@@ -229,10 +239,29 @@ export async function pollJira(): Promise<{ items: number; tasks: Task[] }> {
     count += items.length;
     createdAll.push(...(await processItems(p, items, me)));
     setCursor(cursor, started);                      // advance only after events are stored
+    // Every open ticket assigned to you shows on the dashboard, in whatever Jira status, however long since it last
+    // changed – the query above only sees recent changes. They wait for your Start (workflow.startTickets).
+    if (fullSyncDue(p.id)) {
+      const all = await jira.search(fullSyncJql(p.jira!.keys, p.jira!.jqlExtra), 200);
+      count += all.length;
+      createdAll.push(...(await processItems(p, all, me)));
+      setMeta(`jira.fullSync.${p.id}`, started);
+    }
   }
   await handleBurst(createdAll);
   await checkDeletedIssues();
   return { items: count, tasks: createdAll };
+}
+
+/** Full sync of the tickets assigned to you: at start and then every 10 minutes. */
+const FULL_SYNC_MS = 10 * 60_000;
+function fullSyncDue(projectId: string): boolean {
+  const last = getMeta(`jira.fullSync.${projectId}`);
+  return !last || Date.now() - new Date(last).getTime() >= FULL_SYNC_MS;
+}
+/** Every not-done ticket assigned to you in the project's Jira keys. Exported for unit tests. */
+export function fullSyncJql(keys: string[], extra?: string): string {
+  return `project in (${keys.join(",")}) AND assignee = currentUser() AND statusCategory != Done${extra ? ` AND (${extra})` : ""} ORDER BY updated DESC`;
 }
 
 /** Sprint start: many tickets at once -> one batched message, user chooses. */
@@ -243,8 +272,8 @@ async function handleBurst(created: Task[]): Promise<void> {
   for (const t of fresh) mergeData(t.id, { burst: true });
   await notify({
     kind: "burst", dedupeKey: fresh.map((t) => t.id).join(","),
-    title: `${fresh.length} new tasks arrived at once`,
-    body: `${fresh.map((t) => `• ${t.source_ref} ${t.title}`).join("\n").slice(0, 1500)}\n\nReply "start all" or "start <task>" in the Teams bot chat, or run "aiw start all" / "aiw start <task>" in Claude Code.`,
+    title: `${fresh.length} tickets assigned to you are waiting for your start`,
+    body: `${fresh.map((t) => `• ${t.source_ref} ${t.title}${t.data.ticket?.status ? ` (${t.data.ticket.status})` : ""}`).join("\n").slice(0, 1500)}\n\nNothing starts by itself. Say "start <ticket>" (or "start all") here, or press Start on the dashboard.`,
   });
 }
 

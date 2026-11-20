@@ -169,9 +169,9 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powersh
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($xml))`;
       execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { windowsHide: true, timeout: 15_000 }, done);
     } else if (process.platform === "darwin") {
-      execFile("osascript", ["-e", `display notification ${JSON.stringify(b)} with title ${JSON.stringify(t)}`], { timeout: 15_000 }, done);
+      execFile("osascript", ["-e", `display notification ${JSON.stringify(b)} with title ${JSON.stringify(t)}`], { windowsHide: true, timeout: 15_000 }, done);
     } else {
-      execFile("notify-send", [t, b], { timeout: 15_000 }, done);
+      execFile("notify-send", [t, b], { windowsHide: true, timeout: 15_000 }, done);
     }
   });
 }

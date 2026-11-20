@@ -201,7 +201,7 @@ test("sprint-start burst is batched into one decision", async () => {
   issues = ["PAY-201", "PAY-202", "PAY-203", "PAY-204"].map((k) => issue(k));
   const r = await pollJira();
   assert.equal(r.tasks.length, 4);
-  assert.ok(inbox().some((i) => i.kind === "burst" && i.title.includes("4 new tasks")));
+  assert.ok(inbox().some((i) => i.kind === "burst" && i.title.includes("4 tickets assigned to you")));
   await tick();
   assert.ok(["PAY-201", "PAY-202", "PAY-203", "PAY-204"].every((k) => getTask(k)!.state === "AWAITING_START"));
   assert.equal(startAwaiting("PAY-201"), 1);

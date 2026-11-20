@@ -23,7 +23,7 @@ export const PROVIDER_LABEL: Record<HealthProvider, string> = { jira: "Jira", gi
 export interface HealthRow { provider: string; state: HealthState; since: string; last_ok: string | null; last_alert: string | null; detail: string | null }
 
 /** Job types that work on a pull request (all need GitHub). */
-const GITHUB_JOBS: readonly JobType[] = ["ci_fix", "comment_fix", "review", "qa", "rebase", "close", "adopt", "audit", "ci_watch"];
+const GITHUB_JOBS: readonly JobType[] = ["ci_fix", "comment_fix", "review", "qa", "rebase", "close", "adopt", "audit", "ci_watch", "screenshots"];
 /** Job types that never call the model. */
 const NO_MODEL_JOBS: readonly JobType[] = ["ci_watch", "close"];
 /** Recipe steps that call a connector directly. */

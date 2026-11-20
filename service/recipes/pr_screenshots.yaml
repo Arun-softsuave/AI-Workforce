@@ -1,0 +1,5 @@
+name: pr_screenshots
+title: Screenshots for an open frontend PR (20 Nov) – taken in the live local app with the plugin's test account and put in the PR description; nothing is pushed to the PR's branch
+job: screenshots
+steps:
+  - pr_screenshots        # the PR's head in its own folder, the whole PR's change, the pictures on the screenshot branch and in the description

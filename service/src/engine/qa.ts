@@ -17,7 +17,7 @@ import { createTask, getTask, listTasks, mergeData, transition, updateTask, type
 import { ticketBlock, environmentFailure, costText, type StepCtx, type StepResult } from "./steps.js";
 import { resolvePrTargets } from "./targets.js";
 import { webApp, withBuiltApp, writeAppConfig } from "./screenshots.js";
-import { profileTestCommand, suiteEnvironment, testsNeedDatabase, liveStackFor, backendOf, LIVE_INSTRUCTIONS, withResults, testRunPassed } from "./localStack.js";
+import { profileTestCommand, suiteEnvironment, testsNeedDatabase, liveStackFor, backendOf, LIVE_INSTRUCTIONS, withResults, testRunPassed, withTestDbLock, testDbLockKey } from "./localStack.js";
 import { ensureProfile, profileOf } from "./testProfile.js";
 
 /**
@@ -143,12 +143,12 @@ export const QA_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
         try {
           const full = files.length ? (ctx.project.qa?.testCommand ? `${cmd} ${files.join(" ")}` : profileTestCommand(ctx.project, files) ?? `${cmd} ${files.join(" ")}`) : cmd;
           const res = withResults(full);                                 // exact counts (a coverage minimum is not a test failure)
-          const raw = await G.runCommand(res.cmd, wt, 25 * 60_000, te.env);
+          const raw = await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, 25 * 60_000, te.env));
           const counts = res.read();
           const t = { ...raw, code: testRunPassed(raw, counts) ? 0 : raw.code || 1, output: counts ? `${raw.output}\n[results: ${counts.tests} tests, ${counts.failures} failed, ${counts.errors} errors]` : raw.output };
           const envFail = t.code !== 0 ? environmentFailure(t.output) : undefined;
           let rerun: { code: number; output: string } | undefined;
-          if (t.code !== 0 && !envFail) rerun = await G.runCommand(full, wt, 25 * 60_000, te.env);
+          if (t.code !== 0 && !envFail) rerun = await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(full, wt, 25 * 60_000, te.env));
           runs.unit = { ran: !envFail, command: full.replace(/"[^"]*python(\.exe)?"/i, "python"), scoped: files.length > 0, database: te.where || undefined, code: t.code,
             output: truncate(t.code === 0 ? t.output.split(/\r?\n/).slice(-15).join("\n") : failingSection(t.output), 8000),
             environment: envFail, rerunCode: rerun?.code, rerunOutput: rerun && rerun.code !== 0 ? truncate(failingSection(rerun.output), 3000) : undefined };

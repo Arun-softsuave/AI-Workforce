@@ -103,6 +103,8 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     }
     if (it?.worktree) updateTask(ctx.task.id, { worktree: null });
     endCiWatch(ctx.task.id);
+    // the plugin's own screenshot branch (pr-screenshots/<ticket>) goes with the merged PR
+    if (it) { const { removeScreenshotBranch } = await import("../screenshots.js"); await removeScreenshotBranch(it as any, ctx.project); }
     return { status: "ok", note: wt ? "folder removed" : "no folder" };
   },
 

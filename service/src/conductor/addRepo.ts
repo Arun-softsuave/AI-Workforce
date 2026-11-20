@@ -13,7 +13,7 @@ import { logger } from "../core/log.js";
  */
 export interface AddRepoArgs { name?: string; github?: string; path?: string; group?: string }
 
-let cloneFn = (url: string, dir: string): void => { execFileSync("git", ["clone", "--quiet", url, dir], { stdio: "ignore", timeout: 15 * 60_000 }); };
+let cloneFn = (url: string, dir: string): void => { execFileSync("git", ["clone", "--quiet", url, dir], { windowsHide: true, stdio: "ignore", timeout: 15 * 60_000 }); };
 export function setRepoCloner(f: typeof cloneFn): void { cloneFn = f; }
 
 export async function addRepo(a: AddRepoArgs, who: string, opts: { background?: boolean } = {}): Promise<{ ok: boolean; reply: string }> {

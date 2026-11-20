@@ -10,10 +10,18 @@ process.env.AIW_SECRETS = "memory";
 process.env.AIW_DISABLE_DESKTOP = "1";
 process.env.AIW_BROWSER ??= "no-browser-in-tests";        // the ticket report is saved as HTML, no PDF printing
 process.env.AIW_DISABLE_FILE_SHARE = "1";
+process.env.AIW_NO_TOOL_INSTALL = "1";                     // tests never download tools (uv)
 process.env.AIW_NO_DOCKER = "1";                           // tests never start Docker
 process.env.AIW_PLAYBOOKS = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..", "playbooks");
 
 export const testHome = home;
+
+// The flow tests drive a ticket from Jira to a PR on their own, as before 19 Nov: tickets start by themselves (size L asks).
+// The default – every ticket waits for your Start – has its own tests (start-gate.test.ts), which switch it back on.
+{
+  const { DEFAULT_SETTINGS } = await import("../core/config.js");
+  DEFAULT_SETTINGS.workflow.startTickets = "large";
+}
 
 export function sh(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();

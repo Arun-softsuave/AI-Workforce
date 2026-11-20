@@ -6,7 +6,7 @@ import { listConnections } from "../connectors/registry.js";
 import { getTask, listTasks, stepsFor, partsOf, type Task } from "../engine/tasks.js";
 import { latestApproval } from "../approvals/approvals.js";
 import { inbox } from "../notify/router.js";
-import { isPaused } from "../engine/engine.js";
+import { isPaused, buildsTogether } from "../engine/engine.js";
 import { costReport } from "../engine/budget.js";
 import { getPlaybook } from "../engine/playbooks.js";
 import { costText } from "../engine/steps.js";
@@ -129,8 +129,8 @@ export function statusText(ref: string): string | undefined {
   const blocks = [`📌 **${t.source_ref ?? t.id}** – ${t.title ?? ""}`, lines.join("\n")];
   // a ticket across repositories: one line per repository
   const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
-  if (parts.length) blocks.push(`📦 **Repositories** (${t.data.order === "parallel" ? "built at the same time" : "built in order"})\n${parts.map((p) => `- ${p.project_id}: ${taskNow(p).now}${p.branch ? ` (branch ${p.branch})` : ""}`).join("\n")}`);
-  else if (t.playbook === "dev-lead" && t.data.targets?.length) blocks.push(`📦 **Repositories:** ${t.data.targets.join(t.data.order === "parallel" ? " + " : " → ")}`);
+  if (parts.length) blocks.push(`📦 **Repositories** (${buildsTogether(t) ? "built at the same time" : "built in order"})\n${parts.map((p) => `- ${p.project_id}: ${taskNow(p).now}${p.branch ? ` (branch ${p.branch})` : ""}`).join("\n")}`);
+  else if (t.playbook === "dev-lead" && t.data.targets?.length) blocks.push(`📦 **Repositories:** ${t.data.targets.join(buildsTogether(t) ? " + " : " → ")}`);
   // a child of an epic / sprint / batch: its wave and the merge order (W7 / W8)
   const scope = scopeLine(t.id);
   if (scope) blocks.push(`🧭 ${scope}`);
@@ -235,7 +235,7 @@ export async function explainItem(ref: string): Promise<{ ok: boolean; text: str
   const r = await toolExplain({ ref: t.id }, { who: "cli", original: "" });
   const lines = [r.reply ?? ""];
   try { const D = await import("../policy/directives.js"); const rules = D.describeInForce(t); if (rules) lines.push(`Rules in force: ${rules}`); } catch { /* no rules */ }
-  if (t.data.stuck) lines.push(`Stuck: ${t.data.stuck.failed} (tried ${t.data.stuck.tried}).`);
+  if (t.data.stuck && ["PAUSED", "FAILED"].includes(t.state)) lines.push(`Stuck: ${t.data.stuck.failed} (tried ${t.data.stuck.tried}).`);
   if (t.data.blockedBy) lines.push(`Waiting for: ${(t.data.blockedBy.connectors ?? []).join(", ")} to reconnect.`);
   if (t.data.takenOver && !t.data.handedBack) lines.push("You took it over – nothing runs until you hand it back.");
   // why it is held (blocked / waiting): the error, the items it waits on, the code drift of a fix

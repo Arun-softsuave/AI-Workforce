@@ -10,7 +10,7 @@ import { testNotion, testFigma, NOTION_MCP } from "./docs.js";
 import { forgetMcpLogin } from "./mcpOAuth.js";
 import { teamsPersonal, NOTES_CHAT, AIW_PREFIX } from "./teamsPersonal.js";
 
-const TEAMS_HELP_SHORT = 'Reply here with "aiw help" to see commands, e.g. "aiw inbox" or "aiw approve KAN-42@nue-backend".';
+const TEAMS_HELP_SHORT = 'Reply here with "aiw help" to see commands, e.g. "aiw inbox" or "aiw approve KAN-42@backend".';
 import type { ConnectionTest } from "./types.js";
 import { publish } from "../live/bus.js";
 import { loadSettings, type Settings } from "../core/config.js";

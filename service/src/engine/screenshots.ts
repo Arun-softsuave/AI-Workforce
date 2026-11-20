@@ -1,17 +1,20 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import type { ProjectConfig } from "../core/config.js";
+import { getProject, type ProjectConfig } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate } from "../core/util.js";
-import { audit } from "../core/db.js";
+import { audit, db } from "../core/db.js";
 import * as G from "../git/git.js";
 import { untrusted } from "../agents/runner.js";
 import { shareInTeams } from "../notify/files.js";
-import { jiraKey, getTask, partsOf, type Task } from "./tasks.js";
-import { liveStackFor, LIVE_INSTRUCTIONS } from "./localStack.js";
+import { jiraKey, getTask, partsOf, mergeData, listTasks, type Task } from "./tasks.js";
+import { logger } from "../core/log.js";
+import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS } from "./localStack.js";
+import { notify } from "../notify/router.js";
+import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
-import type { StepCtx } from "./steps.js";
+import type { StepCtx, StepResult } from "./steps.js";
 
 /**
  * PR screenshots of a frontend change, without a test account or a backend: the app runs from the task's folder and
@@ -101,7 +104,7 @@ export default defineConfig({
   retries: 0,
   reporter: ${reporter},
   outputDir: "results",
-  use: { baseURL: "http://localhost:${port}" },
+  use: { baseURL: "http://localhost:${port}", screenshot: "only-on-failure" },
   webServer: { command: ${JSON.stringify(start.replace("{port}", String(port)))}, url: "http://localhost:${port}", cwd: "..", reuseExistingServer: false, timeout: 300_000 },
 });
 `;
@@ -141,7 +144,8 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
   if (!app || !wt || !fs.existsSync(wt)) return undefined;
   const head = G.headSha(wt);
   const prev: Screenshots | undefined = ctx.task.data.screenshots;
-  if (prev?.taken && prev.head === head) return prev;                    // nothing changed since the last capture
+  // nothing changed since the last capture – unless those were taken without the live login (it may be there now)
+  if (prev?.taken && prev.head === head && !liveLoginProblem(ctx.project, prev)) return prev;
   const done = (s: Omit<Screenshots, "at" | "head">): Screenshots => {
     const full = { ...s, head, at: new Date().toISOString() };
     ctx.save({ screenshots: full });
@@ -151,7 +155,7 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
   // a real local backend with the demo login when possible (the app often cannot even start on fake answers alone)
   const lead = ctx.task.data.leadId ? getTask(ctx.task.data.leadId) : undefined;
   const backendPart = lead ? partsOf(lead.id).find((p) => p.id !== ctx.task.id && p.worktree && fs.existsSync(p.worktree)) : undefined;
-  const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendPart ? G.headSha(backendPart.worktree!) : undefined);
+  const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendPart ? G.headSha(backendPart.worktree!) : undefined, false);   // the report step asks (the PR waits for its screenshots)
   try {
     const res = await withBuiltApp(ctx.project, `${ctx.task.id}-shots`, head, (a) => shootIn(ctx, a.dir, a.port, done, "env" in live ? live : undefined), "env" in live ? live.env : {});
     if (res.ok) { if ("reason" in live) res.value.problems.push(`not tested in the live local app – ${live.reason} (fake API answers were used)`); return res.value; }
@@ -184,7 +188,15 @@ export async function withBuiltApp<T>(project: ProjectConfig, id: string, head: 
     ensureDir(box);
     G.git(repo, ["worktree", "add", "--detach", dir, head]);
     made = true;
-    fs.symlinkSync(path.join(repo, "node_modules"), path.join(dir, "node_modules"), "junction");
+    // its OWN packages, installed from the lockfile (the package cache makes it ~1 minute): a link to the repository's
+    // node_modules makes some frameworks load two copies of themselves – 19 Nov: Next.js crashed every page with
+    // "invariant expected layout router to be mounted". A link stays the fallback when installing is impossible.
+    const install = installCommand(dir);
+    const inst = install ? await G.runCommand(install, dir, 15 * 60_000, env) : { code: 1, output: "no lockfile" };
+    if (inst.code !== 0) {
+      logger.warn("screenshots: own install failed – linking the repository's packages", { project: project.id, error: truncate(inst.output, 300) });
+      fs.symlinkSync(path.join(repo, "node_modules"), path.join(dir, "node_modules"), "junction");
+    }
     copyEnvFiles(repo, dir);
     ensureDir(path.join(dir, OUT));
     // build once (minutes); every run then only starts the built app (seconds)
@@ -207,14 +219,23 @@ export async function withBuiltApp<T>(project: ProjectConfig, id: string, head: 
   }
 }
 
+/** The clean install for a copy of the app, from its lockfile (one rule for the whole plugin: git.jsInstallCommand). */
+export const installCommand = (dir: string): string | undefined => G.jsInstallCommand(dir);
+
 /** Write a temporary Playwright config for a built app (removed with the throw-away copy). */
 export function writeAppConfig(a: BuiltApp, testMatch: string, reporter = `"line"`): string {
   fs.writeFileSync(path.join(a.dir, CONFIG), configText(a.port, a.start, testMatch, reporter));
   return `npx playwright test -c ${CONFIG}`;
 }
 
-async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit<Screenshots, "at" | "head">) => Screenshots, live?: { env: Record<string, string>; note: string }): Promise<Screenshots> {
+async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit<Screenshots, "at" | "head">) => Screenshots, live?: { env: Record<string, string>; note: string; log?: () => string; renew?: () => Promise<void> }): Promise<Screenshots> {
   {
+    // 20 Nov: a capture failed with only "No PNGs exist" as the reason – the real cause (a crashed page, a 500 from the
+    // backend) was in outputs nobody kept. Every run's output, the backend's errors during it and Playwright's picture
+    // of the page at the failure are kept, and the reason quotes them.
+    const runsDir = ensureDir(path.join(paths.projectDir(ctx.project.id), "reports", jiraKey(ctx.task) || ctx.task.source_ref || ctx.task.id, "screenshot-runs"));
+    for (const f of fs.readdirSync(runsDir)) fs.rmSync(path.join(runsDir, f), { force: true, recursive: true });
+    let evidence = "";
     const app = webApp(ctx.project)!;
     fs.writeFileSync(path.join(shots, CONFIG), configText(port, app.start));
     const d = ctx.task.data;
@@ -234,9 +255,19 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
     const listPngs = () => (fs.existsSync(path.join(shots, OUT)) ? fs.readdirSync(path.join(shots, OUT)).filter((f) => f.endsWith(".png")) : []);
     for (let round = 1; round <= 3; round++) {
       for (const f of listPngs()) fs.rmSync(path.join(shots, OUT, f), { force: true });
+      fs.rmSync(path.join(shots, ".aiw-shots", "results"), { recursive: true, force: true });
+      // a fresh sign-in for every browser run – no refresh token is ever used twice (20 Nov: 401 on every call)
+      if (round > 1) await live?.renew?.();
+      const logFrom = live?.log?.().length ?? 0;
       const run = await G.runCommand(CAPTURE_COMMAND, shots, 12 * 60_000, live?.env ?? {});
       const got = listPngs();
-      const output = truncate(capturedLines(run.output), 6000);
+      const all = live?.log?.() ?? "";
+      const backend = backendErrors(all.length >= logFrom ? all.slice(logFrom) : all.slice(-20_000));   // the kept log may have been trimmed
+      const failurePics = keepFailurePictures(path.join(shots, ".aiw-shots", "results"), runsDir, round);
+      try { fs.writeFileSync(path.join(runsDir, `run-${round}.log`), `exit code ${run.code}\n\n${run.output}${backend.length ? `\n\n--- backend errors during the run ---\n${backend.join("\n")}` : ""}`); } catch { /* best effort */ }
+      evidence = [captureEvidence(run.output), ...backend.slice(-2).map((b) => `backend: ${b}`)].filter(Boolean).join(" · ");
+      if (failurePics.length) evidence += ` · picture of the page at the failure: ${failurePics[0]}`;
+      const output = truncate(`${capturedLines(run.output)}${backend.length ? `\n\n## The backend's errors during this run\n${backend.join("\n")}` : ""}`, 6000);
       const check = got.length ? `\n\n## Pictures taken\n${got.map((f) => `- ${OUT}/${f}`).join("\n")}\nOpen EVERY picture with Read and check it shows the changed UI (not a blank page, a spinner, a sign-in page or an error screen like "Something went wrong").` : "";
       const last = round === 3 || (run.code === 0 && got.length > 0);
       r = await ctx.agent("screenshotter", `${base}\n\n## Run ${round} of the capture – exit code ${run.code}\n${untrusted("playwright-output", output)}${check}\n\n${
@@ -254,8 +285,19 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
     const at = (f?: string) => (f && pngs.includes(path.basename(f)) ? path.join(keep, path.basename(f)) : undefined);
     const pages: Shot[] = (r.data.pages ?? []).map((p: any) => ({ name: p.name, route: p.route, state: p.state, desktop: p.ok !== false ? at(p.desktop) : undefined, mobile: p.ok !== false ? at(p.mobile) : undefined, note: p.note || undefined }))
       .filter((p: Shot) => p.desktop || p.mobile);
-    // pictures the agent did not report still count
+    // pictures the agent did not report still count – but never one it checked and REJECTED (20 Nov: two pictures of
+    // error screens were marked bad by the agent, re-added here, and the capture counted as "taken")
+    const rejected = new Set<string>();
+    for (const p of (r.data.pages ?? []) as any[]) {
+      if (p?.ok !== false) continue;
+      for (const f of [p.desktop, p.mobile]) if (f) rejected.add(path.basename(String(f)));
+      if (p.name) for (const k of ["desktop", "mobile"]) rejected.add(`${p.name}-${k}.png`);
+    }
+    // the agent said, in its problems, that the pictures do not show the change: none of them count
+    const allBad = (r.data.problems ?? []).some((x: string) => /(do(es)?n['’]?t|do(es)? not|never|neither|none of them)\s+(show|render|display)[^.]{0,80}(change|changed|new|feature|ui)|error (state|screen)s? (instead|not)/i.test(String(x)));
+    if (allBad) { for (const f of pngs) rejected.add(f); pages.splice(0); }
     for (const f of pngs) {
+      if (rejected.has(f)) continue;
       if (pages.some((p) => p.desktop?.endsWith(f) || p.mobile?.endsWith(f))) continue;
       const m = /^(.+)-(desktop|mobile)\.png$/.exec(f);
       const name = m?.[1] ?? f.replace(/\.png$/, "");
@@ -265,8 +307,60 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
     }
     const problems: string[] = (r.data.problems ?? []).filter(Boolean);
     const shared = pages.length ? await shareInTeams(`${key} screenshots`, pngs.map((f) => ({ local: path.join(keep, f), name: f }))) : undefined;
-    return done({ taken: pages.length > 0, reason: pages.length ? undefined : problems[0] ?? "no page could be captured", pages, problems: pages.length ? problems : problems.slice(1), dir: keep, shareUrl: shared?.url });
+    const reason = pages.length ? undefined : truncate(`${problems[0] ?? "no page could be captured"}${evidence ? ` – evidence from the last run: ${evidence}` : ""} (all runs: ${runsDir})`, 900);
+    return done({ taken: pages.length > 0, reason, pages, problems: pages.length ? problems : problems.slice(1), dir: keep, shareUrl: shared?.url });
   }
+}
+
+/** The first concrete causes in a capture run's output: a browser error, the failed expectation and its locator, a server that did not start. */
+export function captureEvidence(out: string): string {
+  const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const picks: string[] = [];
+  const add = (l?: string) => { if (l && !picks.includes(l) && picks.length < 4) picks.push(truncate(l, 220)); };
+  add(lines.find((l) => /^PAGEERROR\b/.test(l)));
+  add(lines.find((l) => /Timed out waiting .*webServer|webServer.*(exited|error)|Error: Process from config\.webServer/i.test(l)));
+  const err = lines.findIndex((l) => /^Error: /.test(l));
+  if (err >= 0) { add(lines[err]); add(lines.slice(err + 1, err + 6).find((l) => /^Locator: /.test(l))); }
+  add(lines.find((l) => /\b(5\d\d|INTERNAL_ERROR)\b/.test(l) && /(status|HTTP|INTERNAL_ERROR|api)/i.test(l)));
+  add(lines.find((l) => /^UNSTUBBED\b/.test(l)));
+  return picks.join(" · ");
+}
+
+/**
+ * Error lines from a backend's log: each traceback's exception WITH where it happened (the last two code frames –
+ * 20 Nov: only "AttributeError: 'AsyncOpenAI' object has no attribute 'decisions'" was kept, not the file and line),
+ * and ERROR / CRITICAL log lines. Last 6.
+ */
+export function backendErrors(log: string): string[] {
+  const out: string[] = [];
+  let frames: string[] = [];
+  for (const raw of log.split(/\r?\n/)) {
+    const l = raw.trim();
+    if (/^Traceback \(most recent call last\)/.test(l)) { frames = []; continue; }
+    const fr = /^File "([^"]+)", line (\d+), in (\S+)/.exec(l);
+    if (fr) { frames.push(`${fr[1].replace(/\\/g, "/").replace(/^.*?\/((?:app|src|lib|tests?)\/)/, "$1")}:${fr[2]} (${fr[3]})`); continue; }
+    if (/^[\w.]+(Error|Exception|Exit|Interrupt|Failure)\b:?/.test(l) && !/^Traceback/.test(l)) {
+      const where = frames.filter((f) => !/site-packages|dist-packages|\/lib\/python/i.test(f)).slice(-2);
+      out.push(truncate(`${l}${where.length ? ` – at ${where.join(" ← ")}` : ""}`, 400));
+      frames = [];
+    // a log LEVEL, upper case (20 Nov: "error=$3" in a SQL statement was taken for an error)
+    } else if (/(^|\s|\[)(ERROR|CRITICAL)(\]|:|\s)/.test(l) || /level=error|"level":\s*"error"|\[error\s*\]/i.test(l)) out.push(truncate(l, 300));
+  }
+  return [...new Set(out)].slice(-6);
+}
+
+/** Playwright's own pictures of the page at a failure (screenshot: only-on-failure), kept as run-<n>-failure-<i>.png. */
+function keepFailurePictures(results: string, into: string, round: number): string[] {
+  const found: string[] = [];
+  const walk = (d: string, depth: number) => {
+    if (depth > 4 || !fs.existsSync(d)) return;
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name), depth + 1);
+      else if (/\.png$/i.test(e.name)) found.push(path.join(d, e.name));
+    }
+  };
+  walk(results, 0);
+  return found.slice(0, 4).map((f, i) => { const to = path.join(into, `run-${round}-failure-${i + 1}.png`); try { fs.copyFileSync(f, to); } catch { /* best effort */ } return to; });
 }
 
 /** What matters in a capture run's output: errors, unstubbed calls, failures – not the progress lines. */
@@ -287,19 +381,162 @@ function failingLines(out: string): string {
  * Push the screenshots to their own branch (pr-screenshots/<ticket>, never the task branch) and return the PR body
  * with a "Screenshots (mobile + desktop)" section – replacing the template's screenshot section when it has one.
  */
+/**
+ * Screenshots for a frontend PR, taken AFTER the owner approved raising it and BEFORE anything is pushed (19 Nov: "if the
+ * user approves the PR, only then take screenshots"). Returns a pause when they could not be taken – nothing pushed, the
+ * approval stays valid and the publish goes on by itself once the cause is solved ("resume", or the login sent in
+ * Teams) – or undefined to go on. `part`: one repository of a two-repository ticket (its own folder and data).
+ */
+export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: ProjectConfig): Promise<{ status: "pause"; reason: string } | undefined> {
+  const p = project ?? ctx.project;
+  const t = part ? getTask(part.id) ?? part : ctx.task;
+  const { isFrontendProject } = await import("./steps.js");
+  const { ensureProfile } = await import("./testProfile.js");
+  if (!isFrontendProject(p) || !webApp(p) || t.data?.screenshotsWaived) return undefined;
+  const pctx: StepCtx = part ? { ...ctx, task: t, project: p, save: (x: Record<string, any>) => { mergeData(t.id, x); } } as StepCtx : ctx;
+  try {
+    const { groupMembers } = await import("./routing.js");
+    for (const m of groupMembers(p)) await ensureProfile(m, ctx.agent);
+    await captureScreenshots(pctx);
+  } catch (e: any) { logger.warn("screenshots after approval failed", { item: t.id, error: e.message }); }
+  const s: Screenshots | undefined = getTask(t.id)?.data.screenshots;
+  const ref = t.source_ref ?? t.id;
+  if (s?.taken) { if (getTask(t.id)?.data.blocked?.reason?.match(/^(qa-login|screenshots)$/)) mergeData(t.id, { blocked: null }); return undefined; }
+  const login = liveLoginProblem(p, s);
+  if (login) {
+    mergeData(t.id, { blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });
+    if (part) ctx.save({ blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });   // the lead waits at its publish – the login reply resumes it
+    const { askForLogin } = await import("./localStack.js");
+    await askForLogin(p, login, ref);
+    return { status: "pause", reason: `Approved – the PR waits only for its screenshots: a test login is needed (asked in Teams). Nothing is pushed yet.\n${login}` };
+  }
+  const why = truncate([s?.reason, ...(s?.problems ?? [])].filter(Boolean).join(" · ") || "no page could be captured", 400);
+  mergeData(t.id, { blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
+  if (part) ctx.save({ blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
+  return { status: "pause", reason: `Approved – the PR waits only for its screenshots, which could not be taken: ${why}\nNothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again, or "skip screenshots ${ref}" to raise the PR without them.` };
+}
+
+/**
+ * An OPEN frontend PR gets fresh screenshots in its description – after a fix was pushed to it (19 Nov: PR #110 went out
+ * before screenshots worked, and a later fix left it without them). Same capture and same branch rule as a new PR.
+ * Returns whether the description now has them. Never throws.
+ */
+export async function refreshPrScreenshots(ctx: StepCtx, repo: string, num: number): Promise<Screenshots | undefined> {
+  try {
+    const gh = (await import("../connectors/registry.js")).clients.github();
+    if (!gh?.getPr || !gh.updatePr || !webApp(ctx.project)) return undefined;
+    const pr: any = await gh.getPr(repo, num);
+    const item = getTask(ctx.task.id) ?? ctx.task;
+    const wt = ctx.task.worktree;
+    // 20 Nov: in a fix job the start point is the PR head BEFORE the fix, so the screenshot agent saw only the fix's diff,
+    // and the result was saved on the job while the PR text was built from the ticket – the description could keep the
+    // old "could not be taken". Now: the WHOLE PR's change (from where its branch left the base) and the ticket's plan,
+    // and the result is saved on the ticket the PR description is built from.
+    let base: string | undefined = ctx.task.data?.baseSha;
+    const baseRef = pr?.base?.ref ?? pr?.baseRef ?? ctx.task.data?.prInfo?.baseRef ?? item.data?.stackBase?.branch ?? ctx.project.github?.baseBranch;
+    if (wt && baseRef) { try { const b = G.resolveBase(ctx.project.local.path, baseRef); base = G.git(wt, ["merge-base", "HEAD", b.sha], { allowFail: true }).trim() || base; } catch { /* keep */ } }
+    const data = { ...item.data, ...ctx.task.data, plan: ctx.task.data?.plan ?? item.data?.plan, requirements: ctx.task.data?.requirements ?? item.data?.requirements, leadId: item.data?.leadId, baseSha: base, changedFiles: undefined, screenshots: item.data?.screenshots };
+    const shotCtx: StepCtx = { ...ctx, task: { ...ctx.task, data } } as StepCtx;
+    shotCtx.save = (patch) => { mergeData(item.id, patch); shotCtx.task = { ...shotCtx.task, data: { ...shotCtx.task.data, ...patch } }; return shotCtx.task; };
+    const s = await captureScreenshots(shotCtx);
+    if (!s?.taken) { audit("service", "screenshots.refresh_failed", ctx.task.id, { repo, num, reason: s?.reason }); return s; }
+    const body = withScreenshots(getTask(item.id) ?? item, ctx.project, String(pr?.body ?? ""), gh.gitAuthHeader());
+    await gh.updatePr(repo, num, { body });
+    audit("service", "screenshots.pr_updated", ctx.task.id, { repo, num, pages: s.pages.length });
+    return s;
+  } catch (e: any) { logger.warn("screenshots not refreshed on the PR", { repo, num, error: e.message }); return undefined; }
+}
+
+/**
+ * The pr_screenshots job: an OPEN frontend PR whose description has no real screenshots (taken before a login existed,
+ * or a capture failed) gets them now – the PR's head in a folder of its own, the live local app with the plugin's test
+ * account, the pictures on the screenshot branch and in the description. Started when test credentials arrive in Teams
+ * and by "screenshots <ref>". Nothing is pushed to the PR's branch.
+ */
+export async function prScreenshotsStep(ctx: StepCtx): Promise<StepResult> {
+  const item = getTask(ctx.task.id) ?? ctx.task;
+  const { prOf, jobFolderId } = await import("./steps/common.js");
+  const pr = prOf(item, ctx.project);
+  const gh = (await import("../connectors/registry.js")).clients.github();
+  if (!pr || !gh) return { status: "done", note: "no open PR here" } as StepResult;
+  if (!webApp(ctx.project)) return { status: "done", note: "not a web app – no screenshots" } as StepResult;
+  const repo = ctx.project.local.path;
+  const info: any = await gh.getPr?.(pr.repo, pr.num);
+  const head = info?.head?.ref ?? info?.headRef ?? item.branch;
+  if (!head) return { status: "fail", reason: "the PR's branch is unknown" };
+  const ref = `refs/aiw/shots/${pr.num}`;
+  G.git(repo, ["fetch", "--quiet", "--force", G.remoteUrl(pr.repo), `+refs/heads/${head}:${ref}`], { extraHeader: gh.gitAuthHeader() });
+  const sha = G.git(repo, ["rev-parse", ref]).trim();
+  const wt = path.join(paths.worktrees(), ctx.project.id, jobFolderId(item.id, "shots", pr.num));
+  try { if (fs.existsSync(wt)) G.removeWorktree(repo, wt); } catch { /* fresh below */ }
+  fs.rmSync(wt, { recursive: true, force: true });
+  G.git(repo, ["worktree", "add", "--detach", wt, sha]);
+  try {
+    const s = await refreshPrScreenshots({ ...ctx, task: { ...ctx.task, worktree: wt } } as StepCtx, pr.repo, pr.num);
+    const key = item.source_ref ?? item.id;
+    if (s?.taken && !liveLoginProblem(ctx.project, s)) {
+      mergeData(item.id, { blocked: null });
+      await notify({ kind: "info", taskId: item.id, taskRef: key, dedupeKey: `pr-shots:${item.id}:${sha}`, title: `📸 Screenshots added to PR #${pr.num} – ${key}`,
+        body: `${s.pages.length} page(s), desktop + mobile, in the PR description.${s.shareUrl ? `\n👀 ${s.shareUrl}` : ""}`, url: pr.url }).catch(() => {});
+      return { status: "done", note: `${s.pages.length} page(s) added to PR #${pr.num}` } as StepResult;
+    }
+    const login = liveLoginProblem(ctx.project, s);
+    if (login) { await askForLogin(ctx.project, login); return { status: "done", note: `waiting for a test login: ${login}` } as StepResult; }
+    await notify({ kind: "failed", taskId: item.id, taskRef: key, dedupeKey: `pr-shots-failed:${item.id}:${sha}`, title: `⚠️ Screenshots for PR #${pr.num} could not be taken – ${key}`,
+      body: `${s?.reason ?? "unknown reason"}\nSay "screenshots ${key}" to try again.`, url: pr.url }).catch(() => {});
+    return { status: "done", note: `not taken: ${truncate(s?.reason ?? "unknown", 200)}` } as StepResult;
+  } finally {
+    try { G.removeWorktree(repo, wt); } catch { /* best effort */ }
+    fs.rmSync(wt, { recursive: true, force: true });
+  }
+}
+
+/** Open frontend PRs whose description has no real screenshots yet – each gets a pr_screenshots job (not twice). */
+export function queueMissingPrScreenshots(reason: string, only?: string): string[] {
+  const started: string[] = [];
+  for (const t of listTasks({ states: ["PR_OPEN"] })) {
+    if (only && t.id !== only) continue;
+    if (partsOf(t.id).length) continue;                     // a two-repo ticket: its frontend PART owns the PR
+    const project = getProject(t.project_id);
+    if (!project || !webApp(project)) continue;
+    const s: Screenshots | undefined = t.data?.screenshots;
+    if (!only && s?.taken && !liveLoginProblem(project, s)) continue;   // named: taken again on request
+    const busy = db().prepare("SELECT 1 FROM jobs WHERE item_id=? AND type='screenshots' AND state IN ('queued','running','waiting')").get(t.id);
+    if (busy) continue;
+    createJob({ itemId: t.id, type: "screenshots", recipe: "pr_screenshots", priority: 3, data: { reason } });
+    audit("service", "screenshots.queued", t.id, { reason });
+    started.push(t.source_ref ?? t.id);
+  }
+  return started;
+}
+
+/** The plugin's screenshot branch of an item is deleted (PR merged or the ticket dropped). Best effort, never throws. */
+export async function removeScreenshotBranch(task: Task, project: ProjectConfig): Promise<void> {
+  const branch: string | undefined = task.data?.screenshotsBranch;
+  if (!branch || !project.github?.repo) return;
+  try {
+    const gh = (await import("../connectors/registry.js")).clients.github();
+    if (!gh?.gitAuthHeader) return;
+    const removed = G.deleteScreenshotBranch(project.local.path, project.github.repo, branch, gh.gitAuthHeader());
+    mergeData(task.id, { screenshotsBranch: null });
+    audit("service", "screenshots.branch_removed", task.id, { branch, removed });
+  } catch (e: any) { logger.warn("screenshot branch not removed", { branch, error: e.message }); }
+}
+
 export function withScreenshots(task: Task, project: ProjectConfig, body: string, authHeader: string): string {
   const s: Screenshots | undefined = task.data.screenshots;
   if (!s || !project.github?.repo) return body;
   const repo = project.github.repo;
   let section: string;
   if (!s.taken) {
-    section = `Could not be taken automatically: ${s.reason ?? "unknown reason"}. Please add them by hand.`;
+    section = task.data.screenshotsWaived ? `Skipped on request (${task.data.screenshotsWaived.by}). Automatic capture did not work: ${s.reason ?? "unknown reason"}.` : `Could not be taken automatically: ${s.reason ?? "unknown reason"}. Please add them by hand.`;
   } else {
     const key = jiraKey(task) || task.source_ref || task.id;
     const branch = `pr-screenshots/${key}`;
     const files = s.pages.flatMap((p) => [p.desktop, p.mobile]).filter((f): f is string => !!f && fs.existsSync(f));
     try {
       G.pushFilesToBranch(project.local.path, repo, branch, files.map((f) => ({ path: `${key}/${path.basename(f)}`, local: f })), `Screenshots for ${key}`, authHeader);
+      mergeData(task.id, { screenshotsBranch: branch });          // removed again when the PR is merged or dropped
     } catch (e: any) {
       section = `Could not be uploaded: ${truncate(e.message, 200)}. They are saved locally in ${s.dir}.`;
       return replaceSection(body, section);

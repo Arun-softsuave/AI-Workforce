@@ -28,7 +28,7 @@ import { needsApproval } from "../../policy/gate.js";
 import { wrapUntrusted } from "../../policy/untrusted.js";
 import { AGENTS, type AgentDef } from "../../agents/catalog.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
-import { mergeData, transition, canTransition, type Task, type State } from "../tasks.js";
+import { mergeData, transition, canTransition, getTask, type Task, type State } from "../tasks.js";
 import {
   createItem, getItem, childrenOf, updateItem, addEdge, edgesOf, mergeOrder, treeOf, areasOverlap,
 } from "../../kernel/items.js";
@@ -979,6 +979,14 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
         if (child.parent_id && getItem(child.parent_id)?.state !== "CANCELLED" && child.parent_id !== ctx.task.id) { skipped.push(`${key} (already in ${getItem(child.parent_id)?.source_ref ?? "another scope"})`); continue; }
         updateItem(child.id, { parent_id: ctx.task.id, ...(planned?.areas?.length && !child.areas.length ? { areas: planned.areas } : {}) });
         mergeData(child.id, { scopeNote: note });
+      }
+      // 19 Nov: a ticket you started and that was held until the order was known starts now – under the batch plan you
+      // approved (no second start or plan question), its place in the order kept by the edges below
+      const held = getTask(child.id);
+      if (held?.state === "AWAITING_START" && held.data?.userStarted) {
+        mergeData(held.id, { heldForOrder: null, directives: { ...(held.data.directives ?? {}), start_approval: "skip", ...(sc.seeEach ? {} : { plan_approval: "skip" }) } });
+        const { startNow } = await import("../engine.js");
+        startNow(held, `started in the planned order (wave ${note.wave})`);
       }
       children[key] = child.id;
     }

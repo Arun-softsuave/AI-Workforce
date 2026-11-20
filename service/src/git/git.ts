@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { paths, ensureDir } from "../core/paths.js";
@@ -12,7 +12,7 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean; ex
   if (!cwd || !fs.existsSync(cwd)) throw new GitError(`git ${args[0]}: working directory missing (${cwd || "none"})`);
   const full = opts.extraHeader ? ["-c", `http.extraheader=${opts.extraHeader}`, ...args] : args;
   try {
-    const out = execFileSync("git", full, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, env: opts.env ? { ...process.env, ...opts.env } : undefined }).trim();
+    const out = execFileSync("git", full, { windowsHide: true, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, env: opts.env ? { ...process.env, ...opts.env } : undefined }).trim();
     if (args[0] === "push") notePushed(cwd);
     return out;
   } catch (e: any) {
@@ -29,7 +29,7 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean; ex
 const pushedFile = () => path.join(paths.home(), "pushed-shas.txt");
 function notePushed(cwd: string): void {
   try {
-    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { windowsHide: true, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (!/^[0-9a-f]{40}$/.test(sha)) return;
     const f = pushedFile();
     fs.appendFileSync(f, `${sha}\n`);
@@ -78,12 +78,71 @@ export function createWorktree(repoDir: string, projectId: string, taskId: strin
   const wt = path.join(ensureDir(path.join(paths.worktrees(), projectId)), taskId);
   if (fs.existsSync(wt)) removeWorktree(repoDir, wt);
   git(repoDir, ["worktree", "add", "-b", branch, wt, baseRef]);
-  // Reuse installed dependencies (e.g. node_modules) from the main clone through a link – no reinstall per task.
+  // JS packages: the folder's OWN install from its lockfile (19 Nov: a link to the main clone's node_modules made Next.js
+  // load itself twice – every page crashed in the E2E tests and screenshots); a link only when installing fails.
+  ensureOwnPackages(wt, repoDir);
+  // Other installed dependencies (e.g. a Python virtualenv) are reused from the main clone through a link.
   for (const d of linkDirs) {
     const src = path.join(repoDir, d), dst = path.join(wt, d);
     if (fs.existsSync(src) && !fs.existsSync(dst)) { try { fs.symlinkSync(src, dst, "junction"); } catch { /* falls back to the install command */ } }
   }
   return wt;
+}
+
+/** The clean install for a JS project folder, from its lockfile (npm / pnpm / yarn / bun); undefined without one. */
+export function jsInstallCommand(dir: string): string | undefined {
+  const has = (f: string) => fs.existsSync(path.join(dir, f));
+  if (!has("package.json")) return undefined;
+  if (has("pnpm-lock.yaml")) return "npx --yes pnpm install --frozen-lockfile --prefer-offline";
+  if (has("yarn.lock")) return has(".yarnrc.yml") ? "npx --yes yarn install --immutable" : "npx --yes yarn install --frozen-lockfile --prefer-offline";
+  if (has("bun.lockb") || has("bun.lock")) return "bun install --frozen-lockfile";
+  if (has("package-lock.json") || has("npm-shrinkwrap.json")) return "npm ci --prefer-offline --no-audit --no-fund";
+  return undefined;
+}
+
+/**
+ * Give a JS folder its own node_modules (installed from its lockfile; the package cache makes it ~1 minute). A folder
+ * that still has a LINK to another clone's node_modules gets the link replaced. When installing is impossible, a link to
+ * `fallbackRepo`'s packages is made instead (better than none). Returns how the folder ended up. Never throws.
+ */
+export function ensureOwnPackages(dir: string, fallbackRepo?: string): "own" | "linked" | "none" {
+  const nm = path.join(dir, "node_modules");
+  const cmd = jsInstallCommand(dir);
+  let isLink = false;
+  try { isLink = fs.lstatSync(nm).isSymbolicLink(); } catch { /* not there */ }
+  if (fs.existsSync(nm) && !isLink) return "own";
+  if (!cmd) return isLink ? "linked" : "none";
+  if (isLink) { try { fs.unlinkSync(nm); } catch { return "linked"; } }
+  const r = spawnSync(cmd, { cwd: dir, shell: true, windowsHide: true, encoding: "utf8", timeout: 15 * 60_000, env: { ...process.env, CI: "1" } });
+  if (r.status === 0 && fs.existsSync(nm)) return "own";
+  const src = fallbackRepo ? path.join(fallbackRepo, "node_modules") : undefined;
+  if (src && fs.existsSync(src) && !fs.existsSync(nm)) { try { fs.symlinkSync(src, nm, "junction"); return "linked"; } catch { /* none */ } }
+  return "none";
+}
+
+/**
+ * What a fresh CI checkout has after its set-up steps: the folder minus everything git-ignored that an earlier check
+ * PRODUCED – build output, test reports, coverage, screenshots (19 Nov: the E2E run left playwright-report/ behind and the
+ * next `npm run lint` failed on Playwright's own JavaScript). Kept: installed packages and environments, .env files,
+ * tool caches (they make runs faster and never change a result) and the plugin's own folder. Returns what was removed.
+ */
+const KEEP_IGNORED = /(^|\/)(node_modules|\.venv[^/]*|venv|env|\.env[^/]*|\.ai-workforce|\.python-version|\.tool-versions|\.mypy_cache|\.ruff_cache|\.pytest_cache|__pycache__|\.eslintcache|\.tsbuildinfo|\.turbo|\.cache)\/?$/;
+export function cleanCheckOutputs(wt: string): string[] {
+  const removed: string[] = [];
+  let out = "";
+  try { out = git(wt, ["status", "--porcelain", "--ignored", "--untracked-files=normal"], { allowFail: true }); } catch { return removed; }
+  for (const line of out.split(/\r?\n/)) {
+    if (!line.startsWith("!! ")) continue;
+    const rel = line.slice(3).trim().replace(/^"|"$/g, "");
+    if (!rel || KEEP_IGNORED.test(rel.replace(/\/$/, "")) || rel.includes("..")) continue;
+    const abs = path.join(wt, rel);
+    try {
+      if (fs.lstatSync(abs).isSymbolicLink()) continue;                 // a link we made – never followed or removed here
+      fs.rmSync(abs, { recursive: true, force: true });
+      removed.push(rel);
+    } catch { /* in use or gone */ }
+  }
+  return removed;
 }
 
 /** Remove only the links we created (never the real folders they point to). */
@@ -216,6 +275,19 @@ export function pushFilesToBranch(repoDir: string, repoFullName: string, branch:
   } finally {
     try { fs.rmSync(index, { force: true }); } catch { /* temp file */ }
   }
+}
+
+/**
+ * Delete a branch the PLUGIN made for PR screenshots (pr-screenshots/<ticket>) once its PR is merged or dropped.
+ * Refuses any other branch name: a team branch is never deleted by the plugin. Returns true when it was there.
+ */
+export function deleteScreenshotBranch(repoDir: string, repoFullName: string, branch: string, authHeader: string): boolean {
+  if (!/^pr-screenshots\/[\w.@-]+$/.test(branch)) throw new Error(`refusing to delete ${branch}: only pr-screenshots/<ticket> branches are removed`);
+  const url = remoteUrl(repoFullName);
+  const there = git(repoDir, ["ls-remote", url, `refs/heads/${branch}`], { extraHeader: authHeader, allowFail: true }).trim();
+  if (!there) return false;
+  git(repoDir, ["push", "--quiet", url, "--delete", `refs/heads/${branch}`], { extraHeader: authHeader });
+  return true;
 }
 
 /** Async variant for long-running build/test commands inside the worktree. */

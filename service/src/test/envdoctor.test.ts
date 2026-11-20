@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkEnvironment, envReport, satisfies, requiredPython, requiredNode, pythonPackages, composeServices, databaseTarget, clearEnvCache, type ExecFn } from "../engine/envDoctor.js";
+import { checkEnvironment, envReport, satisfies, requiredPython, requiredNode, pythonPackages, composeServices, databaseTarget, clearEnvCache, settingsWithDefaults, markerApplies, type ExecFn } from "../engine/envDoctor.js";
+import { execFileSync } from "node:child_process";
 import { freePort } from "../engine/localStack.js";
 
 const win = process.platform === "win32";
@@ -100,8 +101,9 @@ test(".env: missing keys are listed by name, values never appear", async () => {
   const repo = tmpRepo({ ".env.example": "APP_NAME=\nSECRET_KEY=\nSTRIPE_KEY=changeme\n", ".env": "APP_NAME=very-private-value-123\n" });
   const r = await checkEnvironment(repo, { exec: fakeExec([]), connect: neverUp, envNames: [] });
   const c = byName(r, ".env");
-  assert.equal(c.ok, false);
-  assert.equal(c.detail, "Missing in .env: SECRET_KEY, STRIPE_KEY.");
+  assert.equal(c.ok, true, "a missing setting is reported, never a stop");
+  assert.equal(c.warn, true);
+  assert.equal(c.detail, "Not in .env and no default found in the code: SECRET_KEY, STRIPE_KEY.");
   const all = JSON.stringify(r) + envReport(r);
   assert.ok(!all.includes("very-private-value-123") && !all.includes("changeme"));
   // set in the environment counts as present
@@ -192,4 +194,63 @@ test("missing folder", async () => {
   const r = await checkEnvironment(path.join(os.tmpdir(), "aiw-no-such-repo-xyz"), { exec: fakeExec([]), connect: neverUp });
   assert.equal(r.ok, false);
   assert.match(envReport(r), /Folder not found/);
+});
+
+test("python: a broken .venv is skipped when another environment (.venv-local) starts – reported, not a stop", async () => {
+  const repo = tmpRepo({ "requirements.txt": "fastapi==0.110\n" });
+  for (const v of [".venv", ".venv-local"]) {
+    const py = path.join(repo, v, win ? "Scripts" : "bin", win ? "python.exe" : "python");
+    fs.mkdirSync(path.dirname(py), { recursive: true });
+    fs.writeFileSync(py, "");
+  }
+  const exec = fakeExec([[/\.venv-local.*--version$/, { code: 0, output: "Python 3.12.16" }], [/--version$/, { code: 1, output: "No Python at 'C:\\Users\\other\\python.exe'" }], [/ -c /, { code: 0, output: "MISSING:" }]]);
+  const r = await checkEnvironment(repo, { exec, connect: neverUp, envNames: [] });
+  assert.equal(r.ok, true, envReport(r));
+  assert.match(byName(r, "Python version").detail, /Python 3\.12\.16/);
+  assert.equal(byName(r, "Python environment").detail, ".venv-local found.");
+  const other = byName(r, "Other Python environment");
+  assert.equal(other.ok, true);
+  assert.equal(other.warn, true);
+  assert.match(other.detail, /\.venv does not start here, so \.venv-local is used/);
+  // every environment broken: still a stop, naming the first one
+  const all = await checkEnvironment(repo, { exec: fakeExec([[/--version$/, { code: 1, output: "No Python" }]]), connect: neverUp, envNames: [], force: true });
+  assert.equal(all.ok, false);
+  assert.match(byName(all, "Python version").detail, /The project's Python \(\.venv\) does not start/);
+});
+
+test(".env: settings with a default in the code are not missing (pydantic, os.getenv, process.env ??)", async () => {
+  const repo = tmpRepo({
+    ".env.example": "RATE_LIMIT=\nTIMEOUT=\nBACKEND_ORIGIN=\nNEEDED_KEY=\nOTHER=\n",
+    ".env": "OTHER=1\n",
+    "app/config.py": "class Settings(BaseSettings):\n    RATE_LIMIT: int = 30\n    NEEDED_KEY: str\n\nT = os.getenv(\"TIMEOUT\", \"5\")\n",
+    "next.config.ts": "const B = (process.env.BACKEND_ORIGIN ?? \"http://127.0.0.1:8000\");\n",
+  });
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["add", "-A"], { cwd: repo });
+  assert.deepEqual([...settingsWithDefaults(repo, ["RATE_LIMIT", "TIMEOUT", "BACKEND_ORIGIN", "NEEDED_KEY"])].sort(), ["BACKEND_ORIGIN", "RATE_LIMIT", "TIMEOUT"]);
+  const r = await checkEnvironment(repo, { exec: fakeExec([]), connect: neverUp, envNames: [] });
+  const c = byName(r, ".env");
+  assert.equal(c.ok, true);
+  assert.equal(c.detail, "Not in .env and no default found in the code: NEEDED_KEY. 3 others not in .env use the default in the code.");
+  fs.appendFileSync(path.join(repo, ".env"), "NEEDED_KEY=x\n");
+  const r2 = await checkEnvironment(repo, { exec: fakeExec([]), connect: neverUp, envNames: [], force: true });
+  assert.equal(byName(r2, ".env").detail, "All 5 settings from .env.example are set or have a default in the code (3).");
+  assert.equal(byName(r2, ".env").warn, undefined);
+});
+
+test("python packages: requirements only for other Pythons or platforms are not asked for", () => {
+  assert.equal(markerApplies(" python_full_version < '3.11.3'", "3.12.16"), false);
+  assert.equal(markerApplies(" python_full_version < '3.11.3'", "3.10.4"), true);
+  assert.equal(markerApplies(" python_version >= '3.12'", "3.12.16"), true);
+  assert.equal(markerApplies(" python_version < '3.12'", "3.12.16"), false);
+  assert.equal(markerApplies(" sys_platform == 'win32'", "3.12.0", "linux"), false);
+  assert.equal(markerApplies(" sys_platform == 'win32'", "3.12.0", "win32"), true);
+  assert.equal(markerApplies(" platform_system != 'Windows' and python_version >= '3.8'", "3.12.0", "win32"), false);
+  assert.equal(markerApplies(" extra == 'dev'", "3.12.0"), true, "unknown markers count as applying");
+  assert.equal(markerApplies(" python_version < '3.11'", undefined), true, "no Python known: keep it");
+  const repo = tmpRepo({ "requirements.txt": "fastapi==0.110\nasync-timeout==5.0.1 ; python_full_version < '3.11.3'\npywin32==306 ; sys_platform == 'win32'\n" });
+  assert.deepEqual(pythonPackages(repo, 8, "3.12.16").filter((p) => p !== "pywin32"), ["fastapi"]);
+  assert.deepEqual(pythonPackages(repo, 8, "3.10.1").slice(0, 2), ["fastapi", "async-timeout"]);
+  const pp = tmpRepo({ "pyproject.toml": "[project]\nname='x'\ndependencies = [\n  \"fastapi>=0.1\",\n  \"tomli>=2 ; python_version < '3.11'\",\n]\n" });
+  assert.deepEqual(pythonPackages(pp, 8, "3.12.1"), ["fastapi"]);
 });

@@ -67,10 +67,13 @@ export async function startService(): Promise<{ started: boolean; pid?: number; 
 export async function stopService(): Promise<string> {
   const rt = readRuntime();
   if (!rt || !pidAlive(rt.pid)) { clearRuntime(); return "not running"; }
-  try { process.kill(rt.pid, "SIGTERM"); } catch { /* ignore */ }
+  // Windows has no SIGTERM: process.kill ends the service at once, its shutdown never runs and the agents it started
+  // (claude.exe → bash → pytest) lived on as orphans (19 Nov). taskkill /T stops the service with everything it started.
+  if (process.platform === "win32") { try { execFileSync("taskkill", ["/PID", String(rt.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ } }
+  else try { process.kill(rt.pid, "SIGTERM"); } catch { /* ignore */ }
   for (let i = 0; i < 20 && pidAlive(rt.pid); i++) await sleep(250);
   if (pidAlive(rt.pid)) {
-    if (process.platform === "win32") { try { execFileSync("taskkill", ["/PID", String(rt.pid), "/F"], { stdio: "ignore" }); } catch { /* ignore */ } }
+    if (process.platform === "win32") { try { execFileSync("taskkill", ["/PID", String(rt.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ } }
     else { try { process.kill(rt.pid, "SIGKILL"); } catch { /* ignore */ } }
   }
   clearRuntime();

@@ -1,8 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import type { ProjectConfig } from "../core/config.js";
 import { getSecret, setSecret } from "../core/secrets.js";
 import { logger } from "../core/log.js";
 import { profileOf } from "./testProfile.js";
+import { findPython, readDotEnv } from "./localStack.js";
 
 /**
  * A signed-in session for QA's live checks and the PR screenshots – any project, driven by its test profile:
@@ -90,12 +94,18 @@ async function post(url: string, body: unknown): Promise<{ status: number; json:
  * A usable session against `api` (the running backend's API base URL). `frontend` holds the saved session / account;
  * `backend` is the repository whose profile describes the auth endpoints.
  */
-export async function getSession(frontend: ProjectConfig, backend: ProjectConfig, api: string, account?: { email: string; password: string }): Promise<Session | { reason: string }> {
+/**
+ * opts.fresh: sign in anew with the account (password + authenticator code) instead of reusing a saved session or its
+ * refresh token. 20 Nov: two capture runs shared one saved refresh token; the backend's token-reuse protection
+ * revoked every session of the account and every call answered 401. opts.totp: an authenticator secret held in memory
+ * (an account made for a temporary database is never saved).
+ */
+export async function getSession(frontend: ProjectConfig, backend: ProjectConfig, api: string, account?: { email: string; password: string }, opts: { fresh?: boolean; totp?: string } = {}): Promise<Session | { reason: string }> {
   const auth = profileOf(backend).login;
   const names = { access: auth.accessCookie || undefined, refresh: auth.refreshCookie || undefined };
   const reasons: string[] = [];
   // 1) the saved session
-  const saved = savedSession(frontend.id);
+  const saved = opts.fresh && account ? undefined : savedSession(frontend.id);
   if (saved) {
     const left = jwtSecondsLeft(saved.access);
     if (left === undefined || left > 300) return { access: saved.access, refresh: saved.refresh, via: "the saved session" };
@@ -114,15 +124,15 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
     try {
       const r = await post(`${api}${auth.path}`, { email: account.email, password: account.password });
       const t = findTokens(r.json, r.cookies, names);
-      if (r.status < 300 && t.access) { saveSession(frontend.id, t.access, t.refresh); return { access: t.access, refresh: t.refresh, via: "the demo account" }; }
+      if (r.status < 300 && t.access) { if (!opts.fresh) saveSession(frontend.id, t.access, t.refresh); return { access: t.access, refresh: t.refresh, via: "the demo account" }; }
       if (r.status < 300 && t.mfa) {
-        const secret = getSecret(`qa.${frontend.id}.totp`);
+        const secret = opts.totp ?? getSecret(`qa.${frontend.id}.totp`);
         if (!secret) reasons.push("the demo account needs an authenticator code (save its authenticator secret with `aiw qa account <project> <email> --totp`)");
         else if (!auth.mfaPath) reasons.push("the app asks for MFA but the profile has no MFA path (set qa.profile.login.mfaPath)");
         else {
           const v = await post(`${api}${auth.mfaPath}`, { [auth.mfaTokenField || "mfa_token"]: t.mfa, [auth.mfaCodeField || "code"]: totp(secret) });
           const s = findTokens(v.json, v.cookies, names);
-          if (v.status < 300 && s.access) { saveSession(frontend.id, s.access, s.refresh); return { access: s.access, refresh: s.refresh, via: "the demo account with its authenticator code" }; }
+          if (v.status < 300 && s.access) { if (!opts.fresh) saveSession(frontend.id, s.access, s.refresh); return { access: s.access, refresh: s.refresh, via: "the demo account with its authenticator code" }; }
           reasons.push(`the authenticator code was not accepted (HTTP ${v.status})`);
         }
       } else if (r.status >= 300) reasons.push(`the demo login failed (HTTP ${r.status}${r.json?.error?.code ? ` ${r.json.error.code}` : r.json?.detail ? ` ${String(r.json.detail).slice(0, 80)}` : ""})`);
@@ -130,4 +140,239 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
   } else if (!saved) reasons.push("no saved session and no demo account");
   logger.info("qa session not available", { project: frontend.id, reasons });
   return { reason: reasons.join("; ") };
+}
+
+// ------------------------------------------------------------------ the plugin's own test account (19 Nov)
+
+/**
+ * The plugin makes its OWN test account instead of asking for one (19 Nov: "create a mock email and password, ask the
+ * user only for the cloud keys"). Nothing about one app is built in – everything is read from the running backend:
+ *   1. its API description (OpenAPI: /openapi.json, /v3/api-docs, /api-json…) names the sign-up, login and
+ *      authenticator-setup endpoints and the fields sign-up REQUIRES – each filled with a fitting test value
+ *      (an address that can never receive mail, a strong random password, "qa-demo" names, the first allowed choice…);
+ *      a refused sign-up that names missing fields gets them added once
+ *   2. when sign-up needs proof that the email was verified, the backend's OWN function that issues that proof is found
+ *      in its code and run in its own runtime (no email is sent; the app is not changed or bypassed). A profile can name
+ *      a command instead: qa.profile.login.proofCommand ("none" = no proof).
+ *   3. sign up → log in → authenticator setup (the plugin keeps the secret and answers MFA itself) → signed in.
+ * Email, password, authenticator secret and session go to the OS credential vault; nothing is logged.
+ */
+export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | { reason: string }> {
+  // keep=false: an account for a TEMPORARY database – used for this run only, never replacing the saved one (20 Nov)
+  const keep = opts.keep !== false;
+  const put = (k: `qa.${string}`, v: string) => { if (keep) setSecret(k, v); };
+  const auth = profileOf(backend).login;
+  const names = { access: auth.accessCookie || undefined, refresh: auth.refreshCookie || undefined };
+  const origin = new URL(api).origin;
+  const flow = await signUpFlow(origin, api, auth);
+  const email = `qa-demo-aiw-${crypto.randomBytes(4).toString("hex")}@example.com`;
+  const password = `Qa-${crypto.randomBytes(9).toString("base64url")}9!a`;
+  const proof = flow.proofField !== undefined || !flow.fromSpec ? emailProof(backend, email) : {};
+  if ("reason" in proof) return proof;
+  const msg = (r: { status: number; json: any }) => `HTTP ${r.status}${r.json?.error?.code ? ` ${r.json.error.code}` : ""}${r.json?.error?.message ? ` – ${String(r.json.error.message).slice(0, 120)}` : r.json?.detail ? ` – ${String(typeof r.json.detail === "string" ? r.json.detail : JSON.stringify(r.json.detail)).slice(0, 160)}` : ""}`;
+  try {
+    let body = flow.body(email, password, proof.token);
+    let reg = await post(flow.register, body);
+    // the backend says which fields are missing or wrong (422): fill those once and try again
+    const asked = reg.status === 422 ? missingFields(reg.json) : [];
+    if (asked.length) {
+      for (const f of asked) if (body[f] === undefined || body[f] === null) body = { ...body, [f]: guessValue(f, {}, { email, password, proof: proof.token }) };
+      reg = await post(flow.register, body);
+    }
+    if (reg.status >= 300) return { reason: `creating the test account failed (${msg(reg)})${cloudHint(reg)}` };
+    // saved at once: a failed MFA step below can be finished at the next sign-in
+    put(`qa.${frontend.id}.email`, email);
+    put(`qa.${frontend.id}.password`, password);
+    const login = await post(flow.login, { email, password });
+    const challenge = findTokens(login.json, login.cookies, names);
+    if (login.status >= 300) return { reason: `the new test account could not sign in (${msg(login)})${cloudHint(login)}` };
+    if (challenge.access && !challenge.mfa) { if (keep) saveSession(frontend.id, challenge.access, challenge.refresh); return { access: challenge.access, refresh: challenge.refresh, via: "the plugin's own test account (just created)", made: { email, password } }; }
+    if (!challenge.mfa) return { reason: `the new test account signed in but got no session and no MFA step (${msg(login)})` };
+    const field = auth.mfaTokenField || "mfa_token";
+    const s1 = await post(flow.setup, { [field]: challenge.mfa });
+    const secret = String(s1.json?.data?.secret ?? s1.json?.secret ?? /secret=([A-Z2-7]+)/i.exec(JSON.stringify(s1.json ?? {}))?.[1] ?? "");
+    const next = findTokens(s1.json, s1.cookies, names).mfa ?? challenge.mfa;
+    if (s1.status >= 300 || !secret) return { reason: `authenticator setup failed (${msg(s1)})${cloudHint(s1)}` };
+    const totpSecret = secret.replace(/\s/g, "").toUpperCase();
+    put(`qa.${frontend.id}.totp`, totpSecret);
+    const s2 = await post(flow.setupVerify, { [field]: next, [auth.mfaCodeField || "code"]: totp(secret) });
+    const t = findTokens(s2.json, s2.cookies, names);
+    if (s2.status >= 300 || !t.access) return { reason: `finishing the authenticator setup failed (${msg(s2)})${cloudHint(s2)}` };
+    if (keep) saveSession(frontend.id, t.access, t.refresh);
+    logger.info("qa test account created", { project: frontend.id, fromSpec: flow.fromSpec, kept: keep });
+    return { access: t.access, refresh: t.refresh, via: "the plugin's own test account (just created)", made: { email, password, totp: totpSecret } };
+  } catch (e: any) { return { reason: `creating the test account failed (${e.message})` }; }
+}
+
+export interface SignUpFlow { register: string; login: string; setup: string; setupVerify: string; body: (email: string, password: string, proof?: string) => Record<string, unknown>; proofField?: string; fromSpec: boolean }
+type LoginProfile = ReturnType<typeof profileOf>["login"];
+
+/** Where an app's OpenAPI description usually is (FastAPI, Spring, NestJS, Express swagger…). */
+const SPEC_PATHS = ["/openapi.json", "/v3/api-docs", "/api-json", "/swagger.json", "/docs/openapi.json", "/api/openapi.json", "/api/docs-json"];
+
+/** The sign-up flow of the running backend, read from its API description; the profile's paths / common defaults otherwise. */
+export async function signUpFlow(origin: string, api: string, auth: LoginProfile): Promise<SignUpFlow> {
+  const fallback: SignUpFlow = {
+    register: `${api}${auth.registerPath || "/auth/register"}`, login: `${api}${auth.path || "/auth/login"}`,
+    setup: `${api}${auth.mfaSetupPath || "/auth/mfa/setup"}`, setupVerify: `${api}${auth.mfaSetupVerifyPath || "/auth/mfa/setup/verify"}`,
+    body: (email, password, proof) => ({ email, password, ...(proof ? { email_verification_token: proof } : {}) }), fromSpec: false,
+  };
+  for (const p of [...new Set([...SPEC_PATHS.map((x) => `${origin}${x}`), ...SPEC_PATHS.map((x) => `${api}${x}`)])]) {
+    try {
+      const r = await fetch(p, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j?.paths) return flowFromSpec(j, origin, auth, fallback);
+    } catch { /* next place */ }
+  }
+  return fallback;
+}
+
+/** The flow from an OpenAPI document (exported for tests). Paths in the document are full paths from the origin. */
+export function flowFromSpec(spec: any, origin: string, auth: LoginProfile, fallback: SignUpFlow): SignUpFlow {
+  const posts = Object.entries(spec.paths ?? {}).filter(([, ops]: any) => ops?.post).map(([p, ops]: any) => ({ path: p as string, op: ops.post }));
+  const forPeople = (p: string) => !/(supplier|vendor|admin|invite|partner|staff)/i.test(p);
+  const pick = (re: RegExp) => posts.filter((x) => re.test(x.path) && forPeople(x.path)).sort((a, b) => a.path.length - b.path.length)[0];
+  const at = (p: { path: string } | undefined, f: string) => (p ? `${origin}${p.path}` : f);
+  const reg = pick(/\/(register|sign-?up)\/?$/i);
+  const login = (auth.path ? posts.find((x) => x.path.endsWith(auth.path)) : undefined) ?? pick(/\/(log-?in|sign-?in)\/?$/i);
+  const setup = pick(/(mfa|totp|2fa|otp).*\/setup\/?$/i);
+  const setupVerify = pick(/(mfa|totp|2fa|otp).*\/setup\/(verify|confirm)\/?$/i);
+  const schema = reg ? resolveSchema(spec, reg.op.requestBody?.content?.["application/json"]?.schema) : undefined;
+  const props: Record<string, any> = schema?.properties ?? {};
+  const required: string[] = schema?.required ?? [];
+  const proofField = Object.keys(props).find((k) => PROOF_FIELD.test(k));
+  const fields = [...new Set([...required, ...Object.keys(props).filter((k) => /e-?mail|password/i.test(k))])];
+  return {
+    register: at(reg, fallback.register), login: at(login, fallback.login), setup: at(setup, fallback.setup), setupVerify: at(setupVerify, fallback.setupVerify),
+    proofField, fromSpec: !!reg,
+    body: reg ? (email, password, proof) => {
+      const out: Record<string, unknown> = {};
+      for (const k of fields) {
+        const v = guessValue(k, resolveSchema(spec, props[k]) ?? {}, { email, password, proof });
+        if (v !== undefined) out[k] = v;
+      }
+      if (proofField && proof) out[proofField] = proof;
+      return out;
+    } : fallback.body,
+  };
+}
+
+const PROOF_FIELD = /(verif|proof).*token|token.*(verif|proof)|email.*proof/i;
+
+/** $ref / allOf / anyOf resolved. */
+function resolveSchema(spec: any, s: any, depth = 0): any {
+  if (!s || depth > 6) return s;
+  if (s.$ref) return resolveSchema(spec, String(s.$ref).replace(/^#\//, "").split("/").reduce((o: any, k: string) => o?.[k], spec), depth + 1);
+  if (s.allOf) return s.allOf.map((x: any) => resolveSchema(spec, x, depth + 1)).reduce((a: any, b: any) => ({ ...a, ...b, properties: { ...(a?.properties ?? {}), ...(b?.properties ?? {}) }, required: [...(a?.required ?? []), ...(b?.required ?? [])] }), {});
+  if (s.anyOf || s.oneOf) { const xs = s.anyOf ?? s.oneOf; return resolveSchema(spec, xs.find((y: any) => y && y.type !== "null") ?? xs[0], depth + 1); }
+  return s;
+}
+
+/** A test value for a sign-up field, from its name and schema – clearly test data, never a real person's. */
+export function guessValue(name: string, s: any, v: { email: string; password: string; proof?: string }): unknown {
+  const n = name.toLowerCase();
+  if (PROOF_FIELD.test(name)) return v.proof;
+  if (/e-?mail/.test(n) || s.format === "email") return v.email;
+  if (/password|passwd/.test(n)) return v.password;
+  if (Array.isArray(s.enum) && s.enum.length) return s.enum.find((e: unknown) => /^(buyer|user|customer|member|individual|standard)$/i.test(String(e))) ?? s.enum[0];
+  if (s.default !== undefined && s.default !== null) return s.default;
+  if (s.type === "boolean") return /terms|accept|agree|consent|privacy/.test(n);
+  if (s.type === "integer" || s.type === "number") return typeof s.minimum === "number" ? s.minimum : 1;
+  if (s.type === "array") return [];
+  if (/phone|mobile/.test(n)) return "+15550000000";
+  if (/website|url|domain/.test(n)) return "https://example.com";
+  if (/country/.test(n)) return "US";
+  if (/city/.test(n)) return "Test City";
+  if (/company|organi[sz]ation|business|^org(_|$|name|id)/.test(n)) return "qa-demo company";
+  if (/first.?name/.test(n)) return "QA";
+  if (/last.?name|surname/.test(n)) return "Demo";
+  if (/name/.test(n)) return "QA Demo (AI Workforce)";
+  return "qa-demo".padEnd(Math.max(7, typeof s.minLength === "number" ? s.minLength : 0), "x");
+}
+
+/** Field names a refused sign-up (422) says are missing or wrong – pydantic `detail[].loc`, `error.details`, `errors[].field`. */
+export function missingFields(json: any): string[] {
+  const out = new Set<string>();
+  for (const d of Array.isArray(json?.detail) ? json.detail : []) { const loc = d?.loc; if (Array.isArray(loc) && loc.length) out.add(String(loc[loc.length - 1])); }
+  const det = json?.error?.details;
+  if (det && typeof det === "object" && !Array.isArray(det)) for (const k of Object.keys(det)) if (!/^(errors?|reason|message|code)$/i.test(k)) out.add(k);
+  const list = Array.isArray(det?.errors) ? det.errors : Array.isArray(json?.errors) ? json.errors : [];
+  for (const e of list) { const f = e?.field ?? e?.path ?? (Array.isArray(e?.loc) ? e.loc[e.loc.length - 1] : undefined); if (f) out.add(String(Array.isArray(f) ? f[f.length - 1] : f)); }
+  // the field only named in the message text: "body -> company_name: Value error, …" / "body.company_name: …"
+  for (const text of [json?.error?.message, typeof json?.detail === "string" ? json.detail : undefined, json?.message].filter((x): x is string => typeof x === "string")) {
+    for (const m of text.matchAll(/\bbody\s*(?:->|\.)\s*((?:[A-Za-z_]\w*\s*(?:->|\.)\s*)*[A-Za-z_]\w*)/g)) out.add(m[1].split(/\s*(?:->|\.)\s*/).pop()!);
+  }
+  return [...out].filter((f) => !/^(body|query|path)$/i.test(f));
+}
+
+/** A failure that means the backend's cloud keys (its sign-in service) are missing or expired – the one thing the user is asked for. */
+export function cloudKeysProblem(text: string): boolean {
+  return /AUTH_SERVICE_UNAVAILABLE|HTTP 503|ExpiredToken|UnrecognizedClient|InvalidClientTokenId|security token|credentials|NoCredentials|Unable to locate credentials|invalid_grant|DefaultCredentialsError|ClientAuthenticationError/i.test(text);
+}
+function cloudHint(r: { status: number; json: any }): string {
+  return cloudKeysProblem(`HTTP ${r.status} ${JSON.stringify(r.json ?? {})}`) ? " – the backend's cloud keys for its sign-in service look missing or expired" : "";
+}
+
+/** Folders never searched for the proof function (installed packages, tests, build output, migrations). */
+const SKIP_DIRS = /^(\.venv[^/]*|venv|env|node_modules|tests?|__pycache__|dist|build|site-packages|migrations|alembic)$/i;
+
+/**
+ * The backend's own function that issues "this email was verified" proof, found in its code: a Python function whose
+ * name says email/verification + token/proof and that takes the address – e.g. create_email_verified_token(email).
+ */
+export function findProofFunction(repo: string): { module: string; fn: string } | undefined {
+  const files: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 7 || files.length > 4000) return;
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory()) { if (!SKIP_DIRS.test(e.name) && !e.name.startsWith(".")) walk(path.join(dir, e.name), depth + 1); }
+      else if (e.name.endsWith(".py")) files.push(path.join(dir, e.name));
+    }
+  };
+  walk(repo, 0);
+  const DEF = /^def\s+((?:create|issue|make|generate|mint|sign)_\w*(?:email|verif)\w*(?:token|proof)\w*|(?:create|issue|make|generate|mint)_\w*(?:token|proof)\w*(?:email|verif)\w*)\s*\(\s*(\w+)\s*(?::\s*str)?\s*\)/gm;
+  const hits: { module: string; fn: string; score: number }[] = [];
+  for (const f of files) {
+    let src = "";
+    try { src = fs.readFileSync(f, "utf8"); } catch { continue; }
+    for (const m of src.matchAll(DEF)) {
+      if (!/email|addr|raw|value|subject/i.test(m[2])) continue;
+      const rel = path.relative(repo, f).replace(/\\/g, "/").replace(/\.py$/, "").replace(/\/__init__$/, "");
+      hits.push({ module: rel.split("/").join("."), fn: m[1], score: (/verified/.test(m[1]) ? 2 : 0) + (/security|token|auth/.test(rel) ? 1 : 0) });
+    }
+  }
+  return hits.sort((a, b) => b.score - a.score)[0];
+}
+
+/**
+ * The backend's own "this email was verified" proof, made in its own runtime with its own settings (.env + the keys saved
+ * from Teams). The function is found in the code (findProofFunction); `qa.profile.login.proofCommand` overrides it
+ * ({email} is replaced; "none" = sign-up needs no proof).
+ */
+function emailProof(backend: ProjectConfig, email: string): { token?: string } | { reason: string } {
+  const prof = profileOf(backend);
+  const custom = prof.login.proofCommand;
+  if (custom === "none") return {};
+  const repo = backend.local.path;
+  let saved: Record<string, string> = {};
+  try { saved = JSON.parse(getSecret(`qa.${backend.id}.env`) ?? "{}"); } catch { /* none */ }
+  const env = { ...process.env, ...readDotEnv(repo), ...saved, PYTHONPATH: repo, AIW_EMAIL: email };
+  if (custom) {
+    const r = spawnSync(custom.replace(/\{email\}/g, email), { cwd: repo, env, shell: true, encoding: "utf8", timeout: 60_000, windowsHide: true });
+    const tok = (r.stdout ?? "").trim().split(/\s+/).pop();
+    return r.status === 0 && tok ? { token: tok } : { reason: `the email proof command failed: ${(r.stderr ?? "").trim().split("\n").pop() ?? r.status}` };
+  }
+  if (prof.language !== "python") return {};                        // other stacks: set proofCommand when sign-up needs one
+  const found = findProofFunction(repo);
+  if (!found) return {};                                             // sign-up may need no proof; the backend says so if it does
+  const py = findPython(repo);
+  if (!py) return { reason: "no working Python for the backend (needed to create the test account)" };
+  const code = `import os,importlib\nf=getattr(importlib.import_module(${JSON.stringify(found.module)}),${JSON.stringify(found.fn)})\nprint(f(os.environ['AIW_EMAIL'].lower()))`;
+  const r = spawnSync(py, ["-c", code], { cwd: repo, env, encoding: "utf8", timeout: 60_000, windowsHide: true });
+  const out = (r.stdout ?? "").trim().split(/\s+/).pop() ?? "";
+  if (r.status !== 0 || !out) return { reason: `making the email proof with ${found.module}.${found.fn} failed: ${(r.stderr ?? "").trim().split("\n").pop()}` };
+  return { token: out };
 }

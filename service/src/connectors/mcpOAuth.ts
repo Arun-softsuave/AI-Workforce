@@ -95,7 +95,7 @@ export function openBrowser(url: string): void {
   if (process.env.AIW_NO_BROWSER === "1") return;        // tests and headless runs: the URL is printed / handled instead
   try {
     if (process.platform === "win32") spawn("cmd", ["/c", "start", "", url.replace(/&/g, "^&")], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
   } catch { /* the URL is printed too */ }
 }
 

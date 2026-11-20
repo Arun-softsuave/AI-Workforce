@@ -81,8 +81,8 @@ export interface NewEvent { type: EventType; idemKey: string; itemId?: string; p
 
 export type JobType =
   | "build" | "ci_fix" | "comment_fix" | "review" | "qa" | "audit" | "adopt" | "rebase" | "replan" | "close"
-  | "plan_scope" | "ci_watch";
-export const JOB_TYPES: readonly JobType[] = ["build", "ci_fix", "comment_fix", "review", "qa", "audit", "adopt", "rebase", "replan", "close", "plan_scope", "ci_watch"];
+  | "plan_scope" | "ci_watch" | "screenshots";
+export const JOB_TYPES: readonly JobType[] = ["build", "ci_fix", "comment_fix", "review", "qa", "audit", "adopt", "rebase", "replan", "close", "plan_scope", "ci_watch", "screenshots"];
 
 /** queued (in the item's mailbox) → running → done | failed | cancelled; waiting = paused on a person, approval, CI or children. */
 export type JobState = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";

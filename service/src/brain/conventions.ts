@@ -58,13 +58,16 @@ export function venvPython(repo: string): string | undefined {
 
 /** Find the project's virtualenv and check that its interpreter actually starts (uv/venv can break when Python moves). */
 export function venvStatus(repo: string): { path?: string; ok: boolean; error?: string } {
-  for (const dir of [".venv", "venv", "env", ".env"]) {
+  // the first environment that STARTS wins (e.g. .venv-local when .venv was made on another computer); broken only
+  // when every one of them is broken
+  let firstBroken: { path: string; ok: false; error: string } | undefined;
+  for (const dir of [".venv", "venv", ".venv-local", "env", ".env"]) {
     const exe = process.platform === "win32" ? path.join(repo, dir, "Scripts", "python.exe") : path.join(repo, dir, "bin", "python");
     if (!fs.existsSync(exe)) continue;
-    try { execFileSync(exe, ["--version"], { stdio: "pipe", timeout: 20_000 }); return { path: exe, ok: true }; }
-    catch (e: any) { return { path: exe, ok: false, error: String(e.stderr ?? e.message).trim().split("\n")[0] }; }
+    try { execFileSync(exe, ["--version"], { windowsHide: true, stdio: "pipe", timeout: 20_000 }); return { path: exe, ok: true }; }
+    catch (e: any) { firstBroken ??= { path: exe, ok: false, error: String(e.stderr ?? e.message).trim().split("\n")[0] }; }
   }
-  return { ok: true };
+  return firstBroken ?? { ok: true };
 }
 
 /** How to repair a broken environment, based on the tooling the repo uses. */
@@ -76,7 +79,7 @@ export function envRepairHint(repo: string): string {
 }
 
 function pyModuleAvailable(python: string, mod: string): boolean {
-  try { execFileSync(python, ["-m", mod, "--version"], { stdio: "ignore", timeout: 20_000 }); return true; } catch { return false; }
+  try { execFileSync(python, ["-m", mod, "--version"], { windowsHide: true, stdio: "ignore", timeout: 20_000 }); return true; } catch { return false; }
 }
 
 const q = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
@@ -87,7 +90,7 @@ export function dependencyDirs(repo: string): string[] {
 }
 
 function hasTool(cmd: string): boolean {
-  try { execFileSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore" }); return true; } catch { return false; }
+  try { execFileSync(process.platform === "win32" ? "where" : "which", [cmd], { windowsHide: true, stdio: "ignore" }); return true; } catch { return false; }
 }
 
 // ------------------------------------------------------------------ base branch
@@ -355,7 +358,13 @@ export function commitMessageFor(c: Conventions | undefined, key: string, ticket
   const convType = ticketType === "bug" ? "fix" : ticketType === "docs" ? "docs" : ticketType === "test" ? "test" : ticketType === "chore" ? "chore" : "feat";
   const type = c?.commitTypes?.length && !c.commitTypes.includes(convType) && convType === "feat" && c.commitTypes.includes("feature") ? "feature" : convType;
   // a subject, not a report: the first sentence / clause, never cut off with "…"
-  let clean = summary.replace(/\s+/g, " ").trim().split(/(?<=[.!?])\s|;\s|\s[–—-]\s/)[0].replace(/[.:,]+$/, "").trim();
+  // the agent's summary may already be a commit subject ("feat(buyer): … KAN-54"): the template adds type, scope and
+  // key itself, so they are taken off first (19 Nov: "feat(ai_engine): feat(buyer): … KAN-54 KAN-54")
+  const esc = key ? key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+  let bare = summary.replace(/\s+/g, " ").trim();
+  for (let i = 0; i < 3; i++) bare = bare.replace(/^(?:feat|feature|fix|bug|docs|chore|test|refactor|perf|style|ci|build|revert)(?:\([^)]*\))?!?:\s*/i, "");
+  if (esc) bare = bare.replace(new RegExp(`^\\[?${esc}\\]?[:\\s-]*`, "i"), "").replace(new RegExp(`[\\s(\\[]*${esc}[)\\]]*$`, "i"), "").trim();
+  let clean = bare.split(/(?<=[.!?])\s|;\s|\s[–—-]\s/)[0].replace(/[.:,]+$/, "").trim();
   if (clean.length > 72) clean = clean.slice(0, 72).replace(/\s+\S*$/, "").replace(/[\s,;:]+(and|or|to|the|a|an|of|with|for|in)?$/i, "").trim();
   const short = clean;
   const lower = short.charAt(0).toLowerCase() + short.slice(1);

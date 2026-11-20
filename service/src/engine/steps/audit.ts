@@ -503,7 +503,7 @@ function projectFor(target: AuditTarget, text: string): ProjectConfig | { error:
   if (target.branch) { const p = projectWithBranch(target.branch, projects); if (p) return p; return { error: `I can't find branch ${target.branch} in any project.` }; }
   if (target.mode === "range") { const p = projects.find((x) => G.isGitRepo(x.local.path) && exists(x.local.path, target.from!)); if (p) return p; }
   if (projects.length === 1) return projects[0];
-  return { error: "Which project? Add its name, e.g. \"review branch feat/x in nue-backend\"." };
+  return { error: "Which project? Add its name, e.g. \"review branch feat/x in backend\"." };
 }
 
 /** Start an audit. Returns the chat reply. On engine v1 the steps run here (no kernel job). */

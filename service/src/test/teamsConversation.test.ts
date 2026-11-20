@@ -105,10 +105,11 @@ test("'I don't know, you check the code' leaves the decision to the agent", asyn
   const c = waitingTask("KAN-60", "Should the chips include 'Not sure'?", ["Yes", "No"]);
   await ask(c);
   const reply = await say("I dont know you check the codes and come up with better implementation plan");
-  assert.match(reply, /I'll check the code and decide for KAN-60/);
+  // 19 Nov: "you decide" takes the recommended option (the first one) instead of a new investigation
+  assert.match(reply, /Went with the recommended option for KAN-60: "Yes"/);
   const cl = getTask(c.id)!.data.clarifications[0];
   assert.equal(cl.delegated, true);
-  assert.equal(cl.answer, DELEGATED_ANSWER);
+  assert.match(cl.answer, /^Yes\n/);
   assert.equal(getTask("KAN-35")!.state, "NEEDS_INFO");
 });
 
@@ -117,7 +118,7 @@ test("the conversation model sees the history and the focus; 'implement it corre
   await ask(d);
   const reply = await say("Okay according to this ticket with your better plan implement it correctly and raise the PR");
   // the rules already recognise "your better plan" – no model needed
-  assert.match(reply, /decide for KAN-61/);
+  assert.match(reply, /recommended option for KAN-61|decide for KAN-61/);
   assert.equal(getTask(d.id)!.data.clarifications[0].delegated, true);
 });
 

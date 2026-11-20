@@ -45,12 +45,12 @@ export const TEAMS_HELP = [
   "Exact commands still work too:",
   "• aiw inbox – what needs your attention",
   "• aiw status – summary",
-  "• aiw show KAN-42@nue-backend – details of a task",
-  "• aiw approve KAN-42@nue-backend",
-  "• aiw reject KAN-42@nue-backend \"what to change\"",
-  "• aiw answer KAN-42@nue-backend \"your answer\" – reply to a question from the agents",
+  "• aiw show KAN-42@backend – details of a task",
+  "• aiw approve KAN-42@backend",
+  "• aiw reject KAN-42@backend \"what to change\"",
+  "• aiw answer KAN-42@backend \"your answer\" – reply to a question from the agents",
   "• aiw start KAN-42 | aiw start all – start waiting tasks",
-  "• aiw cancel KAN-42@nue-backend · aiw resume KAN-42@nue-backend",
+  "• aiw cancel KAN-42@backend · aiw resume KAN-42@backend",
   "• aiw run KAN-57 – start work on a ticket now",
   "• aiw new – start a fresh conversation",
   "",
@@ -67,14 +67,14 @@ export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "appro
  *  - own Notes chat: "aiw <question>" -> question (plain notes without "aiw" are left alone)
  */
 export function interpret(text: string, botMode: boolean): { kind: "command"; cmd: ParsedCommand } | { kind: "question"; text: string } | undefined {
-  // "/aiw resume kan-52@nue-backend" works like "aiw resume KAN-52@nue-backend" (Claude Code style slash, any case)
+  // "/aiw resume kan-52@backend" works like "aiw resume KAN-52@backend" (Claude Code style slash, any case)
   const t = text.trim().replace(/^\/(?=aiw\b)/i, "");
   if (!t) return undefined;
   const norm = (c: ParsedCommand | undefined) => (c?.ref && /^[a-z][a-z0-9]*-\d+(@[\w-]+)?$/i.test(c.ref)
     ? { ...c, ref: c.ref.replace(/^([^@]+)(@.*)?$/, (_m, k: string, r?: string) => `${k.toUpperCase()}${(r ?? "").toLowerCase()}`) } : c);
   const parsed = norm(parseCommand(t));
   if (parsed && KNOWN_COMMANDS.has(parsed.cmd)) return { kind: "command", cmd: parsed };
-  // Bot chat: commands also work without the "aiw" prefix ("approve KAN-42@nue-backend", "start all", "help").
+  // Bot chat: commands also work without the "aiw" prefix ("approve KAN-42@backend", "start all", "help").
   if (botMode) {
     const bare = norm(parseCommand(`aiw ${t}`));
     if (bare && KNOWN_COMMANDS.has(bare.cmd)) return { kind: "command", cmd: bare };
@@ -96,7 +96,7 @@ export function parseCommand(text: string): ParsedCommand | undefined {
 }
 
 export async function executeCommand(c: ParsedCommand, who: string): Promise<string> {
-  const need = (what: string) => `Please add ${what}, e.g. "aiw ${c.cmd} KAN-42@nue-backend".`;
+  const need = (what: string) => `Please add ${what}, e.g. "aiw ${c.cmd} KAN-42@backend".`;
   switch (c.cmd) {
     case "help": return TEAMS_HELP;
     case "new": resetConversation(); return "Started a new conversation – I've forgotten our earlier messages.";
@@ -122,13 +122,13 @@ export async function executeCommand(c: ParsedCommand, who: string): Promise<str
       return (await decideAndApply(c.ref, "rejected", who, "teams-personal", c.reason)).message;
     }
     case "answer": {
-      // "answer KAN-42@nue-backend use 2000 chars"  or  "answer use 2000 chars" (when only one task waits)
+      // "answer KAN-42@backend use 2000 chars"  or  "answer use 2000 chars" (when only one task waits)
       const looksLikeRef = !!c.ref && /^[A-Z][A-Z0-9]+-\d+(@[\w-]+)?$|^t_[0-9a-f]+$/i.test(c.ref);
       const ref = looksLikeRef ? c.ref : undefined;
       const text = looksLikeRef ? (c.reason ?? "") : [c.ref, c.reason].filter(Boolean).join(" ");
       return (await answerTask(ref, text.replace(/^["“']|["”']$/g, ""), who, "teams-personal")).message;
     }
-    case "start": { const n = startAwaiting(c.ref ?? "all"); await tick(); return `Started ${n} task(s).`; }
+    case "start": { const n = startAwaiting(c.ref ?? "all"); await tick(); const { startReply } = await import("../engine/engine.js"); return startReply(n); }
     case "cancel": { if (!c.ref) return need("a task"); const t = await cancelTask(c.ref); return t ? `${t.source_ref}: ${t.state}` : `No task ${c.ref}.`; }
     case "resume": { if (!c.ref) return need("a task"); const t = resumeTask(c.ref); await tick(); return !t ? `No task ${c.ref}.` : t.state === "QUEUED" || t.state === "RUNNING" ? `▶️ Resumed ${t.source_ref} – continuing from where it stopped.` : `${t.source_ref} can't be resumed now (it is ${t.state.toLowerCase().replace(/_/g, " ")}).`; }
     case "run": {
@@ -214,6 +214,21 @@ export async function pollTeamsCommands(force = false): Promise<number> {
         audit(`user:${who}`, "qa.token.saved", undefined, {});
         handled++;
         continue;
+      }
+      // test credentials (SET AWS_…=… lines, a test account): saved and used BEFORE any quote / question routing –
+      // 19 Nov: a reply that quoted the "please send fresh AWS keys" message was taken as an answer to an already
+      // answered question ("was already answered. Change it?") and the keys never reached the vault
+      {
+        const Q = await import("../engine/qaCredentials.js");
+        if (Q.parseQaCredentials(m.text)) {
+          try { recordReceived(nm, {}); } catch { /* history is best effort */ }
+          const r = await Q.takeQaCredentials(m.text, who);
+          if (r) {
+            try { await send(r); } catch { /* best effort */ }
+            handled++;
+            continue;
+          }
+        }
       }
       // Which item this is for: a quoted message of ours > the focus item > a key in the text > ask.
       const route = routeTarget(nm, getFocus(), { isOpen: questionIsOpen, candidates: files ? waitingRefs() : [] });

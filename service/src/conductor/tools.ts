@@ -134,9 +134,9 @@ type StartOne =
   | { kind: "ask"; ask: ToolAsk };
 
 /** Tests: replace `git clone` (no network in tests). */
-let cloner = (repoUrl: string, dir: string): void => { execFileSync("git", ["clone", "--quiet", repoUrl, dir], { stdio: "ignore", timeout: 10 * 60_000 }); };
+let cloner = (repoUrl: string, dir: string): void => { execFileSync("git", ["clone", "--quiet", repoUrl, dir], { windowsHide: true, stdio: "ignore", timeout: 10 * 60_000 }); };
 export function setCloner(fn: ((repoUrl: string, dir: string) => void) | undefined): void {
-  cloner = fn ?? ((u, d) => { execFileSync("git", ["clone", "--quiet", u, d], { stdio: "ignore", timeout: 10 * 60_000 }); });
+  cloner = fn ?? ((u, d) => { execFileSync("git", ["clone", "--quiet", u, d], { windowsHide: true, stdio: "ignore", timeout: 10 * 60_000 }); });
 }
 
 /** Repositories of a ticket's project that are not on this computer (M6). */
@@ -578,7 +578,11 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
       // a batch, epic or sprint pauses with everything in it (each child is resumed with it)
       const { treeOf } = await import("../kernel/items.js");
       const container = ["batch", "epic", "sprint"].includes(String((t as any).level)) || t.kind === "scope";
-      const members = container ? treeOf(t.id).filter((x: any) => x.id !== t.id && !["DONE", "CANCELLED", "FAILED", "MERGED", "PR_OPEN", "PAUSED"].includes(x.state)) : [];
+      const open = (x: any) => x.id !== t.id && !["DONE", "CANCELLED", "FAILED", "MERGED", "PR_OPEN", "PAUSED"].includes(x.state);
+      // a ticket split across repositories pauses with its parts – otherwise a part's agent keeps working (19 Nov)
+      const { partsOf } = await import("../engine/tasks.js");
+      const parts = t.playbook === "dev-lead" ? partsOf(t.id).filter(open) : [];
+      const members = [...(container ? treeOf(t.id).filter(open) : []), ...parts];
       for (const x of [t, ...members] as any[]) {
         stopItemJobs(x.id, "paused by you");
         const cur = getTask(x.id)!;
@@ -586,7 +590,7 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
         mergeData(x.id, { pausedByUser: true, ...(x.id !== t.id ? { pausedWith: t.id } : {}), ...(untilIso ? { pausedUntil: untilIso } : {}) });
       }
       recordUndo({ kind: "pause", itemId: t.id, ref, at: Date.now() });
-      return said(`⏸️ Paused ${ref}${members.length ? ` and its ${members.length} ticket${members.length === 1 ? "" : "s"}` : ""}${untilText}${notUnderstood}. Say "resume ${ref}" to continue${untilIso ? " earlier" : ""}.`);
+      return said(`⏸️ Paused ${ref}${members.length ? (parts.length === members.length ? ` in ${parts.length === 2 ? "both" : parts.length} repositories` : ` and its ${members.length} ticket${members.length === 1 ? "" : "s"}`) : ""}${untilText}${notUnderstood}. Say "resume ${ref}" to continue${untilIso ? " earlier" : ""}.`);
     }
     case "resume": {
       if (!t) {

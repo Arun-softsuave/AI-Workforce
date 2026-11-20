@@ -6,9 +6,11 @@ import type { ProjectConfig } from "../core/config.js";
 import { loadProjects } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { getSecret } from "../core/secrets.js";
-import { getMeta, setMeta } from "../core/db.js";
+import { getMeta, setMeta, audit } from "../core/db.js";
+import { sha256 } from "../core/util.js";
 import { logger } from "../core/log.js";
 import * as G from "../git/git.js";
+import { detectCiPipeline } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
 
 /**
@@ -19,8 +21,9 @@ import { profileOf, type TestProfile } from "./testProfile.js";
  *    1. the database in the project's .env (shared or local) – when its login really works
  *    2. otherwise a temporary database on this computer's database server (created, migrated, dropped afterwards)
  *    3. otherwise a temporary database in Docker (Docker Desktop is started when it is installed)
- *  Test suites NEVER use the .env database – they drop and recreate tables. They always get a temporary database
- *  (local server first, Docker second); without one they do not run at all.
+ *  Test suites (workflow.testDatabase "env", the default – your decision): the .env TEST database when the .env names
+ *  one (TEST_DATABASE_URL…, may be shared – suites then run one at a time, see withTestDbLock), else the .env database.
+ *  workflow.testDatabase "temp": a temporary database (local server first, Docker second); without one they do not run.
  *  Ports: always free ones; the developer's own running servers are never touched.
  *  Demo login: the team's test account (the profile's login variables, e.g. E2E_EMAIL / E2E_PASSWORD) or the one
  *  saved with `aiw qa account <project>`. Real people's accounts are never used; no user is created in a login service.
@@ -79,6 +82,44 @@ const isLocalHost = (h: string) => /^(localhost|127\.0\.0\.1|::1|0\.0\.0\.0)$/i.
 export const redactUrl = (u: string) => u.replace(/\/\/[^@/]*@/, "//***@");
 const firstOf = (env: Record<string, string>, keys: string[]) => keys.map((k) => env[k]).find(Boolean);
 
+/**
+ * .env variables that name a database meant ONLY for test suites (TEST_DATABASE_URL, TEST_DB_URL, DATABASE_URL_TEST…).
+ * Test suites read them from the process environment, and task workspaces have no .env, so they are passed on.
+ */
+const TEST_DB_VAR = /^TEST_(DATABASE|DB)(_[A-Z0-9]+)*$|^(DATABASE|DB)(_URL)?_TEST(_[A-Z0-9]+)*$/;
+export const isTestDbVar = (k: string) => TEST_DB_VAR.test(k);
+
+/** A stable key for the test database a suite environment points at (host:port/db), or undefined when it names none. */
+export function testDbLockKey(env?: Record<string, string>): string | undefined {
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (!isTestDbVar(k)) continue;
+    const u = parseDbUrl(v);
+    if (u) return `${u.host.toLowerCase()}:${u.port}/${u.db}`;
+  }
+  return undefined;
+}
+
+/**
+ * Run one test suite at a time per shared test database. Suites drop and recreate every table, so two at once (parallel
+ * tasks, QA, the coding agent's run_tests) would wipe each other's tables. A lock folder works across processes; a
+ * stale one (crashed run) is taken over, and a wait longer than waitMs runs anyway rather than blocking the work.
+ */
+export async function withTestDbLock<T>(key: string | undefined, fn: () => Promise<T>, opts: { waitMs?: number; staleMs?: number; pollMs?: number } = {}): Promise<T> {
+  if (!key) return fn();
+  const waitMs = opts.waitMs ?? 60 * 60_000, staleMs = opts.staleMs ?? 45 * 60_000, pollMs = opts.pollMs ?? 2000;
+  const { createHash } = await import("node:crypto");
+  const dir = path.join(ensureDir(path.join(paths.home(), "locks")), `testdb-${createHash("sha1").update(key).digest("hex").slice(0, 16)}`);
+  const start = Date.now();
+  let held = false;
+  while (!held) {
+    try { fs.mkdirSync(dir); held = true; break; } catch (e: any) { if (e?.code !== "EEXIST") break; }   // can't lock at all: run unlocked
+    try { if (Date.now() - fs.statSync(dir).mtimeMs > staleMs) { fs.rmSync(dir, { recursive: true, force: true }); continue; } } catch { continue; }
+    if (Date.now() - start > waitMs) { logger.warn(`test database ${key} still busy – running anyway`); break; }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  try { return await fn(); } finally { if (held) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+}
+
 // ------------------------------------------------------------------ the project (from its test profile)
 
 /** Kept for callers that only need "is this a Python backend". */
@@ -95,8 +136,106 @@ export function testsNeedDatabase(project: ProjectConfig): boolean {
   return p.database.engine !== "none" && !!p.testCommand;
 }
 
+// ------------------------------------------------------------------ the Python environment a lockfile asks for
+//
+// 20 Nov: the live backend ran with the main clone's .venv-local (made 29 Oct). The branch's uv.lock pins openai 3.48
+// (the `decisions` API, required since 12 Nov); the folder had 3.7 – every chat message answered 500 and no screenshot
+// could show the change. The repository's .venv was made by another Windows user and could not start at all. Now
+// whatever runs a branch's Python code (tests, CI checks, the live backend, accepting recorded results) uses an
+// environment built from THAT folder's lockfile: the plugin's own, one per lockfile content, under its home – never the
+// developer's .venv. Rebuilt automatically when the lockfile changes.
+
+let uvPath: string | null | undefined = null;          // null = not looked for yet
+/** uv: on PATH, or the plugin's own copy (installed once into its tools folder with a working Python's pip). */
+export async function uvBinary(): Promise<string | undefined> {
+  if (uvPath !== null) return uvPath;
+  const works = (b: string) => { try { execFileSync(b, ["--version"], { stdio: "pipe", timeout: 20_000, windowsHide: true }); return true; } catch { return false; } };
+  if (works("uv")) return (uvPath = "uv");
+  const win = process.platform === "win32";
+  const tools = path.join(paths.home(), "tools", "uv");
+  const bin = path.join(tools, win ? "Scripts" : "bin", win ? "uv.exe" : "uv");
+  if (fs.existsSync(bin) && works(bin)) return (uvPath = bin);
+  if (process.env.AIW_NO_TOOL_INSTALL) return (uvPath = undefined);
+  for (const py of win ? ["py -3", "python"] : ["python3", "python"]) {
+    const v = await G.runCommand(`${py} -m venv "${tools}"`, paths.home(), 5 * 60_000);
+    if (v.code !== 0) continue;
+    const pip = await G.runCommand(`"${path.join(tools, win ? "Scripts" : "bin", win ? "python.exe" : "python")}" -m pip install --quiet --disable-pip-version-check uv`, paths.home(), 10 * 60_000);
+    if (pip.code === 0 && works(bin)) { logger.info("uv installed for the plugin", { at: bin }); return (uvPath = bin); }
+  }
+  logger.warn("uv could not be installed – lockfile environments are off");
+  return (uvPath = undefined);
+}
+
+/** The plugin's environment for a folder's uv.lock (+ pyproject): where it lives and the content key it was built from. */
+export function lockedEnvFor(dir: string): { key: string; envDir: string; python: string } | undefined {
+  const lock = path.join(dir, "uv.lock");
+  if (!fs.existsSync(lock)) return undefined;
+  let text = "";
+  try { text = fs.readFileSync(lock, "utf8") + (fs.existsSync(path.join(dir, "pyproject.toml")) ? fs.readFileSync(path.join(dir, "pyproject.toml"), "utf8") : ""); } catch { return undefined; }
+  const key = sha256(text.replace(/\r\n/g, "\n")).slice(0, 16);
+  const envDir = path.join(paths.home(), "envs", `py-${key}`);
+  const win = process.platform === "win32";
+  return { key, envDir, python: path.join(envDir, win ? "Scripts" : "bin", win ? "python.exe" : "python") };
+}
+
+/** That environment's Python when it is built and matches the lockfile now; else undefined. */
+export function lockedPython(dir: string | undefined): string | undefined {
+  const e = dir ? lockedEnvFor(dir) : undefined;
+  if (!e || !fs.existsSync(e.python)) return undefined;
+  try { return fs.readFileSync(path.join(e.envDir, ".aiw-lock"), "utf8").trim() === e.key ? e.python : undefined; } catch { return undefined; }
+}
+
+const building = new Map<string, Promise<{ python?: string; error?: string }>>();
+/**
+ * Build (once per lockfile content) the environment a folder's uv.lock asks for: `uv sync --frozen` into the plugin's
+ * own folder, without installing the project itself (its code runs from the folder, PYTHONPATH). Nothing when the
+ * folder has no uv.lock. Old environments are removed (the 4 newest stay).
+ */
+export async function ensureLockedEnv(dir: string): Promise<{ python?: string; error?: string }> {
+  const e = lockedEnvFor(dir);
+  if (!e) return {};
+  const ready = lockedPython(dir);
+  if (ready) return { python: ready };
+  const running = building.get(e.key);
+  if (running) return running;
+  const job = (async () => {
+    const uv = await uvBinary();
+    if (!uv) return { error: "uv is not available on this computer, so the lockfile's packages cannot be installed" };
+    fs.rmSync(e.envDir, { recursive: true, force: true });
+    ensureDir(path.dirname(e.envDir));
+    const r = await G.runCommand(`"${uv}" sync --frozen --no-install-project`, dir, 30 * 60_000, { UV_PROJECT_ENVIRONMENT: e.envDir, VIRTUAL_ENV: "" });
+    if (r.code !== 0) return { error: `installing the lockfile's packages failed: ${r.output.split(/\r?\n/).filter(Boolean).slice(-4).join(" | ").slice(0, 600)}` };
+    fs.writeFileSync(path.join(e.envDir, ".aiw-lock"), e.key);
+    audit("service", "env.locked_built", undefined, { dir, env: e.envDir });
+    try {
+      const root = path.dirname(e.envDir);
+      const old = fs.readdirSync(root).filter((d) => d.startsWith("py-")).map((d) => ({ d, at: fs.statSync(path.join(root, d)).mtimeMs })).sort((a, b) => b.at - a.at).slice(4);
+      for (const { d } of old) fs.rmSync(path.join(root, d), { recursive: true, force: true });
+    } catch { /* best effort */ }
+    return { python: e.python };
+  })().finally(() => building.delete(e.key));
+  building.set(e.key, job);
+  return job;
+}
+
+/**
+ * A command line with its Python pointed at the folder's lockfile environment (when built): a virtualenv's python
+ * (".venv-local\Scripts\python.exe", "venv/bin/python", quoted or not) or a bare `python` at the start. Unchanged otherwise.
+ */
+export function useLockedPython(cmd: string, dir: string | undefined): string {
+  const py = lockedPython(dir);
+  if (!py || !cmd) return cmd;
+  const q = `"${py}"`;
+  return cmd
+    .replace(/"[^"]*[\\/](?:\.?venv[^\\/"]*|env)[\\/](?:Scripts|bin)[\\/]python3?(?:\.exe)?"/gi, q)
+    .replace(/(^|\s)(?:[^\s"]*[\\/])?(?:\.?venv[^\\/\s"]*|env)[\\/](?:Scripts|bin)[\\/]python3?(?:\.exe)?(?=\s|$)/gi, (_m, pre) => `${pre}${q}`)
+    .replace(/^(python3?|py)(\.exe)?(?=\s)/i, q);
+}
+
 /** The first Python of the project that can actually run (a broken .venv is skipped). */
 export function findPython(dir: string): string | undefined {
+  const locked = lockedPython(dir);
+  if (locked) return locked;
   const win = process.platform === "win32";
   const cands = [".venv-local", ".venv", "venv", "env"].map((v) => path.join(dir, v, win ? "Scripts" : "bin", win ? "python.exe" : "python")).filter((p) => fs.existsSync(p));
   for (const py of [...cands, win ? "python" : "python3"]) {
@@ -106,10 +245,12 @@ export function findPython(dir: string): string | undefined {
 }
 
 /** Fill {python} / {port} in a profile command; undefined when it needs a Python and none works. */
-function fill(cmd: string, dir: string, port?: number): string | undefined {
+function fill(cmd: string, dir: string, port?: number, codeDir?: string): string | undefined {
   if (!cmd) return undefined;
   let out = cmd;
-  if (out.includes("{python}")) { const py = findPython(dir); if (!py) return undefined; out = out.split("{python}").join(`"${py}"`); }
+  // the Python of the folder whose code runs (its lockfile environment), else the project's working one
+  if (out.includes("{python}")) { const py = lockedPython(codeDir) ?? findPython(dir); if (!py) return undefined; out = out.split("{python}").join(`"${py}"`); }
+  if (codeDir) out = useLockedPython(out, codeDir);
   if (port !== undefined) out = out.split("{port}").join(String(port));
   return out;
 }
@@ -228,6 +369,41 @@ async function dockerServer(kind: keyof typeof IMAGES, tag: string, image?: stri
   }
 }
 
+/**
+ * A CI job's service containers, started as the workflow defines them (its image, its env) on FREE local ports, so the
+ * job can run here (19 Nov: the regression eval needs pgvector Postgres + Redis). `env(job)` points the job's settings
+ * that name localhost:<container port> at the local ports. stop() removes the containers. Undefined without Docker.
+ */
+export async function startCiServices(services: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[] }[], tag: string): Promise<{ env: (e: Record<string, string>) => Record<string, string>; stop: () => void } | { error: string }> {
+  if (!services.length) return { env: (e) => e, stop: () => {} };
+  if (!(await dockerReady())) return { error: "Docker is not available to start the job's services" };
+  const names: string[] = [];
+  const map = new Map<number, number>();                     // the port the job expects → the local one
+  const stop = () => { for (const n of names) { try { docker(["rm", "-f", n], 60_000); } catch { /* gone */ } } };
+  try {
+    for (const s of services) {
+      const name = `aiw-ci-${tag}-${s.name}`.toLowerCase().replace(/[^a-z0-9_.-]/g, "-").slice(0, 60);
+      try { docker(["rm", "-f", name], 30_000); } catch { /* not there */ }
+      const ports: string[] = [];
+      for (const p of s.ports) { const local = await freePort(); map.set(p.host, local); ports.push("-p", `127.0.0.1:${local}:${p.container}`); }
+      docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, s.image], 15 * 60_000);
+      names.push(name);
+      for (const p of s.ports) for (let i = 0; i < 90 && !(await reachable("127.0.0.1", map.get(p.host)!)); i++) await new Promise((r) => setTimeout(r, 1000));
+      // a database answers on its port a moment before it accepts logins: ask it when the image has the tool
+      for (let i = 0; i < 30; i++) {
+        try { docker(["exec", name, "pg_isready"], 10_000); break; } catch (e: any) { if (/executable file not found|not found in \$PATH|OCI runtime/i.test(String(e.stderr ?? e.message))) break; }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+    const env = (e: Record<string, string>) => Object.fromEntries(Object.entries(e).map(([k, v]) => [k, v.replace(/\b(localhost|127\.0\.0\.1|0\.0\.0\.0)(:)(\d+)\b/g, (m, _h, _c, port) => (map.has(Number(port)) ? `127.0.0.1:${map.get(Number(port))}` : m))]));
+    return { env, stop };
+  } catch (e: any) {
+    stop();
+    return { error: `the job's services could not start: ${String(e.stderr ?? e.message).split("\n").filter(Boolean).pop()}` };
+  }
+}
+
 // ------------------------------------------------------------------ databases
 
 export interface TempDb { where: "local" | "docker" | "file"; asyncUrl: string; syncUrl: string; cleanup: () => void }
@@ -276,7 +452,9 @@ export async function tempDatabase(project: ProjectConfig, tag: string): Promise
     if (!candidates.length) errors.push(`no local database login (run \`aiw qa database ${project.id}\` once)`);
   }
   // the profile says which extensions the schema needs (e.g. pgvector) – use an image that has them
-  const image = engine === "postgres" && /pgvector|\bvector extension/i.test(`${prof.notes} ${JSON.stringify(prof.database)}`) ? "pgvector/pgvector:pg16" : undefined;
+  // …or the database image the repository's own CI runs its tests with (20 Nov: a branch's migrations need the
+  // `vector` extension; CI uses pgvector/pgvector:pg16, the plain image would fail the migration)
+  const image = ciDatabaseImage(project, engine) ?? (engine === "postgres" && /pgvector|\bvector extension/i.test(`${prof.notes} ${JSON.stringify(prof.database)}`) ? "pgvector/pgvector:pg16" : undefined);
   const d = await dockerServer(engine as "postgres" | "mysql" | "mongo", name, image);
   if (d) {
     const sync = dbUrl(d.url);
@@ -312,11 +490,24 @@ export async function testEnvironment(project: ProjectConfig, wt: string, tag: s
   if ("error" in db) return db;
   const dotenv = readDotEnv(project.local.path);
   const cache = await cacheFor(prof, dotenv, tag);
-  const env: Record<string, string> = { CI: "1" };
+  // the same secret test settings (`aiw qa env`) and quiet switches as on the .env database; the database is ours
+  let saved: Record<string, string> = {};
+  try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
+  const env: Record<string, string> = { CI: "1", ...saved };
+  for (const q of prof.quietEnv ?? []) if (q.name) env[q.name] = q.value;
   if (prof.language === "python") env.PYTHONPATH = wt;
   if (dotenv.APP_ENV) env.APP_ENV = /prod/i.test(dotenv.APP_ENV) ? "test" : dotenv.APP_ENV;
   for (const k of prof.database.urlVars) env[k] = db.asyncUrl;
   for (const k of prof.database.syncUrlVars) env[k] = db.syncUrl;
+  // a suite that reads its own variable (TEST_DATABASE_URL…) gets the temporary database too – otherwise it would still
+  // go to the test database the .env names (19 Nov: a shared one in another region, ~20 minutes per run). Same driver
+  // as that variable (an async URL stays async).
+  for (const [k, v] of Object.entries(dotenv)) {
+    if (!isTestDbVar(k) || !parseDbUrl(v)) continue;
+    const scheme = /^([a-z0-9+]+):\/\//i.exec(v)?.[1];
+    const async = scheme && /\+(asyncpg|aiomysql|asyncmy|aiosqlite|psycopg_async)/i.test(scheme);
+    env[k] = async ? db.asyncUrl.replace(/^[a-z0-9+]+:\/\//i, `${scheme}://`) : db.syncUrl;
+  }
   if (cache.key && cache.url) env[cache.key] = cache.url;
   return { env, where: `a ${db.where === "file" ? "temporary file" : `${db.where} temporary`} database${cache.key && !cache.url ? ", no cache" : ""}`, cleanup: () => { db.cleanup(); cache.cleanup?.(); } };
 }
@@ -338,6 +529,16 @@ export async function envTestEnvironment(project: ProjectConfig, wt: string): Pr
   const quiet = (prof.quietEnv ?? []).map((q) => q.name).filter(Boolean);
   if (prof.database.engine === "none") return { env, where: "no database", cleanup: () => {} };
   const all = { ...dotenv, ...saved };
+  // a database the .env names for test suites only (e.g. TEST_DATABASE_URL, possibly on a shared server) is passed on:
+  // the suite reads it from the environment, and a task workspace has no .env of its own
+  const testVars = Object.entries(all).filter(([k, v]) => isTestDbVar(k) && parseDbUrl(v));
+  for (const [k, v] of testVars) env[k] = v;
+  if (testVars.length) {
+    const [k, v] = testVars[0];
+    const t = parseDbUrl(v)!;
+    if (!(await reachable(t.host, t.port))) return { error: `the test database in .env (${k}: ${redactUrl(v)}) is not reachable` };
+    return { env, where: `the .env test database (${t.db}${isLocalHost(t.host) ? "" : ", shared – one suite at a time"})${quiet.length ? `, background work off (${quiet.join(", ")})` : ""}`, cleanup: () => {} };
+  }
   const raw = firstOf(all, [...prof.database.syncUrlVars, ...prof.database.urlVars]);
   if (prof.database.engine === "sqlite") return { env, where: "the .env database (SQLite file)", cleanup: () => {} };
   const u = parseDbUrl(raw);
@@ -353,7 +554,7 @@ export async function suiteEnvironment(project: ProjectConfig, wt: string, tag: 
 
 // ------------------------------------------------------------------ the running backend (QA live checks)
 
-export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void> }
+export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean }
 
 /**
  * Start a backend (at a commit) on a free port, the way its profile says. Database: the .env one first (shared or
@@ -363,12 +564,16 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   const prof = profileOf(project);
   const repo = project.local.path;
   const port = await freePort();
-  const startCmd = fill(prof.start, repo, port);
-  if (!startCmd) return { error: prof.start ? `no working runtime to start ${project.id} (e.g. no working Python)` : `don't know how to start ${project.id} (set qa.profile.start in projects.yaml)` };
+  if (!prof.start) return { error: `don't know how to start ${project.id} (set qa.profile.start in projects.yaml)` };
   const dotenv = readDotEnv(repo);
   const wt = path.join(ensureDir(path.join(paths.worktrees(), project.id)), `${tag}-api`);
   if (fs.existsSync(wt)) G.removeWorktree(repo, wt);
   G.git(repo, ["worktree", "add", "--detach", wt, sha]);
+  // the packages THIS commit's lockfile asks for (20 Nov: an old environment made every chat message a 500)
+  const locked = await ensureLockedEnv(wt);
+  if (locked.error) log(`backend ${project.id}: ${locked.error} – using the project's own environment`);
+  const startCmd = fill(prof.start, repo, port, wt);
+  if (!startCmd) { try { G.removeWorktree(repo, wt); } catch { /* best effort */ } return { error: `no working runtime to start ${project.id} (e.g. no working Python)` }; }
   const links = project.conventions?.env?.linkedDirs ?? [];
   for (const d of links) { const src = path.join(repo, d); if (fs.existsSync(src) && !fs.existsSync(path.join(wt, d))) { try { fs.symlinkSync(src, path.join(wt, d), "junction"); } catch { /* optional */ } } }
   const cleanups: (() => void)[] = [() => { try { G.removeWorktree(repo, wt); } catch { /* best effort */ } }];
@@ -378,9 +583,13 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   const env: Record<string, string> = { ...dotenv, ...saved };
   if (prof.language === "python") env.PYTHONPATH = wt;
   let dbWhere = "no database";
+  let ownDb = false;
   if (prof.database.engine !== "none") {
     const envDb = parseDbUrl(firstOf(dotenv, [...prof.database.syncUrlVars, ...prof.database.urlVars]));
-    if (envDb && await loginWorks(project, prof.database.engine, envDb)) {
+    // 20 Nov: KAN-54 adds a table (a migration); the .env database (shared) has not got it, so every edit answered 500.
+    // The plugin never migrates the .env database – a branch with new migrations runs on a temporary one instead.
+    ownDb = !!prof.migrate && branchAddsMigrations(project, wt);
+    if (envDb && !ownDb && await loginWorks(project, prof.database.engine, envDb)) {
       dbWhere = `${isLocalHost(envDb.host) ? "the local" : "the shared"} database from .env (${envDb.db})`;
       // a shared database: no background workers / schedulers / real emails from this test copy (the profile says how)
       // M8: background workers, schedulers, real emails and payments stay off whenever the plugin runs the app
@@ -392,8 +601,8 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
       cleanups.push(db.cleanup);
       for (const k of prof.database.urlVars) env[k] = db.asyncUrl;
       for (const k of prof.database.syncUrlVars) env[k] = db.syncUrl;
-      dbWhere = `a ${db.where} temporary database`;
-      const migrate = fill(prof.migrate, repo);
+      dbWhere = `a ${db.where} temporary database${ownDb ? " with this branch's migrations (the .env database has not got them)" : ""}`;
+      const migrate = fill(prof.migrate, repo, undefined, wt);
       if (migrate) {
         const m = await G.runCommand(migrate, wt, 10 * 60_000, env);
         if (m.code !== 0) { cleanups.forEach((c) => c()); return { error: `the database setup (${prof.migrate}) failed: ${m.output.split(/\r?\n/).filter(Boolean).slice(-3).join(" | ")}` }; }
@@ -403,12 +612,12 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   const cache = await cacheFor(prof, dotenv, tag);
   if (cache.key && cache.url) env[cache.key] = cache.url;
   if (cache.cleanup) cleanups.push(cache.cleanup);
-  if (prof.build) { const b = await G.runCommand(fill(prof.build, repo, port)!, wt, 15 * 60_000, env); if (b.code !== 0) { cleanups.forEach((c) => c()); return { error: `the backend did not build: ${b.output.split(/\r?\n/).filter(Boolean).slice(-3).join(" | ")}` }; } }
+  if (prof.build) { const b = await G.runCommand(fill(prof.build, repo, port, wt)!, wt, 15 * 60_000, env); if (b.code !== 0) { cleanups.forEach((c) => c()); return { error: `the backend did not build: ${b.output.split(/\r?\n/).filter(Boolean).slice(-3).join(" | ")}` }; } }
   log(`backend ${project.id}: ${prof.start} – ${dbWhere}`);
   const out: string[] = [];
   const child: ChildProcess = spawn(process.platform === "win32" ? "cmd.exe" : "/bin/sh", process.platform === "win32" ? ["/d", "/s", "/c", `"${startCmd}"`] : ["-c", startCmd],
     { cwd: wt, env: { ...process.env, ...env, PORT: String(port) }, windowsHide: true, windowsVerbatimArguments: process.platform === "win32", stdio: ["ignore", "pipe", "pipe"] });
-  const keep = (b: Buffer) => { out.push(b.toString()); if (out.length > 200) out.splice(0, out.length - 200); };
+  const keep = (b: Buffer) => { out.push(b.toString()); if (out.length > 1000) out.splice(0, out.length - 1000); };
   child.stdout?.on("data", keep); child.stderr?.on("data", keep);
   let exited = false;
   child.on("exit", () => { exited = true; });
@@ -423,7 +632,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   const origin = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 180 && !exited; i++) {                             // models may warm up for a few minutes
     // a health check may be slow (e.g. it retries a cache) – give each try 10 s; any HTTP answer means it is up
-    try { const r = await fetch(`${origin}${prof.health || "/"}`, { signal: AbortSignal.timeout(10_000) }); if (r.status < 500 || r.status === 503) return { api: origin, origin, port, db: dbWhere, stop }; } catch { /* not yet */ }
+    try { const r = await fetch(`${origin}${prof.health || "/"}`, { signal: AbortSignal.timeout(10_000) }); if (r.status < 500 || r.status === 503) return { api: origin, origin, port, db: dbWhere, stop, log: () => out.join(""), ownDb }; } catch { /* not yet */ }
     await new Promise((r) => setTimeout(r, 2000));
   }
   const tail = out.join("").split(/\r?\n/).filter(Boolean).slice(-6).join(" | ");
@@ -456,7 +665,7 @@ export function backendOf(frontend: ProjectConfig): ProjectConfig | undefined {
 
 // ------------------------------------------------------------------ a frontend with its real local backend
 
-export interface Live { env: Record<string, string>; note: string; stop: () => Promise<void> }
+export interface Live { env: Record<string, string>; note: string; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void> }
 
 /**
  * For a frontend: start its backend locally (the same ticket's backend change when there is one, else the latest base
@@ -467,30 +676,60 @@ export interface Live { env: Record<string, string>; note: string; stop: () => P
  * Ask ONCE (per product, again after 7 days) in Teams for a way to sign in. The safe way is the hidden-input commands on
  * this computer; a token pasted in the bot chat also works but stays in the chat history.
  */
-async function askForLogin(frontend: ProjectConfig, why: string): Promise<void> {
+/**
+ * Ask in Teams for a login to the live local app. `waiting`: the ticket that waits for it (a frontend PR needs its
+ * screenshots) – then it is asked again at most once an hour; otherwise at most once a week (the work goes on).
+ */
+export async function askForLogin(frontend: ProjectConfig, why: string, waiting?: string): Promise<void> {
   const k = `qa.login.asked:${frontend.id}`;
   const last = getMeta(k);
-  if (last && Date.now() - new Date(last).getTime() < 7 * 86_400_000) return;
+  if (last && Date.now() - new Date(last).getTime() < (waiting ? 3_600_000 : 7 * 86_400_000)) return;
   setMeta(k, new Date().toISOString());
   setMeta("qa.token.asked", frontend.id);
+  const backend = backendOf(frontend);
   const { notify } = await import("../notify/router.js");
-  await notify({ kind: "info", taskRef: frontend.id, dedupeKey: `qa-login:${frontend.id}:${new Date().toISOString().slice(0, 10)}`, title: `🔑 QA can't sign in to the local ${frontend.id} app`,
+  // 19 Nov: only the backend's cloud keys are asked for – the plugin makes and keeps its own test account (email,
+  // password, MFA). WHICH keys is read from the backend's own .env (AWS, Azure, Google… whatever it uses).
+  const keys = backend ? cloudKeyNames(backend) : [];
+  const what = keys.length ? (keys.every((k) => k.startsWith("AWS_")) ? "AWS keys" : "cloud keys") : "cloud keys";
+  await notify({ kind: waiting ? "needs_info" : "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login:${frontend.id}:${Date.now()}`, title: waiting ? `🔑 ${waiting}: please send fresh ${what} for the PR screenshots` : `🔑 Please send fresh ${what} for testing ${frontend.id}`,
     body: [
-      `To test the real app on this computer (live screenshots and browser checks), QA needs a signed-in session. Right now: ${why}.`,
-      "Until then the work continues, and those checks are marked **not tested in the live local app**.",
-      `Any ONE of these, run on this computer (input is hidden, kept in the Windows credential vault):\n- \`aiw qa token ${frontend.id}\` – paste an access token (and refresh token) of a test session; it is renewed automatically\n- \`aiw qa account ${frontend.id} <demo email> --totp\` – a demo account with its authenticator secret, so MFA is answered automatically`,
-      `Or reply here with: qa token <access token> [refresh token] – this works, but the token then stays in this chat's history.`,
+      `To sign in to the real app on this computer I run ${backend?.id ?? "the backend"} locally, and its sign-in needs working ${what}. ${why.length < 300 ? `Right now: ${why}.` : ""}`,
+      waiting ? `**${waiting} waits** – its PR goes out with real screenshots, so it continues as soon as you reply.` : "Until then the work continues, and those checks are marked **not tested in the live local app**.",
+      keys.length
+        ? `**Reply here with ${keys.length === 1 ? "the line" : `the ${keys.length} lines`}** (or quote this message):\n${keys.map((k) => `\`SET ${k}=…\``).join("\n")}`
+        : `**Reply here with the keys the backend needs**, one per line, as \`SET NAME=value\` (the names its .env uses).`,
+      "I create and keep my own test account (a qa-demo-…@example.com address that receives no mail, its password and MFA) – nothing else is needed from you. The keys are saved in the Windows credential vault on this computer only; this chat's log keeps just the names.",
     ].join("\n\n") }).catch(() => {});
 }
 
-export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string): Promise<Live | { reason: string }> {
+/**
+ * The cloud-credential settings a backend's .env holds (names only, values are never read for this): AWS, Azure,
+ * Google and generic access-key / secret / session-token names – the keys its sign-in service needs to run locally.
+ */
+const CLOUD_KEY = /^(AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)|AZURE_(CLIENT_ID|CLIENT_SECRET|TENANT_ID)|GOOGLE_APPLICATION_CREDENTIALS|GCP_[A-Z_]*(KEY|CREDENTIALS)[A-Z_]*|[A-Z0-9_]*_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN))$/;
+export function cloudKeyNames(backend: ProjectConfig): string[] {
+  const env = readDotEnv(backend.local.path);
+  const order = (k: string) => (/ACCESS_KEY_ID|CLIENT_ID/.test(k) ? 0 : /SECRET/.test(k) ? 1 : /SESSION|TENANT/.test(k) ? 2 : 3);
+  return Object.keys(env).filter((k) => CLOUD_KEY.test(k)).sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+}
+
+/**
+ * Why a frontend's screenshots were not taken in the live local app because of the LOGIN (none saved, refused, expired) –
+ * the one gap a reply in Teams can close. Undefined when they were, or when something else stopped them (no paired
+ * backend, a build error, a crash) – that is reported in the PR as before.
+ */
+export function liveLoginProblem(frontend: ProjectConfig, shots?: { taken?: boolean; reason?: string; problems?: string[] }): string | undefined {
+  if (!backendOf(frontend) || !shots) return undefined;
+  const lines = [shots.reason ?? "", ...(shots.problems ?? [])];
+  const hit = lines.find((l) => /no login for the live local app|login failed|session has expired|renewing the saved session failed|authenticator code|needs an authenticator|no saved session|creating the test account failed|test account could not sign in|authenticator setup failed|could not sign in|cloud keys|AWS keys/i.test(l));
+  return hit ? hit.replace(/^not tested in the live local app – /, "").replace(/ \(fake API answers were used\)$/, "") : undefined;
+}
+
+export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true): Promise<Live | { reason: string }> {
   const backend = backendOf(frontend);
   if (!backend) return { reason: "no backend repository is paired with this frontend" };
-  const account = demoAccount(frontend);
-  if (!account && !getSecret(`qa.${frontend.id}.session`)) {
-    await askForLogin(frontend, "there is no saved session and no demo account");
-    return { reason: "no login for the live local app yet (asked in Teams)" };
-  }
+  let account = demoAccount(frontend);
   let sha = partSha;
   if (!sha && ticketKey) {
     try {
@@ -508,11 +747,33 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   const apiPath = fe.frontend.apiPath || be.frontend.apiPath || "/api";
   const api = `${stack.origin}${apiPath}`;
   // a signed-in session: saved → renewed → demo login (+ authenticator code); otherwise ask once and go on without
-  const { getSession } = await import("./qaSession.js");
-  const session = await getSession(frontend, backend, api, account);
+  const { getSession, createDemoAccount } = await import("./qaSession.js");
+  // a temporary database knows none of the saved accounts: a throwaway account for this run (never saved, so the
+  // shared database's account is kept); otherwise a FRESH sign-in – never a saved refresh token (20 Nov: two runs
+  // reused one, the backend's reuse protection revoked every session of the account → 401 on every call)
+  if (stack.ownDb) account = undefined;
+  let totpSecret: string | undefined;
+  // a backend that has just started can drop the first requests (20 Nov: "fetch failed" on the sign-up): a network
+  // failure – not an answer – is tried again, up to 3 times
+  const again = async <T,>(f: () => Promise<T | { reason: string }>): Promise<T | { reason: string }> => {
+    let r = await f();
+    for (let i = 0; i < 3 && typeof r === "object" && r !== null && "reason" in r && /fetch failed|ECONNRESET|ECONNREFUSED|socket hang up|other side closed|aborted/i.test(String((r as any).reason)); i++) {
+      await new Promise((ok) => setTimeout(ok, 5_000));
+      r = await f();
+    }
+    return r;
+  };
+  let session = stack.ownDb ? { reason: "a temporary database has no account yet" } as { reason: string } : await again(() => getSession(frontend, backend, api, account, { fresh: true }));
+  // no account yet (or the saved one is refused): the plugin makes its own test account through the app's real sign-up
+  if ("reason" in session && (stack.ownDb || !account || /login failed \(HTTP 401/.test(session.reason))) {
+    const made = await again(() => createDemoAccount(frontend, backend, api, { keep: !stack.ownDb }));
+    session = "reason" in made ? { reason: `${session.reason}; ${made.reason}` } : made;
+    if (!("reason" in made) && made.made) { account = { email: made.made.email, password: made.made.password, source: "made for this run" } as any; totpSecret = made.made.totp; }
+    else account = demoAccount(frontend);
+  }
   if ("reason" in session) {
     await stack.stop();
-    await askForLogin(frontend, session.reason);
+    if (ask) await askForLogin(frontend, session.reason);
     return { reason: `no login for the live local app: ${session.reason}` };
   }
   const env: Record<string, string> = {
@@ -521,13 +782,123 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
     AIW_ACCESS_COOKIE: be.login.accessCookie || "", AIW_REFRESH_COOKIE: be.login.refreshCookie || "",
   };
   for (const v of [fe.frontend.backendUrlVar || "BACKEND_ORIGIN"]) env[v] = stack.origin;
+  Object.assign(env, localApiOverrides(frontend.local.path, stack.origin));
   if (account) for (const [k, v] of [[fe.login.emailVar || "E2E_EMAIL", account.email], [fe.login.passwordVar || "E2E_PASSWORD", account.password], ["E2E_EMAIL", account.email], ["E2E_PASSWORD", account.password]]) env[k] = v;
-  return { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop };
+  // the FRONTEND's own session cookies (its middleware reads those, not the backend's) – names from its code, values from
+  // the session and the backend's "me" answer. 19 Nov: only the backend's cookie names were set, so /chat went to /login.
+  try { env.AIW_SESSION_COOKIES = JSON.stringify(await frontendSessionCookies(frontend, api, session)); } catch { /* the agent falls back to the e2e helpers */ }
+  // before each browser run: a new sign-in (a run is shorter than a session lives, so the browser never has to refresh,
+  // and no refresh token is ever used twice)
+  const signIn = account;
+  const renew = async () => {
+    if (!signIn) return;
+    const s = await getSession(frontend, backend, api, signIn, { fresh: true, totp: totpSecret });
+    if ("reason" in s) { logger.warn("renewing the live session failed", { project: frontend.id, reason: s.reason }); return; }
+    env.E2E_ACCESS_TOKEN = s.access; env.E2E_REFRESH_TOKEN = s.refresh ?? "";
+    try { env.AIW_SESSION_COOKIES = JSON.stringify(await frontendSessionCookies(frontend, api, s)); } catch { /* keep the last */ }
+  };
+  return { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop, log: stack.log, renew };
+}
+
+/**
+ * The database image the repository's CI uses for this engine (its workflows' service containers): an image whose name
+ * names the engine or a known variant of it (pgvector, postgis, timescale…), the most used one. Undefined when none.
+ */
+export function ciDatabaseImage(project: ProjectConfig, engine: string): string | undefined {
+  const re = engine === "postgres" ? /postgres|pgvector|postgis|timescale/i : engine === "mysql" ? /mysql|mariadb/i : engine === "mongo" ? /mongo/i : undefined;
+  if (!re) return undefined;
+  try {
+    const count = new Map<string, number>();
+    for (const j of detectCiPipeline(project.local.path)?.jobs ?? []) for (const sv of j.serviceSpecs ?? []) if (re.test(sv.image)) count.set(sv.image, (count.get(sv.image) ?? 0) + 1);
+    return [...count].sort((a, b) => b[1] - a[1])[0]?.[0];
+  } catch { return undefined; }
+}
+
+/** A migration file (Alembic, Django, Rails, Prisma, Knex, Flyway, plain SQL). */
+const MIGRATION_PATH = /(^|\/)(migrations?|alembic\/versions|db\/migrate|prisma\/migrations|flyway)\/|\.sql$/i;
+
+/** The commit in this folder adds or changes migrations compared with the project's base branch (its schema is newer). */
+export function branchAddsMigrations(project: ProjectConfig, wt: string): boolean {
+  try {
+    const base = G.resolveBase(project.local.path, project.conventions?.baseBranch ?? project.github?.baseBranch ?? "main").sha;
+    const mb = G.git(wt, ["merge-base", "HEAD", base], { allowFail: true }).trim();
+    return !!mb && G.changedFiles(wt, mb).some((f) => MIGRATION_PATH.test(f.replace(/\\/g, "/")));
+  } catch { return false; }
+}
+
+/**
+ * The frontend's own settings that point its API calls at a backend on THIS computer (`NEXT_PUBLIC_API_BASE_URL=
+ * http://localhost:8001/api/v1`, `VITE_API_URL=http://127.0.0.1:8000`…), read from its .env files and pointed at the
+ * live local backend instead – same path, the live backend's address. Public build-time settings are fixed into the
+ * app when it is built, so these go into the build and the run (process settings win over .env files). 20 Nov: the
+ * build kept localhost:8001, every API call was refused and the screenshots showed error screens. Only API-like
+ * settings (an /api path, or API / BACKEND / SERVER in the name) – storage, auth and other services are left alone.
+ */
+export function localApiOverrides(frontendDir: string, origin: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const files = [".env", ".env.local", ".env.development", ".env.development.local", ".env.production", ".env.production.local"];
+  const vars = readDotEnv(frontendDir, files);
+  for (const [k, v] of Object.entries(vars)) {
+    let u: URL;
+    try { u = new URL(String(v).trim()); } catch { continue; }
+    if (!/^https?:$/.test(u.protocol) || !/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(u.hostname)) continue;
+    if (!(/\/api(\/|$)/i.test(u.pathname) || /(^|_)(API|BACKEND|SERVER)(_|$)/i.test(k))) continue;
+    if (/(MINIO|S3|STORAGE|BUCKET|COGNITO|AUTH_|OAUTH|SENTRY|ANALYTICS|POSTHOG|WS_|SOCKET)/i.test(k)) continue;
+    out[k] = `${origin.replace(/\/+$/, "")}${u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "")}${u.search}`;
+  }
+  return out;
+}
+
+/**
+ * The cookies a signed-in user has in the FRONTEND, read from its own code: constants like
+ * `ACCESS_TOKEN_COOKIE = "app_access_token"`, `USER_ROLE_COOKIE = "app_user_role"` (any names), each filled from the
+ * session – access / refresh token – and from the backend's "who am I" answer – role, user id. Undefined values are left out.
+ */
+export async function frontendSessionCookies(frontend: ProjectConfig, api: string, session: { access: string; refresh?: string }): Promise<{ name: string; value: string }[]> {
+  const names = frontendCookieNames(frontend.local.path);
+  if (!names.length) return [];
+  let me: any;
+  for (const p of ["/users/me", "/auth/me", "/me", "/user", "/account/me", "/profile"]) {
+    try {
+      const r = await fetch(`${api}${p}`, { headers: { Authorization: `Bearer ${session.access}`, Accept: "application/json" }, signal: AbortSignal.timeout(10_000) });
+      if (r.ok) { const j: any = await r.json(); me = j?.data ?? j?.user ?? j; if (me && typeof me === "object") break; }
+    } catch { /* next */ }
+  }
+  const claims = (() => { try { return JSON.parse(Buffer.from(session.access.split(".")[1] ?? "", "base64url").toString("utf8")); } catch { return {}; } })();
+  const role = me?.role ?? me?.user_role ?? me?.type ?? claims.role ?? claims["custom:role"];
+  const id = me?.id ?? me?.user_id ?? me?.uuid ?? claims.sub;
+  const out: { name: string; value: string }[] = [];
+  for (const n of names) {
+    const k = n.constName.toUpperCase();
+    const value = /REFRESH/.test(k) ? session.refresh : /ACCESS|AUTH_?TOKEN|SESSION_?TOKEN|^TOKEN/.test(k) ? session.access : /ROLE/.test(k) ? role : /USER_?ID|UID/.test(k) ? id : undefined;
+    if (value !== undefined && value !== null && String(value)) out.push({ name: n.cookie, value: String(value) });
+  }
+  return out;
+}
+
+/** Cookie-name constants in a frontend's source (`*COOKIE* = "name"`), skipping tests and installed packages. */
+export function frontendCookieNames(repo: string): { constName: string; cookie: string }[] {
+  const out = new Map<string, string>();
+  const walk = (dir: string, depth: number) => {
+    if (depth > 6 || out.size > 40) return;
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory()) { if (!/^(node_modules|\.next|dist|build|coverage|e2e|tests?|__tests__|\..*)$/.test(e.name)) walk(path.join(dir, e.name), depth + 1); }
+      else if (/\.(ts|tsx|js|jsx|mjs)$/.test(e.name) && !/\.(test|spec)\./.test(e.name)) {
+        let src = "";
+        try { src = fs.readFileSync(path.join(dir, e.name), "utf8"); } catch { continue; }
+        for (const m of src.matchAll(/\b([A-Z][A-Z0-9_]*COOKIE[A-Z0-9_]*)\s*(?::\s*\w+\s*)?=\s*["'`]([\w.-]{2,64})["'`]/g)) if (!out.has(m[1])) out.set(m[1], m[2]);
+      }
+    }
+  };
+  for (const d of ["src", "lib", "app", "utils"]) if (fs.existsSync(path.join(repo, d))) walk(path.join(repo, d), 0);
+  return [...out].map(([constName, cookie]) => ({ constName, cookie }));
 }
 
 /** What the browser-test writer is told in live mode. */
 export const LIVE_INSTRUCTIONS = [
-  "LIVE MODE: the app talks to a REAL local backend (its API base URL is process.env.AIW_API) with a real database. You are ALREADY signed in: use the session in process.env.E2E_ACCESS_TOKEN (and E2E_REFRESH_TOKEN). Before opening pages, add it as the cookies the backend uses – names in process.env.AIW_ACCESS_COOKIE / AIW_REFRESH_COOKIE (if empty, read the backend's auth code or the repository's e2e helpers for the names) – with context.addCookies([{ name, value, url: baseURL }]); for direct API calls send \"Authorization: Bearer <token>\". Do NOT go through the login screen (it needs MFA). Do not fake API answers in live mode.",
+  "LIVE MODE: the app talks to a REAL local backend (its API base URL is process.env.AIW_API) with a real database. You are ALREADY signed in. Before opening any page: when process.env.AIW_SESSION_COOKIES is set (a JSON list of {name, value} – the frontend's OWN session cookies, names read from its code), add EVERY one of them with context.addCookies(list.map((c) => ({ ...c, url: baseURL }))) – that is exactly what a signed-in user has. Otherwise use the session in process.env.E2E_ACCESS_TOKEN (and E2E_REFRESH_TOKEN) and add it as the cookies the backend uses – names in process.env.AIW_ACCESS_COOKIE / AIW_REFRESH_COOKIE (if empty, read the backend's auth code or the repository's e2e helpers for the names) – with context.addCookies([{ name, value, url: baseURL }]); for direct API calls send \"Authorization: Bearer <token>\". Do NOT go through the login screen (it needs MFA). Do not fake API answers in live mode.",
   "Data you create must be clearly test data: names, titles and messages start with \"qa-demo-\". Never delete or change data you did not create. Never print a token or a password.",
 ].join("\n");
 
@@ -539,7 +910,7 @@ const TEST_FILE = /(^|\/)(tests?|__tests__|spec)\/|(^|\/)test_[^/]+\.py$|_test\.
  * The tests for a change: the test files it touched plus the tests named after the changed modules
  * (refund.py → test_refund.py, quick-chips.tsx → quick-chips.test.tsx). Empty → run the whole suite.
  */
-export function testsForChange(wt: string, changed: string[], max = 25): string[] {
+export function testsForChange(wt: string, changed: string[], max = 25, cmd?: string): string[] {
   const all = G.git(wt, ["ls-files"], { allowFail: true }).split("\n").filter((f) => TEST_FILE.test(f));
   const picked = new Set(changed.filter((f) => TEST_FILE.test(f) && all.includes(f)));
   for (const f of changed.filter((x) => !TEST_FILE.test(x))) {
@@ -550,8 +921,60 @@ export function testsForChange(wt: string, changed: string[], max = 25): string[
       if (tb === `test_${stem}` || tb === `${stem}_test` || tb === `${stem}.test` || tb === `${stem}.spec`) picked.add(t);
     }
   }
-  return [...picked].slice(0, max);
+  return testFilesForRunner(wt, [...picked], cmd).slice(0, max);
 }
+
+// ------------------------------------------------------------------ which runner owns a test file
+
+/** A test file written for a BROWSER runner (Playwright, Cypress, WebdriverIO, Puppeteer…), read from its imports. */
+const BROWSER_RUNNER_IMPORT = /(?:\bfrom\s+|\brequire\(\s*|\bimport\s*\(\s*|^\s*import\s+)["'](?:@playwright\/test|playwright(?:-core)?|cypress|webdriverio|@wdio\/[\w-]+|puppeteer(?:-core)?|detox|testcafe|nightwatch)["']/m;
+const BROWSER_RUNNER_CMD = /\b(playwright|cypress|wdio|webdriverio|testcafe|nightwatch|detox)\b/i;
+
+/** The command line a test command really runs (`npm test` → the package.json "test" script), for telling runners apart. */
+export function resolvedTestCommand(wt: string, cmd: string): string {
+  const m = /^(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/.exec(cmd.trim());
+  if (!m) return cmd;
+  try { const pkg = JSON.parse(fs.readFileSync(path.join(wt, "package.json"), "utf8")); return `${cmd} ${pkg?.scripts?.[m[1]] ?? ""}`; } catch { return cmd; }
+}
+
+/** The browser-test folder(s) a repository's Playwright / Cypress config names (`testDir: "./e2e"`, `specPattern: "cypress/e2e/**"`). */
+function browserTestDirs(wt: string): string[] {
+  const out: string[] = [];
+  let names: string[] = [];
+  try { names = fs.readdirSync(wt).filter((n) => /^(playwright|cypress)\.config\.[cm]?[jt]s$/.test(n)); } catch { return out; }
+  for (const n of names) {
+    let src = "";
+    try { src = fs.readFileSync(path.join(wt, n), "utf8"); } catch { continue; }
+    for (const m of src.matchAll(/\b(?:testDir|specPattern)\s*:\s*["'`]([^"'`*]+)/g)) {
+      const d = m[1].replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+      if (d && d !== "." && !d.startsWith("..")) out.push(d);
+    }
+  }
+  return out;
+}
+
+/**
+ * Only the test files the given test command's RUNNER can run. 20 Nov: a fix changed an E2E spec
+ * (e2e/smoke/chat-fact-edit.spec.ts); it was handed to the unit runner (`vitest e2e/…` → "No test files found"),
+ * which failed every round and stuck the fix. A browser spec belongs to the CI's E2E job, which runs it. Python test
+ * files and a command that IS the browser runner keep every file.
+ */
+export function testFilesForRunner(wt: string, files: string[], cmd?: string): string[] {
+  if (!cmd || !files.length) return files;
+  if (BROWSER_RUNNER_CMD.test(resolvedTestCommand(wt, cmd))) return files;
+  const dirs = browserTestDirs(wt);
+  return files.filter((f) => {
+    const rel = f.replace(/\\/g, "/");
+    if (!/\.[cm]?[jt]sx?$/.test(rel)) return true;
+    if (dirs.some((d) => rel === d || rel.startsWith(`${d}/`))) return false;
+    let src = "";
+    try { src = fs.readFileSync(path.join(wt, rel), "utf8").slice(0, 200_000); } catch { return true; }
+    return !BROWSER_RUNNER_IMPORT.test(src);
+  });
+}
+
+/** A run that found nothing to run (the files given are not this runner's tests) – says nothing about the code. */
+export const NO_TESTS_FOUND = /No test files found|No tests found|no tests ran\b|collected 0 items|ERROR: file or directory not found|ERROR: not found:|Pattern: .* - 0 matches/i;
 
 /**
  * A run where every test passed and only a whole-suite rule failed (e.g. "coverage below fail-under" when only some

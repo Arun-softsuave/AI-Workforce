@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 
@@ -25,6 +26,14 @@ export interface CiJob {
   onPullRequest: boolean;
   fixable: CiFixable;
   localCommand?: string;     // a command that reproduces it on this computer, when one exists
+  /** Every line of every run: step, in order (multi-line steps kept) – what reproducing the job runs. */
+  runs?: string[];
+  /** The job's own env: (literal values only – never secrets). */
+  env?: Record<string, string>;
+  /** Its service containers: image, env and port mapping – started locally in Docker to reproduce the job. */
+  serviceSpecs?: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[] }[];
+  /** The workflow runs only when a changed file matches one of these (on.pull_request.paths); empty = always. */
+  paths?: string[];
 }
 
 export interface CiPipeline { files: string[]; jobs: CiJob[]; detectedAt: string }
@@ -89,7 +98,17 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
       : kinds.some((k) => k === "lint" || k === "format" || k === "types") ? "auto" : "careful";
     // the first command that does the job's real work is the one to reproduce locally
     const local = fixable !== "human" ? commands.find((c) => kindsOf(c).some((k) => kinds.includes(k) && k !== "other") && !/\b(install|setup|apt-get|pip install|npm ci|uv sync)\b/i.test(c)) : undefined;
-    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, services, onPullRequest, fixable, localCommand: local });
+    // what reproducing the job needs: every run line, its literal env, its service containers, the workflow's path filter
+    const runs = steps.filter((s) => typeof s?.run === "string").flatMap((s) => String(s.run).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
+    const literal = (o: any): Record<string, string> => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== null && typeof v !== "object" && !/\$\{\{/.test(String(v))).map(([k, v]) => [k, String(v)]));
+    const env = { ...literal(doc.env), ...literal(j.env) };
+    const serviceSpecs = Object.entries<any>(j.services ?? {}).map(([sname, sv]) => ({
+      name: sname, image: String(sv?.image ?? ""), env: literal(sv?.env),
+      ports: asList(sv?.ports).map((p) => /^(\d+):(\d+)$/.exec(String(p).trim())).filter((m): m is RegExpExecArray => !!m).map((m) => ({ host: Number(m[1]), container: Number(m[2]) })),
+    })).filter((x) => x.image && !/\$\{\{/.test(x.image));
+    const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
+    const paths = asList(prOn?.paths).filter((p) => !p.startsWith("!"));
+    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), env, serviceSpecs, paths });
   }
   return jobs;
 }
@@ -116,4 +135,135 @@ export function ciSummaryLines(ci: CiPipeline | undefined): string[] {
   const label = { auto: "the plugin fixes it", careful: "fix the code, never weaken the check", human: "needs a person – reported, never faked" } as const;
   return ci.jobs.filter((j) => j.onPullRequest).map((j) =>
     `CI "${j.name}" (${j.kinds.join("/")}): ${label[j.fixable]}${j.localCommand ? ` · local: \`${j.localCommand}\`` : ""}${j.services.length ? ` · services: ${j.services.join(", ")}` : ""}${j.secrets.length ? ` · secrets: ${j.secrets.join(", ")}` : ""}`);
+}
+
+// ------------------------------------------------------------------ the same checks as CI, before the PR (19 Nov)
+
+/**
+ * The repository's own CI jobs that run on a pull request, as they run on THIS computer – so a PR is only raised when
+ * they already pass here (19 Nov: CI ran `mypy app/`, an E2E suite and a regression eval the plugin never ran). Read
+ * from .github/workflows at the moment of the check (the branch's own CI), never written per project:
+ *   - set-up steps (install, checkout, uv sync, npm ci, browser installs…) are left out – the folder is set up already
+ *   - a Python tool run through a runner (uv run / poetry run / pipenv run / python -m) runs with the repository's own
+ *     Python, so the same tool versions are used without touching the user's environment
+ *   - `NAME="$OTHER" command` prefixes become that command's environment
+ *   - jobs that need SERVICE containers (postgres, redis…) are reproduced with the same images in Docker on free ports;
+ *     the job's settings that point at localhost:<port> are pointed at them (only with `withServices` – the final check)
+ *   - a job runs only when the change touches its workflow's path filter, like on GitHub
+ *   - jobs with secrets, deploys and security scans are not reproduced; they are named in the PR instead
+ * Each job is one unit: the caller gives every job a clean folder (CI jobs start from a fresh checkout).
+ */
+export interface LocalCiStep { command: string; env: Record<string, string> }
+export interface LocalCiJob { job: string; kinds: CiKind[]; fixable: CiFixable; steps: LocalCiStep[]; env: Record<string, string>; services: NonNullable<CiJob["serviceSpecs"]> }
+
+const SETUP = /^\s*(#|pip3? install|python3? -m pip install|uv sync|uv pip|poetry install|pipenv (install|sync)|npm (ci|install)\b|pnpm (install|i)\b|yarn( install)?\s*$|yarn install|corepack|npx playwright install|playwright install|apt(-get)?\b|sudo\b|curl\b|wget\b|echo\b|cd\b|export\b|mkdir\b|cp\b|mv\b|tar\b|chmod\b|git\b|cat\b|ls\b|docker\b|aws\b|gh\b)/i;
+const NOT_HERE: CiKind[] = ["deploy", "security"];
+
+/** Dependency manifests and lockfiles – the only files that can change what a dependency scan reports. */
+export const DEPENDENCY_FILE = /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(\.lock)?|requirements[^/]*\.(txt|in)|setup\.(py|cfg)|go\.(mod|sum)|Cargo\.(toml|lock)|Gemfile(\.lock)?|composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?)$/i;
+/** A CI job that audits the dependencies (npm audit, pip-audit, osv-scanner…) – not a secret or code scan. */
+export function isDependencyScan(j: Pick<CiJob, "name" | "job" | "commands">): boolean {
+  return /\b(npm audit|pnpm audit|yarn (npm )?audit|pip-audit|safety check|osv-scanner|bundler?-audit|cargo audit|govulncheck|dependency[- ]?(review|scan|check|audit)|vulnerab)/i.test(`${j.name} ${j.job} ${j.commands.join(" ")}`);
+}
+
+/** Lines of a `run:` block joined where they continue (`cmd \` + next line), as the CI shell runs them. */
+export function joinContinuations(lines: string[]): string[] {
+  const out: string[] = [];
+  let cur = "";
+  for (const l of lines) {
+    const t = l.trim();
+    if (/\\$/.test(t)) { cur += `${t.replace(/\s*\\$/, "")} `; continue; }
+    out.push(`${cur}${t}`.trim());
+    cur = "";
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: { withServices?: boolean; changedFiles?: string[] } = {}): LocalCiJob[] {
+  const out: LocalCiJob[] = [];
+  for (const j of ci?.jobs ?? []) {
+    // a dependency scan runs here only when the change touches the dependencies – otherwise its answer is the base
+    // branch's answer (20 Nov: scans were never run locally; a new package with a known CVE would fail only on the PR)
+    const depScan = j.kinds.includes("security") && isDependencyScan(j) && !!opts.changedFiles?.some((f) => DEPENDENCY_FILE.test(f));
+    if (!j.onPullRequest || j.secrets.length || (!depScan && j.kinds.some((k) => NOT_HERE.includes(k)))) continue;
+    if (!depScan && !j.kinds.some((k) => ["lint", "format", "types", "build", "test", "eval", "baseline"].includes(k))) continue;
+    const services = j.serviceSpecs ?? [];
+    if (j.services.length && (!opts.withServices || services.length < j.services.length)) continue;   // services only at the final check
+    if (j.paths?.length && opts.changedFiles && !opts.changedFiles.some((f) => j.paths!.some((p) => globToRegExp(p).test(f)))) continue;
+    const steps: LocalCiStep[] = [];
+    const seen = new Set<string>();
+    for (const raw of joinContinuations(j.runs ?? j.commands)) {
+      const c = raw.trim().replace(/\s*\\$/, "");
+      if (!c || SETUP.test(c) || /\$\{\{|\|\||&&|>\s*\S|\s\|\s/.test(c)) continue;          // set-up, CI-only expressions, pipes / redirects
+      const { env, rest } = envPrefix(c, { ...(j.env ?? {}) });
+      if (/\$[A-Za-z_]/.test(rest)) continue;                                                   // still needs the CI shell
+      // CI's scratch folder (/tmp/…) is this computer's temp folder
+      const cmd = localCommand(rest, python)?.replace(/(^|[\s="'])\/tmp\//g, `$1${os.tmpdir().replace(/\\/g, "/")}/`);
+      if (!cmd || seen.has(cmd)) continue;
+      seen.add(cmd);
+      steps.push({ command: cmd, env });
+    }
+    // the same job in two workflows (e.g. ci.yml and deploy.yml) runs once
+    const sig = `${j.name}|${steps.map((x) => x.command).join("|")}`;
+    if (steps.length && !out.some((o) => `${o.job}|${o.steps.map((x) => x.command).join("|")}` === sig)) out.push({ job: j.name, kinds: j.kinds, fixable: j.fixable, steps, env: j.env ?? {}, services: j.services.length ? services : [] });
+  }
+  return out;
+}
+
+/** The lint / format / types / build / test commands as a flat list (kept for callers and reports). */
+export function localCiChecks(ci: CiPipeline | undefined, python?: string): { job: string; command: string }[] {
+  return localCiJobs(ci, python).flatMap((j) => j.steps.map((s) => ({ job: j.job, command: s.command })));
+}
+
+/** `A="$B" C=x cmd …` → the command and its environment (values may name the job's env as $B / ${B}). */
+export function envPrefix(c: string, jobEnv: Record<string, string>): { env: Record<string, string>; rest: string } {
+  const env: Record<string, string> = {};
+  let rest = c;
+  for (;;) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=("([^"]*)"|'([^']*)'|(\S*))\s+/.exec(rest);
+    if (!m) break;
+    const v = (m[3] ?? m[4] ?? m[5] ?? "").replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_x, k) => env[k] ?? jobEnv[k] ?? "");
+    env[m[1]] = v;
+    rest = rest.slice(m[0].length);
+  }
+  return { env, rest };
+}
+
+/** A CI command as it runs here: Python tools through the repository's own interpreter; JS commands unchanged. */
+export function localCommand(c: string, python?: string): string | undefined {
+  const py = python ? (/\s/.test(python) ? `"${python}"` : python) : undefined;
+  const runner = /^(?:uv run|poetry run|pipenv run|hatch run|pdm run)\s+(.+)$/i.exec(c);
+  const inner = runner ? runner[1].trim() : c;
+  const pyCall = /^python3?\s+(.+)$/i.exec(inner);
+  if (pyCall) return py ? `${py} ${pyCall[1]}` : undefined;
+  const tool = /^(ruff|mypy|black|isort|flake8|pylint|pyright|bandit|pytest|pre-commit|pre_commit|alembic)\b(.*)$/i.exec(inner);
+  if (tool) return py ? `${py} -m ${tool[1].replace("pre-commit", "pre_commit")}${tool[2]}` : (runner ? inner : c);
+  if (runner) return py ? `${py} -m ${inner}` : undefined;
+  return c;
+}
+
+/** CI jobs on a pull request that the plugin cannot reproduce here (secrets, scans, unknown services) – named in the PR. */
+export function ciNotCheckedLocally(ci: CiPipeline | undefined, changedFiles?: string[]): string[] {
+  const covered = new Set(localCiJobs(ci, "python", { withServices: true, changedFiles }).map((x) => x.job));
+  const depsChanged = !!changedFiles?.some((f) => DEPENDENCY_FILE.test(f));
+  return [...new Set((ci?.jobs ?? []).filter((j) => j.onPullRequest && !j.kinds.includes("deploy") && !covered.has(j.name))
+    // unchanged dependencies: the scan answers exactly as on the base branch – nothing this change can break
+    .filter((j) => !(changedFiles && !depsChanged && j.kinds.includes("security") && isDependencyScan(j)))
+    // a path-filtered workflow this change does not touch does not run on the PR either
+    .filter((j) => !(changedFiles && j.paths?.length && !changedFiles.some((f) => j.paths!.some((p) => globToRegExp(p).test(f)))))
+    .map((j) => j.name))];
+}
+
+/** A workflow `paths:` glob (**, *, ?) as a regular expression on a repository-relative path. */
+export function globToRegExp(glob: string): RegExp {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*" && glob[i + 1] === "*") { re += ".*"; i++; if (glob[i + 1] === "/") i++; }
+    else if (ch === "*") re += "[^/]*";
+    else if (ch === "?") re += "[^/]";
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
 }

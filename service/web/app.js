@@ -188,7 +188,8 @@
     return '<button class="card s-' + esc(t.tone) + '" type="button" data-open="' + esc(t.id) + '">' +
       '<div class="r1"><span class="ref">' + esc(t.ref) + '</span><span class="chip ' + esc(t.tone) + '">' + esc(t.label) + '</span>' + (t.size ? '<span class="tier sz">' + esc(t.size) + '</span>' : '') + '</div>' +
       '<div class="ttl">' + esc(t.title) + '</div>' +
-      (t.stage !== 'done' ? '<div class="now">' + esc(t.now) + '</div>' : '') +
+      (t.jiraStatus ? '<div class="now">Jira: ' + esc(t.jiraStatus) + '</div>' : '') +
+      (t.stage !== 'done' ?'<div class="now">' + esc(t.now) + '</div>' : '') +
       (showBars ? '<div class="repos">' + t.parts.map(function (p) { return '<div class="repo ' + (p.pct >= 100 ? 'done' : '') + '"><span title="' + esc(p.repo) + '">' + esc(p.repo) + '</span><div class="bar"><i style="width:' + p.pct + '%"></i></div><span class="num">' + p.pct + '%</span></div>'; }).join('') + '</div>' : '') +
       (t.prs && t.prs.length ? '<div class="now">' + svg('pr', 13) + ' PR ' + esc(t.prs.map(function (p) { return p.label; }).join(', ')) + '</div>' : '') +
       '</button>';
@@ -316,7 +317,7 @@
   function agentsView() {
     var a = S.agents;
     if (!a) { loadAgents(); return '<div class="empty">Loading…</div>'; }
-    return '<div class="col"><div class="banner">' + svg('agents') + '<span><b>' + a.slots.total + (a.slots.cap && a.slots.cap !== a.slots.total ? ' of ' + a.slots.cap : '') + ' slots</b> for AI work right now' + (a.slots.limitedBy ? ' – limited by ' + esc(a.slots.limitedBy) : '') + '. Git-only jobs (bringing the base in, close-out, CI watching) don't use a slot. At most ' + a.slots.perRepo + ' builds per repository. Change the maximum with "use N slots".</span></div>' +
+    return '<div class="col"><div class="banner">' + svg('agents') + '<span><b>' + a.slots.total + (a.slots.cap && a.slots.cap !== a.slots.total ? ' of ' + a.slots.cap : '') + ' slots</b> for AI work right now' + (a.slots.limitedBy ? ' – limited by ' + esc(a.slots.limitedBy) : '') + '. Git-only jobs (bringing the base in, close-out, CI watching) do not use a slot. At most ' + a.slots.perRepo + ' builds per repository. Change the maximum with "use N slots".</span></div>' +
       '<section><div class="sec-h"><h2>Working now</h2><p>' + a.slots.used + ' of ' + a.slots.total + ' slots in use</p></div>' + (a.busy.length ? '<div class="agents">' + a.busy.map(agentCard).join('') + '</div>' : '<div class="empty">No agent is working right now.</div>') + '</section>' +
       '<section><div class="sec-h"><h2>Ready</h2><p>Start when a ticket needs them</p></div><div class="agents">' + a.ready.map(function (r) {
         var col = colorFor(r.agent);

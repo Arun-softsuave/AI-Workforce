@@ -128,3 +128,21 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
   }
   return { ok: true, answer: `${qs.map((q) => q.question).join(" / ")} → ${text}` };
 }
+
+/**
+ * "You decide": the plugin takes ITS OWN recommendation – the first option of every question (the one shown as
+ * ⭐ recommended) – instead of sending the question back to an agent to think again (19 Nov: a click on "You decide"
+ * started a new investigation that could end somewhere else than the outlined choice). A question without options
+ * keeps `fallback` (the agent decides and says why). `picked` lists what was chosen, for the reply and the log.
+ */
+export function recommendedAnswer(qs: Question[], fallback: string): { answer: string; picked: string[]; allChosen: boolean } {
+  const picked: string[] = [];
+  const parts = qs.map((q) => {
+    const opt = q.options?.[0];
+    if (opt) { picked.push(opt); return qs.length > 1 ? `${q.question} → ${opt}` : opt; }
+    return qs.length > 1 ? `${q.question} → ${fallback}` : fallback;
+  });
+  const allChosen = qs.length > 0 && picked.length === qs.length;
+  const answer = parts.join("\n") + (allChosen ? "\n(The user left this to you; this is the option you recommended.)" : "");
+  return { answer, picked, allChosen };
+}

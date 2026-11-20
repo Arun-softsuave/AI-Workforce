@@ -112,8 +112,11 @@ export class ClaudeSdkRunner implements Runner {
     } catch { /* no overrides file: the defaults apply */ }
     const model = modelFor(req.tier);
     const { query } = await import("@anthropic-ai/claude-agent-sdk");
+    const { spawnAgentProcess, stopAgentsOnExit } = await import("./spawn.js");
+    stopAgentsOnExit();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 30 * 60_000);
+    // stopped only when the agent goes silent (or after the ceiling) – never while it is still working
+    const watch = agentWatchdog(ctrl);
     const env = agentEnv(loadSettings().models.provider);
     // long Bash output is cut by the CLI itself, so a noisy command can't flood the context (§9.1.2)
     if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = "20000";
@@ -143,33 +146,73 @@ export class ClaudeSdkRunner implements Runner {
       }
       // a stable prompt prefix keeps the cache warm (§9.1.7): no times or ids in the system prompt, tools always in the same order
       const allowed = [...sorted(req.allow ?? req.tools ?? []), ...sorted(lookupNames), ...sorted(compactNames)];
-      const q = query({
-        prompt: req.prompt,
-        options: {
-          model,
-          cwd: req.cwd,
-          additionalDirectories: req.additionalDirectories?.length ? req.additionalDirectories : undefined,
-          systemPrompt: `${req.system}\n\n${UNTRUSTED_RULE}${lookupRule}${compactRule}`,
-          tools: sorted(req.tools ?? []),
-          allowedTools: allowed,
-          mcpServers,
-          permissionMode: "dontAsk",
-          maxTurns: opts.maxTurns ?? (req.tools?.length ? 40 : lookupNames.length ? 12 : 3),
-          maxBudgetUsd: opts.maxBudgetUsd,
-          ...(opts.effort ? { effort: opts.effort } : {}),
-          ...(opts.fallbackModel ? { fallbackModel: opts.fallbackModel } : {}),
-          ...(opts.taskBudget ? { taskBudget: opts.taskBudget } : {}),
-          outputFormat: req.schema ? { type: "json_schema", schema: req.schema } : undefined,
-          settingSources: [],
-          persistSession: false,
-          abortController: ctrl,
-          env,
-        } as any,
-      });
-      let result: any;
-      for await (const m of q as AsyncIterable<any>) if (m.type === "result") result = m;
+      const turns = opts.maxTurns ?? (req.tools?.length ? 40 : lookupNames.length ? 12 : 3);
+      // An agent that works with tools keeps its session, so running out of turns CONTINUES the same conversation
+      // (everything it read and changed is kept) instead of starting again from nothing on the next retry.
+      const multiTurn = turns > 3;
+      const once = async (prompt: string, resume?: string): Promise<{ result?: any; sessionId?: string; error?: string }> => {
+        const q = query({
+          prompt,
+          options: {
+            model,
+            cwd: req.cwd,
+            additionalDirectories: req.additionalDirectories?.length ? req.additionalDirectories : undefined,
+            systemPrompt: `${req.system}\n\n${UNTRUSTED_RULE}${lookupRule}${compactRule}`,
+            tools: sorted(req.tools ?? []),
+            allowedTools: allowed,
+            mcpServers,
+            permissionMode: "dontAsk",
+            maxTurns: turns,
+            maxBudgetUsd: opts.maxBudgetUsd,
+            ...(opts.effort ? { effort: opts.effort } : {}),
+            ...(opts.fallbackModel ? { fallbackModel: opts.fallbackModel } : {}),
+            ...(opts.taskBudget ? { taskBudget: opts.taskBudget } : {}),
+            outputFormat: req.schema ? { type: "json_schema", schema: req.schema } : undefined,
+            settingSources: [],
+            persistSession: multiTurn,
+            ...(resume ? { resume } : {}),
+            abortController: ctrl,
+            env,
+            // stopping the agent (pause, cancel, timeout) stops everything it started too – no orphaned test runs
+            spawnClaudeCodeProcess: spawnAgentProcess,
+          } as any,
+        });
+        let result: any; let sessionId: string | undefined;
+        try {
+          for await (const m of q as AsyncIterable<any>) {
+            watch.alive();
+            if (m?.session_id) sessionId = m.session_id;
+            if (m.type === "result") result = m;
+          }
+          return { result, sessionId };
+        } catch (e: any) { return { result, sessionId, error: String(e?.message ?? e) }; }
+      };
+      let run = await once(req.prompt);
+      const used = { tokensIn: 0, tokensOut: 0, freshIn: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+      const add = (r: any) => {
+        if (!r) return;
+        const u = splitUsage(r.usage);
+        used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite;
+        used.costUsd = Math.max(used.costUsd, r.total_cost_usd ?? 0);   // a resumed session reports its running total
+      };
+      add(run.result);
+      for (let more = 0; more < MAX_CONTINUATIONS && multiTurn && run.sessionId && outOfTurns(run) && !ctrl.signal.aborted; more++) {
+        logger.warn("agent out of turns – continuing the same session", { agent: req.agent, turns, round: more + 1 });
+        run = await once(CONTINUE_PROMPT, run.sessionId);
+        add(run.result);
+      }
+      const result = run.result;
+      // a thrown error with no usable result fails the call; a result that came before the throw is judged below
+      if (run.error && !result) {
+        if (watch.reason) run.error = watch.reason === "idle"
+          ? `agent stopped: no activity for ${AGENT_IDLE_MS / 60_000} minutes`
+          : `agent stopped: still running after ${AGENT_MAX_MS / 3_600_000} hours`;
+        logger.error("agent run failed", { agent: req.agent, error: run.error });
+        if (RATE_LIMITED.test(run.error)) noteRateLimit();
+        return { ...fail(model, run.error), ...used, effort: opts.effort };
+      }
       if (!result) return fail(model, "Agent ended without a result");
-      const base = { ...splitUsage(result.usage), costUsd: result.total_cost_usd ?? 0, model, effort: opts.effort };
+      const base = { ...used, model, effort: opts.effort };
       if (result.subtype !== "success" || result.is_error) {
         if (RATE_LIMITED.test(String(result.result ?? ""))) noteRateLimit();   // fewer slots for 10 minutes (kernel/slots.ts)
         return { ...base, ok: false, text: result.result ?? "", error: result.subtype };
@@ -181,7 +224,7 @@ export class ClaudeSdkRunner implements Runner {
       if (RATE_LIMITED.test(String(e.message ?? ""))) noteRateLimit();
       return fail(model, e.message);
     } finally {
-      clearTimeout(timer);
+      watch.stop();
     }
   }
 }
@@ -270,6 +313,32 @@ export async function testAgentAuth(): Promise<{ ok: boolean; detail: string }> 
 
 /** Unique and sorted, so the same tools always reach the model in the same order. */
 const sorted = (xs: string[]) => [...new Set(xs)].sort();
+
+/** How many times an agent that ran out of turns continues its own session (each time with the same number of turns). */
+export const MAX_CONTINUATIONS = 2;
+export const CONTINUE_PROMPT = "You ran out of steps before finishing. Continue exactly where you stopped – do not start again or repeat work you already did – finish the task and give your final answer in the required format.";
+/**
+ * When an agent run is stopped. Not a fixed time for the whole run: on 19 Nov a 90-minute cap would have stopped
+ * a coder that was still writing and testing. An agent that keeps working (every message from it) keeps its time;
+ * only an agent that has been silent for AGENT_IDLE_MS is stopped (longer than a test run, its 15-minute limit plus a wait for the shared test database),
+ * and AGENT_MAX_MS is the last-resort ceiling for one call, continuations included.
+ */
+export const AGENT_IDLE_MS = 45 * 60_000;
+export const AGENT_MAX_MS = 3 * 60 * 60_000;
+export function agentWatchdog(ctrl: AbortController, idleMs = AGENT_IDLE_MS, maxMs = AGENT_MAX_MS) {
+  const w = { reason: undefined as undefined | "idle" | "max", alive() {}, stop() {} };
+  const stopWith = (r: "idle" | "max") => () => { if (!ctrl.signal.aborted) { w.reason = r; ctrl.abort(); } };
+  let idle = setTimeout(stopWith("idle"), idleMs);
+  const hard = setTimeout(stopWith("max"), maxMs);
+  w.alive = () => { clearTimeout(idle); idle = setTimeout(stopWith("idle"), idleMs); };
+  w.stop = () => { clearTimeout(idle); clearTimeout(hard); };
+  return w;
+}
+
+/** The call stopped because it used all its turns (as a result subtype, or as the error the SDK throws). */
+export function outOfTurns(run: { result?: any; error?: string }): boolean {
+  return run.result?.subtype === "error_max_turns" || /maximum number of turns/i.test(String(run.error ?? run.result?.result ?? ""));
+}
 
 function fail(model: string, error: string): AgentResult {
   return { ok: false, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model, error };
@@ -368,6 +437,7 @@ export class MockRunner implements Runner {
           comments: m ? [{ file: m[1], line: Number(m[2]), severity: "major", title: "Missing input check", body: "This value is used without checking it first. Please validate it before use.", suggestion: "" }] : [] };
       }
       case "screenshotter": return { pages: [], problems: ["mock runner: no browser"] };
+      case "ci-explainer": return { summary: "3 new empty fields in every scenario (mock).", resultsChanged: "none", additiveOnly: true, acceptCommand: "", acceptSource: "", acceptCallsModel: false, recommendation: "Accept (mock)." };
       case "comment-resolver": {
         // fix every numbered item (mock)
         const ns = [...p.matchAll(/^\*\*(\d+)\.\*\* /gm)].map((m) => Number(m[1]));

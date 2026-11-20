@@ -40,6 +40,9 @@ export interface Settings {
     planApproval: "always" | "autonomy" | "skip";
     /** "ask" (default): raising the PR waits for your OK in Teams. "skip": the PR is raised as soon as it is built, tested and reviewed. */
     prApproval?: "ask" | "skip";
+    /** "always" (default, decided 19 Nov): every Jira ticket waits on the dashboard / in Teams until you press Start – nothing
+     *  starts by itself (no AI triage either). "large": only size L asks first (the old behaviour). */
+    startTickets?: "always" | "large";
     /** Database for test suites: "env" (default, decided 16/18 Nov) the project's .env database; "temp" a temporary one. */
     testDatabase?: "env" | "temp";
     /** "primary": when the primary channel is the two-way Teams chat, approvals and answers are accepted ONLY there. "any": from anywhere. */
@@ -120,7 +123,7 @@ export const DEFAULT_SETTINGS: Settings = {
     askBeforeStart: ["L"], implementLoops: 3, reviewRounds: 2, maxDiffLines: 1500,
   },
   notifications: { primary: "desktop", fallback: ["inbox"], quietHours: "off", digestTime: "09:00", jiraComments: false, exclusive: true },
-  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true },
+  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always" },
   service: { port: 47821 },
   pr: { draft: false, autoFixCi: true, autoReview: false, autoPostReview: false, autoQaIssues: false },
   team: { members: [] },
@@ -143,7 +146,7 @@ function deepMerge<T>(base: T, over: any): T {
 /**
  * The only channel approvals and answers are accepted from, or undefined when any channel may decide.
  * With the two-way Teams chat as the primary channel, Teams is where you decide – Claude Code, the CLI,
- * the dashboard and Slack can show status but never approve.
+ * and Slack can show status but never approve. The local dashboard may decide too (engine.ts decisionRefused).
  */
 export function requiredDecisionChannel(s: Settings = loadSettings()): Channel | undefined {
   return s.workflow.decisionsVia === "primary" && s.notifications.primary === "teams-personal" ? "teams-personal" : undefined;

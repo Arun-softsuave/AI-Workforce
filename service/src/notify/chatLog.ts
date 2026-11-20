@@ -25,6 +25,9 @@ export function redactSecrets(text: string): string {
     .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/g, "[token hidden]")
     .replace(/\b((?:[A-Z_]*(?:SECRET|TOKEN|PASSWORD|KEY)[A-Z_]*)\s*=\s*)\S+/gi, "$1[hidden]")
     .replace(/\b(qa\s+token\s+)[\s\S]*/i, "$1[hidden]")
+    // a test account sent in Teams: the password and authenticator secret are never kept
+    .replace(/\b((?:password|passwd|pwd)\s*[:=]\s*)\S+/gi, "$1[hidden]")
+    .replace(/\b((?:totp|mfa|2fa|otp|authenticator)(?:\s+(?:secret|key|seed|code))?\s*[:=]\s*)[A-Z2-7][A-Z2-7 ]{14,}[A-Z2-7]=*/gi, "$1[hidden]")
     .replace(/\b[A-Za-z0-9+/=_-]{60,}\b/g, "[hidden]");
 }
 

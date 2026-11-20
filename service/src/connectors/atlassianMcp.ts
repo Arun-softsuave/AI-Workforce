@@ -98,7 +98,7 @@ function waitForCallback(authUrl: string, onUrl: (url: string) => void, timeoutM
 function openBrowser(url: string): void {
   try {
     if (process.platform === "win32") spawn("cmd", ["/c", "start", "", url.replace(/&/g, "^&")], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
   } catch { /* the URL is printed too */ }
 }
 

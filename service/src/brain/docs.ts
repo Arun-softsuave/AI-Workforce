@@ -36,6 +36,13 @@ export async function extractText(file: string): Promise<string> {
   return fs.readFileSync(file, "utf8").trim();
 }
 
+/** Replace inline base64 images (markdown `![alt](data:…)` and HTML `<img src="data:…">`) with a short placeholder. */
+export function stripEmbeddedImages(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\(data:[^)]*\)/g, (_m, alt: string) => (alt.trim() ? `[image: ${alt.trim()}]` : "[image]"))
+    .replace(/<img\b[^>]*\bsrc\s*=\s*["']data:[^"']*["'][^>]*>/gi, "[image]");
+}
+
 export interface DocSection { heading: string; body: string }
 
 /** Split markdown/plain text into sections of at most ~1800 chars, keeping headings with their text. */
@@ -76,7 +83,8 @@ export interface StoredDoc { project: string; file: string; title: string; secti
  */
 export async function addDocument(projectIds: string[], source: string, opts: { title?: string; private?: boolean } = {}): Promise<StoredDoc[]> {
   if (!fs.existsSync(source)) throw new Error(`File not found: ${source}`);
-  let text = await extractText(source);
+  // embedded images (base64 data URIs, e.g. from .docx) carry no text but can be MBs – drop them before the size cap
+  let text = stripEmbeddedImages(await extractText(source));
   if (!text) throw new Error("No text could be extracted (scanned PDF images are not supported – export the document as text or .docx)");
   const truncated = text.length > MAX_DOC_CHARS;
   text = text.slice(0, MAX_DOC_CHARS);

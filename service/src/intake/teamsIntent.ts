@@ -497,6 +497,35 @@ export type MessageContext = TurnContext;
 /** Understand and act on one message from the owner in the Teams chat. Returns the reply to post. */
 export async function handleChatMessage(text: string, who: string, ctx: MessageContext = {}): Promise<string> {
   text = plainNumbers(text);                       // "1️⃣" copied back from our message means "1"
+  // a test login for the live local app / PR screenshots (SET NAME=value lines, a demo account, qa token): saved in the
+  // credential vault and used – before anything else reads the message, so it never reaches a model or a rule
+  { const { takeQaCredentials } = await import("../engine/qaCredentials.js"); const r = await takeQaCredentials(text, who); if (r) return r; }
+  // "skip screenshots KAN-54@web" – the owner's decision to raise a frontend PR without them (never the plugin's)
+  { const m = /^\s*skip\s+screenshots?\s+(\S+)\s*$/i.exec(text); if (m) {
+    const { getTask, mergeData } = await import("../engine/tasks.js");
+    const { resumeTask } = await import("../engine/engine.js");
+    const t = getTask(m[1]);
+    if (!t) return `I have no task ${m[1]}.`;
+    mergeData(t.id, { screenshotsWaived: { by: who, at: new Date().toISOString() } });
+    audit(`user:${who}`, "screenshots.waived", t.id, {});
+    resumeTask(t.id);
+    if (t.data?.leadId) { try { resumeTask(t.data.leadId); } catch { /* not paused */ } }   // a two-repo ticket waits at its lead's publish
+    return `OK – ${t.source_ref ?? m[1]} goes on without screenshots; the PR says they were skipped on your request.`;
+  } }
+  // "screenshots KAN-54@nue-frontend" / "retake screenshots KAN-54@nue-frontend" – (re)take them for its open PR now
+  { const m = /^\s*(?:re-?take\s+|take\s+)?screenshots?\s+(?:for\s+)?(\S+)\s*$/i.exec(text); if (m && !/^skip$/i.test(m[1])) {
+    const t = getTask(m[1]);
+    if (!t) return `I have no task ${m[1]}.`;
+    if (t.state !== "PR_OPEN") return `${t.source_ref ?? m[1]} has no open PR yet – its screenshots are taken when you approve raising it.`;
+    const { queueMissingPrScreenshots } = await import("../engine/screenshots.js");
+    const q = queueMissingPrScreenshots(`asked by ${who}`, t.id);
+    audit(`user:${who}`, "screenshots.requested", t.id, {});
+    return q.length ? `OK – taking the screenshots for ${t.source_ref ?? m[1]}'s PR now (live local app, desktop + mobile); they go in the PR description and I'll tell you.` : `Screenshots for ${t.source_ref ?? m[1]} are already being taken.`;
+  } }
+  // "accept results KAN-54@nue-backend Regression replay" – the owner's decision that a person's check (eval / recorded
+  // baseline) has the right new results; the repository's own accept command then runs as CI runs it (never on the
+  // plugin's own initiative)
+  { const m = /^\s*accept\s+(?:the\s+)?(?:new\s+)?(?:results?|baselines?)\s+(?:for\s+|of\s+)?(\S+)\s*(.*?)\s*$/i.exec(text); if (m) return acceptResultsReply(m[1], m[2], who, text); }
   // M3 / C10: a pasted secret never reaches a rule, an answer, the Conductor or a model – one safe reply, nothing kept
   if (pastedSecret(text)) {
     audit(`user:${who}`, "teams.secret_blocked", undefined, {});
@@ -604,4 +633,44 @@ async function runActions(actions: Intent[], who: string, original: string): Pro
     audit(`user:${who}`, "teams.intent", a.ref, { intent: a.intent, confirmed: true });
   }
   return out.join("\n\n");
+}
+
+/**
+ * "accept results <ref> [check]": find the person's check waiting for this decision (on the item or its parts), save the
+ * acceptance, and continue where it waits – a paused build or fix resumes; an open PR gets a CI fix job that runs the
+ * repository's own accept command, checks every CI job and pushes.
+ */
+export async function acceptResultsReply(ref: string, checkWords: string, who: string, original: string): Promise<string> {
+  const { getTask: get, mergeData, partsOf } = await import("../engine/tasks.js");
+  const P = await import("../engine/personCheck.js");
+  const t = get(ref);
+  if (!t) return `I have no task ${ref}.`;
+  const want = checkWords.trim().replace(/^["']|["']$/g, "").toLowerCase();
+  const hits: { item: Task; name: string; info: import("../engine/personCheck.js").PersonCheckInfo }[] = [];
+  for (const item of [t, ...partsOf(t.id)]) {
+    for (const [name, info] of Object.entries(P.personChecksOf(item.id))) {
+      const n = name.toLowerCase();
+      if (!want || n === want || n.includes(want) || want.includes(n)) hits.push({ item, name, info });
+    }
+  }
+  if (!hits.length) return `No check of ${t.source_ref ?? ref} is waiting for your decision${want ? ` with the name "${checkWords.trim()}"` : ""}.`;
+  const exact = hits.filter((h) => h.name.toLowerCase() === want);
+  const pick = exact.length === 1 ? exact[0] : hits.length === 1 ? hits[0] : undefined;
+  if (!pick) return `Which check? ${hits.map((h) => `"accept results ${h.item.source_ref ?? h.item.id} ${h.name}"`).join(" or ")}`;
+  const itemRef = pick.item.source_ref ?? pick.item.id;
+  if (!pick.info.acceptCommand) return `I could not find how this repository accepts new results for "${pick.name}", so I won't guess. Re-record them as your team does and say "resume ${itemRef}".`;
+  if (pick.info.acceptCallsModel) return `Accepting "${pick.name}" calls a paid model or an external service, so please run it yourself: \`${pick.info.acceptCommand}\` – then say "resume ${itemRef}".`;
+  mergeData(pick.item.id, { acceptResults: { check: pick.name, command: pick.info.acceptCommand, by: who, at: new Date().toISOString() } });
+  audit(`user:${who}`, "ci.results_accept_requested", pick.item.id, { check: pick.name, command: pick.info.acceptCommand });
+  const fresh = get(pick.item.id)!;
+  const { db } = await import("../core/db.js");
+  const waitingJob = db().prepare("SELECT 1 FROM jobs WHERE item_id=? AND state IN ('paused','waiting','queued','running') AND type IN ('ci_fix','comment_fix','build')").get(fresh.id);
+  if (fresh.state === "PR_OPEN" && !waitingJob) {
+    const { runTool } = await import("../conductor/tools.js");
+    await runTool({ tool: "fix_pr", args: { ref: itemRef, text: `accept results ${pick.name}`, mode: "ci" } } as any, { who, original } as any);
+  } else {
+    resumeTask(fresh.id);
+    if (fresh.data?.leadId) { try { resumeTask(fresh.data.leadId); } catch { /* not paused */ } }
+  }
+  return `OK – for "${pick.name}" on ${itemRef} I run the repository's own \`${pick.info.acceptCommand}\` exactly as CI runs it, check that every CI job passes, and commit only the files it rewrites${fresh.state === "PR_OPEN" ? ", then push to the PR" : ""}. I'll tell you how it went.`;
 }

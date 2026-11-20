@@ -139,7 +139,7 @@ Setup
   aiw team detect <project>         suggest teammates (GitHub contributors, git history) and CODEOWNERS
   aiw team add --github LOGIN [--name N --email E] | remove <login> | me --github LOGIN | list
   aiw team reviewers <project> --codeowners | --list login1,org/team | --none
-  aiw prefs [--draft-pr yes|no] [--auto-fix-ci yes|no] [--plan-approval ask|skip] [--pr-approval ask|skip]
+  aiw prefs [--draft-pr yes|no] [--auto-fix-ci yes|no] [--plan-approval ask|skip] [--pr-approval ask|skip] [--start always|large]
             [--auto-review yes|no] [--auto-post-review yes|no] [--auto-qa-issues yes|no] [--parallel N]
   aiw ready [project]               ready check: GitHub access, lint/format tools, test runner + temporary database, screenshots, CI
   aiw tickets refresh | find "text" open Jira tickets by name (what Teams uses for "the invite email task")
@@ -209,7 +209,7 @@ export async function main(argv: string[]): Promise<number> {
         const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bench", "conductorEval.js");
         const home = fs.mkdtempSync(path.join(os.tmpdir(), "aiw-eval-"));
         const extra = ["tier", "effort", "only"].flatMap((k) => (a[k] ? [`--${k}`, String(a[k])] : []));
-        const r = spawnSync(process.execPath, [script, "--home", home, "--from", paths.home(), ...extra], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 * 1024 * 1024 });
+        const r = spawnSync(process.execPath, [script, "--home", home, "--from", paths.home(), ...extra], { windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 * 1024 * 1024 });
         try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* temp */ }
         if (r.status !== 0) { out("The evaluation did not finish.", json); return 1; }
         const res = JSON.parse(r.stdout);
@@ -454,13 +454,15 @@ export async function main(argv: string[]): Promise<number> {
         set("autoPostReview", yn("auto-post-review")); set("autoQaIssues", yn("auto-qa-issues"));
         const plan = str(a["plan-approval"]); if (plan) x.workflow.planApproval = plan === "ask" ? "always" : plan as any;
         const pr = str(a["pr-approval"]); if (pr) x.workflow.prApproval = pr as any;
+        const st = str(a["start"]); if (st === "ask" || st === "always") x.workflow.startTickets = "always"; else if (st === "large") x.workflow.startTickets = "large";
         const n = Number(str(a.parallel)); if (Number.isFinite(n) && n >= 1 && n <= 10) x.limits.maxParallel = Math.round(n);
       });
       const summary = {
         pullRequests: s.pr.draft ? "draft" : "ready for review", planApproval: s.workflow.planApproval === "skip" ? "not asked" : "asked",
         prApproval: s.workflow.prApproval === "skip" ? "not asked" : "asked", ciFailures: s.pr.autoFixCi ? "fixed and pushed without asking" : "fix shown first",
         whenAskedToReview: s.pr.autoReview ? "review straight away" : "tell me and wait", reviewComments: s.pr.autoPostReview ? "posted directly" : "shown first",
-        qaFindings: s.pr.autoQaIssues ? "GitHub issues created directly" : "shown first", tasksAtOnce: s.limits.maxParallel,
+        qaFindings: s.pr.autoQaIssues ? "GitHub issues created directly" : "shown first",
+        ticketsStart: s.workflow.startTickets === "large" ? "by themselves (size L asks first)" : "only when you press Start", tasksAtOnce: s.limits.maxParallel,
       };
       if (Object.keys(a).some((k) => k !== "_" && k !== "json")) progress("preferences", "done", `PRs ${summary.pullRequests}; CI ${s.pr.autoFixCi ? "auto-fixed" : "shown first"}; plan ${summary.planApproval}; PR ${summary.prApproval}`);
       out(json ? summary : Object.entries(summary).map(([k, v]) => `${k}: ${v}`).join("\n"), json);
@@ -689,7 +691,7 @@ export async function main(argv: string[]): Promise<number> {
       // aiw qa <PR link | PR number [repo] | ticket>   ·   aiw fix <…> [--issues | --ci]   (results come to Teams first)
       const what = a._.slice(1).join(" ").trim();
       if (!what) { out(`Usage: aiw ${cmd} <PR link | PR number [repo] | ticket key>${cmd === "fix" ? " [--issues | --ci]" : ""}`, json); return 1; }
-      const isTicket = /^[A-Z][A-Z0-9]+-\d+$/i.test(what);
+      const isTicket = /^[A-Z][A-Z0-9]+-\d+(@[\w.-]+)?$/i.test(what);   // "KAN-54" or one repository's part "KAN-54@nue-backend"
       const pr = isTicket ? "" : /^\d+\b/.test(what) ? `PR ${what}` : what;
       const r = await api("POST", `/api/${cmd}`, { pr, ticket: isTicket ? what : undefined, issues: !!a.issues, ci: !!a.ci, by: loadSettings().profile.name || os.userInfo().username }, 60_000).catch((e) => ({ ok: false, message: e.message }));
       out(r ? r.message : "The AI Workforce service is not running – start it with `aiw service start`.", json);
@@ -705,7 +707,7 @@ export async function main(argv: string[]): Promise<number> {
       out(r ? r.message : "The AI Workforce service is not running – start it with `aiw service start`.", json);
       return r?.ok ? 0 : 1;
     }
-    case "start": { const n = startAwaiting(sub ?? "all"); await kick(); out(`Started ${n} task(s).`, json); return 0; }
+    case "start": { const n = startAwaiting(sub ?? "all"); await kick(); const { startReply } = await import("../engine/engine.js"); out(startReply(n), json); return 0; }
     case "cancel": { const t = await cancelTask(sub); out(t ? `${t.source_ref ?? t.id}: ${t.state}` : `No task ${sub}`, json); return t ? 0 : 1; }
     case "resume": { const t = resumeTask(sub); await kick(); out(t ? `${t.source_ref ?? t.id}: ${t.state}` : `No task ${sub}`, json); return t ? 0 : 1; }
     case "refresh": { const t = refreshTask(sub); await kick(); out(t ? `${t.source_ref ?? t.id}: ${t.state}` : `No task ${sub}`, json); return t ? 0 : 1; }
@@ -904,7 +906,7 @@ async function connectGitHubBrowser(a: Args, json: boolean): Promise<number> {
   const { recordGitHubBrowser } = await import("../connectors/registry.js");
   const { openBrowser } = await import("../connectors/mcpOAuth.js");
   const { spawn, spawnSync } = await import("node:child_process");
-  if (spawnSync("gh", ["--version"], { stdio: "ignore" }).status !== 0) {
+  if (spawnSync("gh", ["--version"], { windowsHide: true, stdio: "ignore" }).status !== 0) {
     out("GitHub sign-in uses the GitHub CLI, which is not installed.\n  Install it (Windows: winget install GitHub.cli · macOS: brew install gh), open a new terminal and run `aiw connect github` again.\n  Fallback without the CLI: aiw connect github --browser (paste a token).", json);
     return 1;
   }
@@ -913,7 +915,7 @@ async function connectGitHubBrowser(a: Args, json: boolean): Promise<number> {
     console.log("\nSigning in to GitHub in your browser...");
     const ok = await new Promise<boolean>((resolve) => {
       const gh = spawn("gh", ["auth", "login", "--web", "--hostname", "github.com", "--git-protocol", "https", "--skip-ssh-key", "--scopes", "repo,read:org,workflow"],
-        { stdio: ["pipe", "pipe", "pipe"] });
+        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       let opened = false, buf = "";
       const onData = (d: Buffer) => {
         buf += d.toString();
@@ -1088,7 +1090,7 @@ async function doctor(): Promise<Check[]> {
   const [maj, min] = process.versions.node.split(".").map(Number);
   checks.push({ name: "Node.js ≥ 22.13", ok: maj > 22 || (maj === 22 && min >= 13), required: true, detail: process.versions.node });
   let gitV = "";
-  try { gitV = execFileSync("git", ["--version"], { encoding: "utf8" }).trim(); } catch { /* missing */ }
+  try { gitV = execFileSync("git", ["--version"], { windowsHide: true, encoding: "utf8" }).trim(); } catch { /* missing */ }
   const gv = /(\d+)\.(\d+)/.exec(gitV);
   checks.push({ name: "git ≥ 2.30 (worktrees)", ok: !!gv && (+gv[1] > 2 || (+gv[1] === 2 && +gv[2] >= 30)), required: true, detail: gitV || "not found" });
   try { fs.accessSync(paths.home(), fs.constants.W_OK); checks.push({ name: `Write access to ${paths.home()}`, ok: true, required: true }); }
@@ -1130,7 +1132,7 @@ async function openConnectPage(p: Provider, json: boolean): Promise<number> {
 function openUrl(url: string): void {
   try {
     if (process.platform === "win32") spawn("cmd", ["/c", "start", "", url.replace(/&/g, "^&")], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    else spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
   } catch { /* user can copy the URL */ }
 }
 

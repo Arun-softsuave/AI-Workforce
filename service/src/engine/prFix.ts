@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { getProject, loadSettings, engineVersion, type ProjectConfig } from "../core/config.js";
-import { truncate } from "../core/util.js";
+import { truncate, sha256 } from "../core/util.js";
 import { audit, getMeta, setMeta, db as dbHandle } from "../core/db.js";
 import { untrusted } from "../agents/runner.js";
 import { clients } from "../connectors/registry.js";
@@ -11,7 +11,7 @@ import { buildContextPack } from "../brain/brain.js";
 import { stripAttribution, attributionHits, attributionInDiff } from "../core/attribution.js";
 import { requestApproval, latestApproval, getApproval, verifyBinding, decide, type Approval } from "../approvals/approvals.js";
 import { notify } from "../notify/router.js";
-import { normaliseQuestions, resolveReply, type Question } from "../core/questions.js";
+import { normaliseQuestions, resolveReply, recommendedAnswer, type Question } from "../core/questions.js";
 import { createTask, getTask, listTasks, transition, updateTask, type Task } from "./tasks.js";
 import { STEPS, ticketBlock, contractText, markUntested, clarifyRoundsLeft, costText, type StepCtx, type StepResult } from "./steps.js";
 import { myLogin, resolvePrTargets, findTicketPrs, projectForRepo, type PrTarget } from "./targets.js";
@@ -47,6 +47,8 @@ export interface FixItem {
   word?: string;
   /** auto dependency fix: the vulnerable packages the lock file update covers. */
   dependency?: string[];
+  /** a person's check whose new results that person accepted ("accept results …"): who – fixCommand is the repository's own accept command */
+  acceptBy?: string;
   /** the local fix could not run and the item can't go to the code agent: a person is told instead. */
   personOnly?: boolean;
 }
@@ -88,12 +90,34 @@ export function startFixTask(project: ProjectConfig, repo: string, num: number, 
   const sourceId = `fix:${repo}#${num}`;
   const before = listTasks({ states: ["TRIAGED", "QUEUED", "RUNNING", "NEEDS_INFO", "AWAITING_APPROVAL", "PAUSED", "REJECTED", "STALE"] }).find((t) => t.source_id === sourceId);
   if (before) return { task: before, existing: true };
+  // one fix per PR: the ticket's own automatic fix (a ci_fix / comment_fix job on its item) is already on it – join that
+  // one instead of starting a second (19 Nov: two fixes worked on PR #110 at once, one changed the lint settings)
+  const busy = activeFixOnPr(repo, num);
+  if (busy) return { task: busy, existing: true };
   const t = createTask({ projectId: project.id, source: via, sourceId, sourceRef: `FIX-${num}@${project.id}`, title: `Fixes for ${repo}#${num}`, kind: "pr_fix", state: "TRIAGED",
     data: { fix: { repo, num, by, via, mode: opts.mode ?? "comments", issues: opts.issues ?? [], requests: opts.requests ?? [], ciRound: opts.ciRound ?? 1, requestedAt: new Date().toISOString(), ...(opts.explicit ? { explicit: true } : {}) } } });
   updateTask(t.id, { playbook: "pr-fix", size: "S" });
   transition(t.id, "QUEUED", `fixes requested by ${by}`);
   audit(`user:${by}`, "fix.requested", t.id, { repo, num, mode: opts.mode ?? "comments" });
   return { task: getTask(t.id)!, existing: false };
+}
+
+/**
+ * The item already fixing this PR – a FIX-<n> task that is still open, or a ticket whose ci_fix / comment_fix job is
+ * queued, running or waiting. Used by both sides so there is never more than one fix on a PR.
+ */
+export function activeFixOnPr(repo: string, num: number, exceptItem?: string): Task | undefined {
+  const open = ["TRIAGED", "QUEUED", "RUNNING", "NEEDS_INFO", "AWAITING_APPROVAL", "PAUSED", "REJECTED", "STALE"];
+  const fixTask = listTasks({ states: open as any }).find((t) => t.source_id === `fix:${repo}#${num}` && t.id !== exceptItem);
+  if (fixTask) return fixTask;
+  const rows = dbHandle().prepare(`SELECT DISTINCT j.item_id FROM jobs j WHERE j.type IN ('ci_fix','comment_fix') AND j.state IN ('queued','running','waiting')`).all() as { item_id: string }[];
+  for (const r of rows) {
+    if (r.item_id === exceptItem) continue;
+    const t = getTask(r.item_id);
+    const pr = t?.data?.pr;
+    if (pr && Number(pr.number) === Number(num) && String(pr.url ?? "").toLowerCase().includes(repo.toLowerCase())) return t;
+  }
+  return undefined;
 }
 
 /** Teams: "resolve the comments on PR 90 / KAN-52", "fix the QA issues on KAN-60". Only the PR's author fixes it. */
@@ -260,7 +284,23 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
         const key = rerunKey(f.repo, f.num, pr.headSha, c.name);
         const d = classifyCheck({ check: c, log, failsOnBase: onBase.has(c.name), baseRef: pr.baseRef, ci, reruns: getMeta(key) ? 1 : 0, scripts, lockfiles });
         if (d.cls === "base") { ciNotes.base.push(`${c.name} – ${d.reason}`); continue; }
-        if (d.cls === "human") { ciNotes.human.push(`${c.name} – ${d.needs}`); continue; }
+        if (d.cls === "human") {
+          const P = await import("./personCheck.js");
+          // you accepted its new results: the repository's own accept command runs like a lint fix (no AI), then the push
+          const acc = P.acceptFor(ctx.task.id, c.name);
+          if (acc) {
+            push({ kind: "check", id: `c:${c.name}:${pr.headSha.slice(0, 12)}:accept`, check: c.name, author: "CI", url: c.url, ciClass: "auto", fixCommand: acc.command, acceptBy: acc.by,
+              word: "expected results", body: `CI check "${c.name}" – ${acc.by} accepted the new results; re-recorded with the repository's own \`${acc.command}\`.` });
+            continue;
+          }
+          // what changed and how to accept it, in plain words (read from the log and the repository's own docs)
+          // the run's own uploaded report (the log is cut off; the report holds every difference) – read like a person would
+          let report = "";
+          try { report = ((await gh.checkReports?.(f.repo, c)) ?? []).slice(0, 1).map((x) => `### ${x.artifact}/${x.path}\n${P.reportDigest(x.text)}`).join("\n\n"); } catch { /* the log only */ }   // Markdown first
+          const info = await P.explainPersonCheck(ctx, { check: c.name, output: log, report: report || undefined, cwd: ctx.project.local.path, head: pr.headSha });
+          ciNotes.human.push(`${c.name} – ${d.needs}${info ? `\n${P.personCheckText(ctx.task.source_ref ?? ctx.task.id, info, c.name, d.needs ?? "")}` : ""}`);
+          continue;
+        }
         if (d.cls === "flaky" && gh.rerunJob && c.jobId) {
           try {
             const rr = await gh.rerunJob(f.repo, c.jobId);
@@ -285,7 +325,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       // only re-runs, human checks or old failures: say so in one short message; watch CI again when a job was re-run
       if (told) {
         if (ciNotes.reran.length || ciPending.length) watchCi({ projectId: ctx.project.id, repo: f.repo, num: f.num, sha: pr.headSha, by: f.by, via: f.via, round: f.ciRound ?? 1 });
-        await notify({ kind: ciNotes.human.length ? "failed" : "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `ci-notes:${f.repo}#${f.num}:${pr.headSha}`,
+        await notify({ kind: ciNotes.human.length ? "failed" : "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `ci-notes:${f.repo}#${f.num}:${pr.headSha}:${sha256(told).slice(0, 10)}`,
           title: ciNotes.human.length ? `⚠️ CI on PR #${f.num} needs a person` : `🔁 CI on PR #${f.num}: nothing to change in the code`, body: told, url: pr.url });
         return { status: "done", note: told.split("\n")[0] };
       }
@@ -317,6 +357,16 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     // W9: lint / format checks and vulnerable dependencies with a local fix command are fixed by that command here – no AI
     const personNotes: string[] = [];
     for (const i of items.filter((x) => x.ciClass === "auto" && x.fixCommand)) {
+      if (i.acceptBy) {
+        // a person accepted the check's new results: run the repository's own accept command exactly as the CI job runs
+        const { acceptResultsHere } = await import("./personCheck.js");
+        const a = await acceptResultsHere(ctx, wt, i.check!, i.fixCommand!, i.acceptBy);
+        // your decision is used up only once the attempt has ENDED (20 Nov: cleared first, a crash's retry forgot it)
+        (await import("./tasks.js")).mergeData(ctx.task.id, { acceptResults: null });
+        i.autoFixed = a.ok && a.files.length > 0;
+        if (!i.autoFixed) { personNotes.push(`${i.check} – accepting the new results did not work: ${a.ok ? "nothing changed" : a.why}`); i.personOnly = true; }
+        continue;
+      }
       const before = G.headSha(wt);
       const r = await G.runCommand(i.fixCommand!, wt, 10 * 60_000).catch((e: any) => ({ code: 1, output: String(e?.message ?? e) }));
       const changed = G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
@@ -338,7 +388,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       const more = `**Needs a person (not faked):**\n${personNotes.map((x) => `- ${x}`).join("\n")}`;
       if (!items.length) {
         const all = [told, more].filter(Boolean).join("\n\n");
-        await notify({ kind: "failed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `ci-notes:${f.repo}#${f.num}:${pr.headSha}`,
+        await notify({ kind: "failed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `ci-notes:${f.repo}#${f.num}:${pr.headSha}:${sha256(told).slice(0, 10)}`,
           title: `⚠️ CI on PR #${f.num} needs a person`, body: all, url: pr.url });
         return { status: "done", note: personNotes[0] };
       }
@@ -468,6 +518,46 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     const a = fixApproval(ctx.task);
     if (a?.action === "push_fixes" && a.state === "approved") return { status: "ok", note: "approved" };
     const wt = ctx.task.worktree!;
+    // 20 Nov: a fix on an open PR went out after only the quick checks – the PR's CI then failed on jobs never run here
+    // (service-backed tests, E2E, the regression replay). Every CI job and the whole suite pass HERE before you are asked
+    // to push, exactly like before a new PR. Once per commit. Only when the code agent changed code: a fix made only by
+    // the project's own lint / format commands is checked by the quick checks and the PR's CI (like fix_review).
+    const codeFix = (ctx.task.data.fixPlan?.items ?? []).some((x: any) => x.action === "fix");
+    if (codeFix && G.headSha(wt) !== ctx.task.data.baseSha && ctx.task.data.fixVerifiedHead !== G.headSha(wt)) {
+      const { greenOrFix, failureSummary, stuckResult, personCheckStop } = await import("./steps.js");
+      const P = await import("./personCheck.js");
+      const allChecks = "Before pushing the fix to the PR: every CI check and the WHOLE test suite";
+      let g = await greenOrFix(ctx, wt, allChecks, 2, true);
+      // you accepted the new results for this check ("accept results …"): the repository's own command runs now
+      if (!g.ok && g.needsPerson && P.acceptFor(ctx.task.id, g.needsPerson)) {
+        const pc = await personCheckStop(ctx, wt, g, "Before pushing the fix");
+        if (!pc.accepted) return pc.result;
+        g = await greenOrFix(ctx, wt, allChecks, 2, true);
+      }
+      // a person's check (eval / recorded baseline) that the PR ALREADY fails is not made worse by this fix – it must not
+      // hold every later fix back (e.g. a comment fix on a PR whose regression replay waits for a re-record); it is named
+      let alreadyRed = false;
+      if (!g.ok && g.needsPerson) {
+        const check = g.needsPerson.trim().toLowerCase();
+        try {
+          const pr: PrReviewInfo | undefined = ctx.task.data.prInfo;
+          const head = pr?.headSha ?? ctx.task.data.baseSha;
+          const gh = clients.github();
+          const now = head && gh?.prChecks ? await gh.prChecks(ctx.task.data.fix.repo, head) : undefined;
+          alreadyRed = !!now?.some((c) => c.state === "failed" && c.name.trim().toLowerCase() === check);
+        } catch { /* unknown: treat as new */ }
+      }
+      const stillRed: string[] = [];
+      if (!g.ok && g.needsPerson && alreadyRed) {
+        // every OTHER check must still pass before the push
+        const info = await P.explainPersonCheck(ctx, { check: g.needsPerson, output: g.personOutput ?? g.failure, report: g.personReport, cwd: wt, head: G.headSha(wt) });
+        stillRed.push(`"${g.needsPerson}" still fails – it already failed on the PR before this fix, and you decide it:\n${P.personCheckText(ctx.task.source_ref ?? ctx.task.id, info, g.needsPerson, g.failure)}`);
+        g = await greenOrFix(ctx, wt, allChecks, 2, true, [g.needsPerson]);
+      }
+      if (!g.ok && g.needsPerson) return (await personCheckStop(ctx, wt, g, "Before pushing the fix")).result!;
+      if (!g.ok) return stuckResult(ctx, { step: "fix_gate", failed: failureSummary(g.failure), tried: `${g.rounds} fix rounds on every CI check and the whole suite` });
+      ctx.save({ fixVerifiedHead: G.headSha(wt), fixCheckNotes: [...stillRed, ...(g.preexisting ?? []).map((p) => `Already failing on the base branch: ${p}`), ...(g.notRun ?? []).map((n) => `Not run here: ${n}`), ...(g.flaky ? ["A test failed once and passed on the re-run (flaky)"] : [])] });
+    }
     const d = ctx.task.data;
     const binding = { repo: d.fix.repo, branch: d.prHeadRef, baseSha: d.baseSha, headSha: G.headSha(wt), diffHash: G.diffHash(wt, d.baseSha) };
     const ap = requestApproval(ctx.task.id, "push_fixes", binding);
@@ -490,6 +580,12 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, approvalId: ap.id, approvalAction: "push_fixes", dedupeKey: ap.id,
       title: `🛠️ Fixes for PR #${pr.number} ready – ${ctx.project.id}`, body: fixPreview(jobScoped(ctx.task) ? ctx.task : getTask(ctx.task.id)!), url: pr.url });
     return { status: "await_approval", approvalId: ap.id };
+  },
+
+  /** An open frontend PR without real screenshots gets them (recipe pr_screenshots). */
+  async pr_screenshots(ctx) {
+    const { prScreenshotsStep } = await import("./screenshots.js");
+    return prScreenshotsStep(ctx);
   },
 
   /** Push to the same PR and reply in each thread (never resolves threads, never merges); then QA runs. */
@@ -526,6 +622,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       pushedSha = G.headSha(wt);
       pushed = pushedSha.slice(0, 7);
       changedList = G.changedFiles(wt, d.baseSha);
+      // a frontend PR shows the CURRENT screens: fresh screenshots in its description after every pushed fix
+      const { isFrontendProject } = await import("./steps.js");
+      if (isFrontendProject(ctx.project)) { const { refreshPrScreenshots } = await import("./screenshots.js"); await refreshPrScreenshots(ctx, d.fix.repo, d.fix.num); }
     }
     // replies: under each review thread; one PR comment for the general comments; on each QA issue
     const items: FixItem[] = d.fixItems ?? [];
@@ -609,13 +708,16 @@ export async function answerJob(ref: string, answer: string, by: string, opts: {
   if (!row) return undefined;
   const job = rowToJob(row);
   const qs: Question[] = normaliseQuestions(job.data.questions, 10);
-  const r = opts.delegated ? { ok: true as const, answer: opts.delegated } : resolveReply(qs, answer);
+  // "you decide" = the recommended option of each question (the agent decides only where there were no options)
+  const rec = opts.delegated ? recommendedAnswer(qs, opts.delegated) : undefined;
+  const r = rec ? { ok: true as const, answer: rec.answer } : resolveReply(qs, answer);
   if (!r.ok) return { ok: false, message: `${t.source_ref ?? t.id}: ${r.message}` };
   const c = job.data.ctx ?? {};
   const clarifications = [...(c.clarifications ?? []), { questions: qs.map((q) => q.question), answer: r.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }];
   const { resumeJob } = await import("../kernel/runner.js");
   resumeJob(job.id, { questions: null, ctx: { ...c, clarifications } });
-  audit(`user:${by}`, "job.clarified", t.id, { job: job.id });
+  audit(`user:${by}`, "job.clarified", t.id, { job: job.id, ...(rec ? { recommended: rec.picked } : {}) });
+  if (rec?.picked.length) return { ok: true, message: `👍 Went with the recommended ${rec.picked.length > 1 ? "options" : "option"} for ${t.source_ref ?? t.id}: ${rec.picked.map((p) => `"${p}"`).join(", ")}.` };
   return { ok: true, message: `👍 Thanks – ${t.source_ref ?? t.id} continues with your answer.` };
 }
 
@@ -657,7 +759,8 @@ export function fixPreview(t: Task): string {
   }
   const tests = d.testsUnavailable ? `⚠️ not run on this computer – ${d.testsUnavailable.reason}` : d.tests?.ran ? (d.tests.passed ? "✅ passed" : "❌ failing") : d.implementation ? "no test command" : "no code change";
   const reviews = Object.entries(d.reviews ?? {}).map(([k, v]: any) => `${k} ${v.pass ? "✅" : "⚠️"}`).join(" · ");
-  blocks.push(`**🔎 Checks**\n- **Tests:** ${tests}${reviews ? `\n- **Review:** ${reviews}` : ""}`);
+  const ci = d.fixVerifiedHead ? `✅ every CI check and the whole test suite passed on this computer${(d.fixCheckNotes ?? []).length ? `\n${(d.fixCheckNotes as string[]).map((x) => `  - ${x}`).join("\n")}` : ""}` : "";
+  blocks.push(`**🔎 Checks**\n- **Tests:** ${tests}${ci ? `\n- **CI before pushing:** ${ci}` : ""}${reviews ? `\n- **Review:** ${reviews}` : ""}`);
   if ((d.ciPending ?? []).length) blocks.push(`⏳ **Still running on GitHub:** ${d.ciPending.join(", ")} – checked again after the push.`);
   const onlyCi = items.every((i) => i.kind === "check");
   blocks.push(onlyCi

@@ -246,7 +246,13 @@ export function classifyFile(f: string, layout: TestLayout | undefined, existedB
   }
   if (TEST_FILE.test(f) || /(^|\/)test[^/]*\.(py|ts|js)$/i.test(f)) {
     if (!layout || !layout.count) return { kind: "test", why: "test file (repo has no test layout yet)" };
-    const inDir = layout.dirs.includes("(next to the source file)") || layout.dirs.some((d) => f.startsWith(d) || f.includes(`/${d}`));
+    // a test folder the team uses by NAME (`__tests__`, `tests`, `spec`…) counts wherever it sits: the layout lists the folders
+    // found so far (src/features/org/__tests__/), not every feature that may get one (19 Nov: the chat feature's new
+    // __tests__ files were left out of KAN-54's PR)
+    const leaf = (d: string) => d.replace(/\/+$/, "").split("/").pop() ?? "";
+    const testFolder = (d: string) => /^(__tests__|__specs__|tests?|specs?)$/i.test(leaf(d));
+    const inDir = layout.dirs.includes("(next to the source file)") || layout.dirs.some((d) => f.startsWith(d) || f.includes(`/${d}`))
+      || layout.dirs.some((d) => testFolder(d) && f.split("/").slice(0, -1).includes(leaf(d)));
     const named = !layout.patterns.length || layout.patterns.some((p) => globMatch(p, path.posix.basename(f)));
     return inDir && named ? { kind: "test", why: "in the test layout" } : { kind: "junk", why: `test file outside the team's test layout (${layout.dirs.join(", ")} · ${layout.patterns.join(", ")})` };
   }

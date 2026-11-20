@@ -131,6 +131,8 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
     case "start": {
       const { startAwaiting, tick } = await import("../engine/engine.js");
       const n = startAwaiting(t.id); await tick();
+      const { startReply } = await import("../engine/engine.js");
+      if (n > 0 && getTask(t.id)?.data?.heldForOrder) { res = { ok: true, message: startReply(n) }; break; }
       res = { ok: n > 0, message: n > 0 ? `▶️ Started ${ref}.` : `${ref} is not waiting to start.` };
       break;
     }

@@ -238,6 +238,25 @@ export const AGENTS: Record<string, AgentDef> = {
     }),
     tools: ["Read", "Grep", "Glob"],
   },
+  "ci-explainer": {
+    tier: "medium",
+    system: [
+      "You explain a failing CI check that compares a change against recorded / expected results (an eval, a replay, golden files, snapshots). A PERSON decides whether the new results are right; you never change anything – you read.",
+      "Be exact and plain: group the differences by kind with counts, say whether any pass/fail verdict changed, and whether every difference is something the change ADDS (new fields or lines) rather than a changed existing value.",
+      "resultsChanged: \"some\" ONLY when you can see a pass/fail verdict flip (e.g. PASS -> FAIL); \"none\" when you can see every scenario and none flipped; \"unknown\" when part of the results is not visible to you. A run's full report (when given) is the source of truth over its log.",
+      "Find, in THIS repository, the documented way to accept an intended change (the script's help or docstring, README/docs, comments in .github/workflows) and give that one command exactly as it runs from the repository root with the arguments the CI job uses, plus where it is documented (file:line). acceptCommand is ONE command line run from the repository root – no &&, ||, |, ;, > or line breaks (environment prefixes like NAME=\"$OTHER\" are fine, written as the CI job writes them). Never invent a command: leave acceptCommand empty when the repository does not document one. Say whether it calls a paid AI model or an external service.",
+    ].join("\n"),
+    schema: obj({
+      summary: str,
+      resultsChanged: { type: "string", enum: ["none", "some", "unknown"] },
+      additiveOnly: { type: "boolean" },
+      acceptCommand: str,
+      acceptSource: str,
+      acceptCallsModel: { type: "boolean" },
+      recommendation: str,
+    }),
+    tools: ["Read", "Grep", "Glob"],
+  },
   screenshotter: {
     tier: "medium",
     system: [
@@ -368,7 +387,7 @@ export const AGENT_EFFORT: Record<string, Effort> = {
   triage: "low", intent: "low", "image-describer": "low", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
   "doc-reader": "medium", onboarder: "medium", analyst: "medium", analyser: "medium", "plan-reviewer": "medium", reviewer: "medium",
   "pr-reviewer": "medium", "integration-reviewer": "medium", "comment-resolver": "medium", coordinator: "medium", interviewer: "medium",
-  "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", reporter: "medium", "report-writer": "medium",
+  "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", "ci-explainer": "medium", reporter: "medium", "report-writer": "medium",
   explorer: "high", lead: "high", planner: "high", "lead-planner": "high", contract: "high", implementer: "high",
   // the Teams Conductor (conductor/conductor.ts registers its definition in AGENTS) and its small history summariser
   conductor: "medium", "chat-summary": "low",

@@ -573,7 +573,8 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       if (!cmd) return { text: "The tests cannot run here: no working Python was found for this project.", isError: true };
       const mode = profile.testFiles ?? "append";
       const full = !files.length || mode === "none" ? cmd : `${cmd} ${mode === "after-dashdash" ? "-- " : ""}${files.join(" ")}`;
-      const r = await runTests(cwd, full, { env: profile.env, ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}) });
+      const { withTestDbLock, testDbLockKey } = await import("../../engine/localStack.js");
+      const r = await withTestDbLock(testDbLockKey(profile.env), () => runTests(cwd, full, { env: profile.env, ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}) }));
       return { text: r.text + note, isError: false };
     }
     if (name === "run_lint") {
@@ -614,4 +615,31 @@ export async function createCompactToolsServer(cwd: string, profile: CompactProf
       tool("git_diff_stat", "List the files changed so far with +/- line counts.", {}, wrap("git_diff_stat"), { annotations: { readOnlyHint: true } }),
     ],
   });
+}
+
+/**
+ * The failing tests / checks in a run's output, as comparable ids (test name or file:line + rule), forward slashes, no
+ * timings – to tell the failures a change CAUSED from failures the base branch has too (19 Nov: WebKit sign-in tests
+ * that fail on Windows but pass on CI's Linux blocked a frontend fix). Playwright: the "N failed / N timed out /
+ * N interrupted" sections of its summary (flaky ones passed on retry and are not failures). Others: the parsed failures.
+ * Empty when nothing could be read (then a failure is treated as caused by the change).
+ */
+export function failingTestIds(raw: string): string[] {
+  const t = clean(raw);
+  const norm = (s: string) => s.replace(/\\/g, "/").replace(/\s+\(\d+(\.\d+)?m?s\)\s*$/, "").replace(/\s+/g, " ").trim();
+  const ids = new Set<string>();
+  const lines = t.split(/\r?\n/);
+  let inFailed = false;
+  for (const l of lines) {
+    const head = /^\s*\d+ (failed|flaky|passed|skipped|did not run|interrupted|timed out)\b/.exec(l);
+    if (head) { inFailed = /failed|interrupted|timed out/.test(head[1]); continue; }
+    if (inFailed && /^\s*\[[^\]]+\]\s*›\s*\S/.test(l)) ids.add(norm(l));
+    else if (inFailed && !l.trim()) inFailed = false;
+  }
+  if (ids.size) return [...ids].sort();
+  try {
+    const c = compact(raw, 1);
+    for (const f of c.failures) ids.add(norm(`${f.file ? `${f.file}${f.line ? `:${f.line}` : ""} ` : ""}${f.name}`));
+  } catch { /* unreadable */ }
+  return [...ids].sort();
 }

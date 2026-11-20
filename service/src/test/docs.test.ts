@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveSettings, DEFAULT_SETTINGS, upsertProject, normaliseProject } from "../core/config.js";
-import { extractText, splitSections, addDocument, listDocuments } from "../brain/docs.js";
+import { extractText, splitSections, addDocument, listDocuments, stripEmbeddedImages } from "../brain/docs.js";
 import { buildContextPack, brainSummary } from "../brain/brain.js";
 import { rebuildIndex, searchBrain } from "../brain/index.js";
 import { agentEnv } from "../agents/runner.js";
@@ -64,4 +64,17 @@ test("claude-login passes no API key so Claude Code uses the signed-in account",
   assert.equal(env.ANTHROPIC_AUTH_TOKEN, undefined);
   assert.equal(agentEnv("claude").ANTHROPIC_API_KEY, "sk-ant-should-not-be-used");
   delete process.env.ANTHROPIC_API_KEY;
+});
+
+test("embedded base64 images are dropped before the size cap, so the text of an image-heavy document is kept", async () => {
+  const img = `![](data:image/png;base64,${"A".repeat(500_000)})`;
+  assert.equal(stripEmbeddedImages(`a ${img} b <img src="data:image/png;base64,QUJD" alt="x"> c ![chart](data:image/png;base64,QQ==)`), "a [image] b [image] c [image: chart]");
+  const src = path.join(os.tmpdir(), `aiw-imgdoc-${process.pid}.md`);
+  fs.writeFileSync(src, `# Spec\n\n${img}\n\n## Late section\n\nFR-999 must survive.\n`);
+  const [r] = await addDocument(["d-backend"], src, { title: "Image heavy", private: true });
+  const stored = fs.readFileSync(r.file, "utf8");
+  assert.match(stored, /FR-999 must survive/);
+  assert.doesNotMatch(stored, /base64/);
+  assert.match(stored, /"truncated":false/);
+  fs.rmSync(src, { force: true });
 });

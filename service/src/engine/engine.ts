@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { loadSettings, getProject, requiredDecisionChannel, engineVersion, type ProjectConfig } from "../core/config.js";
-import { normaliseQuestions, questionTexts, resolveReply, type Question } from "../core/questions.js";
+import { normaliseQuestions, questionTexts, resolveReply, recommendedAnswer, type Question } from "../core/questions.js";
 import { db, getMeta, setMeta, delMeta, audit } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { truncate } from "../core/util.js";
@@ -80,6 +80,7 @@ export async function triageTask(t: Task): Promise<Task> {
   let project = getProject(t.project_id);
   if (!project) return transition(t.id, "CANCELLED", "project no longer configured");
   if (t.kind === "request") return startRequest(t);
+  if (waitsForStart(t)) return holdForStart(t);
   // M2: ticket text that tries to give the plugin orders is only ever data – and you are told once
   try {
     const { detectInjection } = await import("../policy/untrusted.js");
@@ -119,6 +120,26 @@ export async function triageTask(t: Task): Promise<Task> {
     project = lead;
   }
   return afterTriage(t, project, size, clear, questions, multi ? "dev-lead" : undefined);
+}
+
+/**
+ * A Jira ticket that was never started waits for your Start (setting workflow.startTickets, default "always") – before
+ * triage, so a waiting ticket costs no tokens. Tickets you started yourself (Start, "run KAN-x", `aiw run`) and work that
+ * was already triaged once (a re-triage after an answer, a restart) never wait.
+ */
+export function waitsForStart(t: Task, settings = loadSettings()): boolean {
+  return settings.workflow.startTickets !== "large" && t.source === "jira" && t.state === "DETECTED"
+    && !t.playbook && !t.data.manual && !t.data.userStarted && t.kind !== "part";
+}
+
+async function holdForStart(t: Task): Promise<Task> {
+  t = transition(t.id, "AWAITING_START", "waits for your start");
+  mergeData(t.id, { untriagedStart: true });
+  const ref = t.source_ref ?? t.id;
+  // a batch (first sync, sprint start) already got one message listing them all
+  if (!t.data.burst) await notify({ kind: "burst", taskId: t.id, taskRef: ref, title: `${ref} is waiting for your start`,
+    body: `${t.title}${t.data.ticket?.status ? ` (Jira: ${t.data.ticket.status})` : ""}\nSay "start ${ref}" or press Start on the dashboard.`, url: t.data.ticket?.url });
+  return getTask(t.id)!;
 }
 
 /** Work without a ticket: no AI triage yet – first a requirements interview with the requester. */
@@ -172,7 +193,7 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
     t = transition(t.id, "RUNNING", "observe");
     return transition(t.id, "DONE", "observe mode – notify only");
   }
-  if (t.data.burst || (!t.data.manual && needsApproval("start", { id: t.id, project_id: t.project_id, size, owner: "me" }, { settings, project }).ask)) {
+  if (!t.data.userStarted && (t.data.burst || !t.data.manual) && (t.data.burst || needsApproval("start", { id: t.id, project_id: t.project_id, size, owner: "me" }, { settings, project }).ask)) {
     t = transition(t.id, "AWAITING_START", t.data.burst ? "burst" : `ask before starting size ${size}`);
     if (!t.data.burst) await notify({ kind: "burst", taskId: t.id, taskRef: ref, title: `${ref}: start this size-${size} task?`, body: `${t.title}\nReply "start ${ref}" (or just "yes") to begin. Ignore it to skip.`, url: t.data.ticket?.url });
     return t;
@@ -278,11 +299,18 @@ function blockedBySibling(t: Task): boolean {
   return !["DONE", "CANCELLED", "FAILED", "AWAITING_APPROVAL", "NEEDS_INFO"].includes(lead.state);
 }
 
-/** Parts built one after the other: a part starts once every repository before it in the build order is ready. */
-function blockedByLead(t: Task): boolean {
+/**
+ * Parts built one after the other: a part starts once every repository before it in the build order is ready.
+ * With an agreed contract (the API both sides build to) the parts are built at the same time instead – the frontend
+ * doesn't wait hours for the backend (19 Nov); the integration check reads both together before the PR approval.
+ */
+export function buildsTogether(lead: Task): boolean {
+  return lead.data.order === "parallel" || (Array.isArray(lead.data.contract?.items) && lead.data.contract.items.length > 0);
+}
+export function blockedByLead(t: Task): boolean {
   if (t.kind !== "part" || !t.data.leadId) return false;
   const lead = getTask(t.data.leadId);
-  if (!lead || lead.data.order === "parallel") return false;
+  if (!lead || buildsTogether(lead)) return false;
   const targets: string[] = lead.data.targets ?? [];
   const before = targets.slice(0, Math.max(0, targets.indexOf(t.project_id)));
   const parts = partsOf(lead.id);
@@ -390,7 +418,9 @@ export async function runTask(taskId: string): Promise<Task> {
 /** Teams-only decisions: refuse approvals and answers that come from anywhere else. */
 export function decisionRefused(channel: string): string | undefined {
   const only = requiredDecisionChannel();
-  if (!only || channel === only || channel === "policy") return undefined;
+  // The dashboard counts as Teams' twin: it runs only on this computer behind its session token, and every action
+  // there is echoed into the Teams chat (decided 19 Nov – answers clicked there had been refused).
+  if (!only || channel === only || channel === "policy" || channel === "dashboard") return undefined;
   return "Approvals and answers for AI Workforce happen in Teams – reply in the AI Workforce chat there. (Status and reports are available here.)";
 }
 
@@ -426,7 +456,9 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   }
   if (!answer.trim()) return { ok: false, message: "Please include your answer." };
   const asked = normaliseQuestions(t.data.questions, 10);
-  const resolved = opts.delegated ? { ok: true as const, answer: DELEGATED_ANSWER } : resolveReply(asked, answer);
+  // "you decide" = the recommended option of each question (19 Nov); the agent decides only where there were no options
+  const rec = opts.delegated ? recommendedAnswer(asked, DELEGATED_ANSWER) : undefined;
+  const resolved = rec ? { ok: true as const, answer: rec.answer } : resolveReply(asked, answer);
   if (!resolved.ok) return { ok: false, message: `${t.source_ref}: ${resolved.message}` };
   const clarifications = [...(t.data.clarifications ?? []), { questions: questionTexts(asked), answer: resolved.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }];
   mergeData(t.id, { clarifications, questions: null });
@@ -434,14 +466,16 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   // "you decide" records the recommended option (C4)
   try {
     const { recordAnswers } = await import("../knowledge/askDesk.js");
-    recordAnswers(t.id, asked, opts.delegated ? "you decide" : answer, await answerScopeOf(t.id));
+    recordAnswers(t.id, asked, rec?.allChosen ? rec.picked.join(" · ") : opts.delegated ? "you decide" : answer, await answerScopeOf(t.id));
   } catch (e: any) { logger.error("decision log write failed", { task: t.id, error: e.message }); }
   audit(`user:${by}`, "task.clarified", t.id, { chars: answer.length });
   if (t.data.needInfoFrom === "triage" || !t.playbook) transition(t.id, "DETECTED", "answered – re-triage");
   else transition(t.id, "QUEUED", "answered – continue");               // step_index unchanged: the asking step runs again
   markInboxRead(t.id, "needs_info");
   await tick();
-  return { ok: true, message: opts.delegated
+  return { ok: true, message: rec?.allChosen
+    ? `👍 Went with the recommended ${rec.picked.length > 1 ? "options" : "option"} for ${t.source_ref}: ${rec.picked.map((p) => `"${p}"`).join(", ")}.`
+    : opts.delegated
     ? `👍 OK – I'll check the code and decide for ${t.source_ref}. You'll see my choice in the plan before anything is built.`
     : `👍 Thanks – ${t.source_ref} continues with your answer.` };
 }
@@ -551,10 +585,91 @@ export async function applyDecision(a: Approval): Promise<void> {
   transition(t.id, "QUEUED", "re-run with feedback");
 }
 
-export function startAwaiting(ref: string | "all"): number {
-  const list = ref === "all" ? listTasks({ states: ["AWAITING_START"] }) : [getTask(ref)].filter((t): t is Task => !!t && t.state === "AWAITING_START");
-  for (const t of list) transition(t.id, "QUEUED", "started by user");
+export function startAwaiting(ref: string | "all" | string[]): number {
+  const list = ref === "all" ? listTasks({ states: ["AWAITING_START"] })
+    : (Array.isArray(ref) ? ref : [ref]).map((r) => getTask(r)).filter((t): t is Task => !!t && t.state === "AWAITING_START");
+  // 19 Nov: several tickets started together are built in an ORDER the plugin works out first (dependencies, shared
+  // files, backend before frontend) – one batch plan, then the tickets in that order. One ticket starts at once as before;
+  // a second one started while an earlier one has not begun coding yet joins it in one planned batch.
+  const batch = batchCandidates(list);
+  if (batch) {
+    for (const t of batch.hold) mergeData(t.id, { userStarted: true, heldForOrder: new Date().toISOString() });
+    void startInOrder(batch.keys, batch.hold).catch((e) => logger.error("ordered start failed", { error: e.message }));
+    return list.length;
+  }
+  for (const t of list) startNow(t);
+  rememberStarts(list);
   return list.length;
+}
+
+/** The reply after a start: started now, or held while the order of several tickets is worked out. */
+export function startReply(n: number): string {
+  if (!n) return "Nothing was waiting to start.";
+  const held = listTasks({ states: ["AWAITING_START"] }).filter((t) => t.data?.heldForOrder && t.data?.userStarted);
+  return held.length
+    ? `🧭 ${held.map((t) => t.source_ref ?? t.id).join(", ")}: started together with the other tickets you started – I work out the order first (dependencies, shared files, backend before frontend), send it to you, then build them one after another in that order.`
+    : `▶️ Started ${n} ticket${n === 1 ? "" : "s"}.`;
+}
+
+/** Start one waiting ticket now (the old path, and the fallback when no order can be planned). */
+export function startNow(t: Task, note = "started by user"): void {
+  const cur = getTask(t.id);
+  if (!cur || cur.state !== "AWAITING_START") return;
+  mergeData(t.id, { userStarted: true, heldForOrder: null });
+  // never triaged (it waited before triage): triage it now – it then goes straight on, without asking again
+  if (!cur.playbook) { mergeData(t.id, { untriagedStart: null }); transition(t.id, "DETECTED", `${note} – triage`); }
+  else transition(t.id, "QUEUED", note);
+}
+
+const RECENT_STARTS = "start.recent";
+const RECENT_MS = 10 * 60_000;
+function rememberStarts(list: Task[]): void {
+  if (!list.length) return;
+  let rec: { id: string; at: number }[] = [];
+  try { rec = JSON.parse(getMeta(RECENT_STARTS) ?? "[]"); } catch { /* none */ }
+  const now = Date.now();
+  rec = [...rec.filter((r) => now - r.at < RECENT_MS), ...list.map((t) => ({ id: t.id, at: now }))];
+  setMeta(RECENT_STARTS, JSON.stringify(rec.slice(-20)));
+}
+
+/**
+ * Which tickets to plan as one ordered batch: several started together, or this one plus tickets started in the last
+ * 10 minutes that have not begun coding yet (nothing is built before the order is known). Only Jira tickets of the
+ * plugin's own projects, on the kernel engine (the batch planner needs it). Undefined: start as before.
+ */
+function batchCandidates(list: Task[]): { keys: string[]; hold: Task[] } | undefined {
+  if (engineVersion() !== "v2" || !list.length) return undefined;
+  const ticket = (t: Task) => t.source === "jira" && !!jiraKey(t) && t.kind !== "part" && !(t as any).parent_id;
+  const hold = list.filter(ticket);
+  if (hold.length !== list.length) return undefined;
+  let recent: Task[] = [];
+  try {
+    const rec: { id: string; at: number }[] = JSON.parse(getMeta(RECENT_STARTS) ?? "[]");
+    recent = rec.filter((r) => Date.now() - r.at < RECENT_MS).map((r) => getTask(r.id)).filter((t): t is Task =>
+      !!t && ticket(t) && !hold.some((h) => h.id === t.id) && ["DETECTED", "TRIAGED", "QUEUED", "RUNNING", "NEEDS_INFO", "AWAITING_APPROVAL"].includes(t.state) && !codingStarted(t));
+  } catch { /* none */ }
+  const keys = [...new Set([...hold, ...recent].map((t) => jiraKey(t)!))];
+  return keys.length > 1 ? { keys, hold } : undefined;
+}
+
+/** Has this ticket (or one of its parts) begun writing code? Then an order can no longer apply to it. */
+function codingStarted(t: Task): boolean {
+  const ids = [t.id, ...partsOf(t.id).map((p) => p.id)];
+  return !!db().prepare(`SELECT 1 FROM steps WHERE task_id IN (${ids.map(() => "?").join(",")}) AND name IN ('implement_test','run_parts') LIMIT 1`).get(...ids);
+}
+
+/** Plan the order of these tickets as one batch (the batch planner); the held tickets start when it spawns them. */
+async function startInOrder(keys: string[], hold: Task[]): Promise<void> {
+  const { startBatch } = await import("./steps/scope.js");
+  const r = await startBatch(keys, "you", "start");
+  if (r.ok === false || !r.itemId) {
+    // no order could be planned (Jira unreachable…): nothing waits – they start as before, and you are told why
+    for (const t of hold) startNow(t);
+    await notify({ kind: "info", title: `▶️ Started ${hold.map((t) => t.source_ref).join(", ")} without a planned order`, body: r.reply }).catch(() => {});
+    return;
+  }
+  for (const t of hold) mergeData(t.id, { heldForOrder: new Date().toISOString(), batchId: r.itemId });
+  await notify({ kind: "info", taskId: r.itemId, title: `🧭 Working out the order for ${keys.join(", ")}`, body: `${r.reply}\n\nNothing is built before the order is known; then the tickets go one after another in that order.` }).catch(() => {});
 }
 
 export async function cancelTask(ref: string, reason = "cancelled by user"): Promise<Task | undefined> {
@@ -564,6 +679,9 @@ export async function cancelTask(ref: string, reason = "cancelled by user"): Pro
   stopItemJobs(t.id, reason);                          // engine v2: its jobs stop too (none on v1)
   mergeData(t.id, { cleanupAfter: new Date(Date.now() + 7 * 86_400_000).toISOString() });
   markInboxRead(t.id);
+  // a dropped ticket leaves no screenshot branch behind (its own, and its parts')
+  { const { removeScreenshotBranch } = await import("./screenshots.js"); const { getProject } = await import("../core/config.js");
+    for (const x of [t, ...partsOf(t.id)]) { const pr = getProject(x.project_id); if (pr && x.data?.screenshotsBranch) await removeScreenshotBranch(x, pr); } }
   for (const p of partsOf(t.id)) {                   // a lead's parts stop with it
     if (!canTransition(p, "CANCELLED")) continue;
     transition(p.id, "CANCELLED", `lead ${t.source_ref ?? t.id} cancelled`);
@@ -588,12 +706,13 @@ export function resumeTask(ref: string): Task | undefined {
     return getTask(t.id);
   }
   if (!["PAUSED", "FAILED", "NEEDS_INFO"].includes(t.state)) return t;
-  const patch: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pushRefused: null };
+  // a resumed ticket is neither stuck nor paused any more (stale flags showed "Stuck: …" on a part that was running again)
+  const patch: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pushRefused: null, pausedByUser: null, pausedUntil: null };
   if (/budget/i.test(t.error ?? "")) patch.budgetExtensions = (t.data.budgetExtensions ?? 1) + 1;
   mergeData(t.id, patch);
   // resuming a lead resumes the part that stopped it
   for (const p of partsOf(t.id).filter((x) => ["PAUSED", "FAILED"].includes(x.state))) {
-    const pp: Record<string, any> = { retryAt: null, errorCount: 0 };
+    const pp: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pausedByUser: null, pausedWith: null, pausedUntil: null };
     if (/budget/i.test(p.error ?? "")) pp.budgetExtensions = (p.data.budgetExtensions ?? 1) + 1;
     mergeData(p.id, pp);
     transition(p.id, "QUEUED", "resumed with its lead");

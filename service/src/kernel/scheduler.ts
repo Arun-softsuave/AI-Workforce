@@ -26,6 +26,7 @@ import { db, getMeta } from "../core/db.js";
 import { safeJson } from "../core/util.js";
 import { loadSettings, getProject, type Settings } from "../core/config.js";
 import { checkScopeBudget } from "../engine/budget.js";
+import { getPlaybook, stepIndex } from "../engine/playbooks.js";
 import type { State } from "../engine/tasks.js";
 import { rowToJob } from "./mailbox.js";
 import { blockingConnector, unavailableConnectors, type HealthProvider, type HealthRow } from "../intake/healthGate.js";
@@ -200,7 +201,10 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
       const other = building.find((b) => b.item_id !== it.id && (
         sameAreaEdge(it.id, b.item_id) ||
         (it.areas?.length && items[b.item_id]?.areas?.length && areasOverlap(it.areas, items[b.item_id].areas))));
-      if (other) { hold(job, "area_lock", `waiting for ${itemLabel(items[other.item_id], other.item_id)} (same area)`); continue; }
+      // an item with only its final check left (rebase, checks, tests, PR text) finishes next to the other build: it
+      // works in its own branch and barely changes anything now (19 Nov: KAN-54/58 waited an hour behind KAN-56's coding
+      // for their final check)
+      if (other && !finishingUp(it)) { hold(job, "area_lock", `waiting for ${itemLabel(items[other.item_id], other.item_id)} (same area)`); continue; }
     }
 
     // 7. repo limit for build jobs
@@ -224,6 +228,13 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
 // ------------------------------------------------------------------ thin DB loaders
 
 /** A tasks row as the scheduler's item (areas parsed from JSON). */
+/** The item is at (or past) its final check before the PR. */
+export function finishingUp(it: SchedItem | undefined): boolean {
+  const r = it as any;
+  if (!r?.playbook || typeof r.step_index !== "number") return false;
+  try { const at = stepIndex(getPlaybook(r.playbook), "prepublish"); return at >= 0 && r.step_index >= at; } catch { return false; }
+}
+
 function rowToItem(r: any): SchedItem {
   const areas = safeJson<unknown>(r.areas, []);
   return { ...r, areas: Array.isArray(areas) ? areas.map(String) : [], data: safeJson(r.data, {}) } as SchedItem;

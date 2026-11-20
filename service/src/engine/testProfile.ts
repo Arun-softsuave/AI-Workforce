@@ -34,7 +34,7 @@ export interface TestProfile {
    * Signing in for tests (names and paths only, never values): the login path; the refresh path that renews a session
    * WITHOUT MFA; the MFA verify path and its field names for an authenticator (TOTP) code; the session cookie names.
    */
-  login: { emailVar: string; passwordVar: string; path: string; refreshPath: string; mfaPath: string; mfaTokenField: string; mfaCodeField: string; accessCookie: string; refreshCookie: string };
+  login: { emailVar: string; passwordVar: string; path: string; refreshPath: string; mfaPath: string; mfaTokenField: string; mfaCodeField: string; accessCookie: string; refreshCookie: string; registerPath?: string; mfaSetupPath?: string; mfaSetupVerifyPath?: string; proofCommand?: string };
   /**
    * Settings that stop the app doing REAL work in the background when QA runs it against a SHARED database: job workers,
    * queue consumers, schedulers / cron, real emails / SMS / payments. Applied only then; the features under test stay on.

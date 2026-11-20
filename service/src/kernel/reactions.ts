@@ -8,6 +8,7 @@
  *   "block" / "resume" – connector health (W3). routeEvents hands these to RouteDeps.tell (engine/steps/notices.ts).
  */
 import { effective } from "../policy/directives.js";
+import { db } from "../core/db.js";
 import type { Settings } from "../core/config.js";
 import type { State } from "../engine/tasks.js";
 import type { Item, Job, JobType, KernelEvent, Reaction, ReactionFor, RouteEvents } from "./types.js";
@@ -32,6 +33,16 @@ export function itemOpen(_ev: KernelEvent, item: Item | undefined): boolean {
  * The PR the event is about is OUR work: the item is owned by "me" and the PR was raised (or adopted) here,
  * or the event says so (payload.ours), or its author is my GitHub login.
  */
+/** One fix per PR: no automatic CI fix while a FIX-<n> task you started is still on the same PR (19 Nov: two fixes on #110). */
+export function noManualFix(ev: KernelEvent): boolean {
+  const repo = ev.payload?.repo, num = ev.payload?.num;
+  if (!repo || !num) return true;
+  try {
+    const r = db().prepare("SELECT COUNT(*) AS n FROM tasks WHERE source_id=? AND state NOT IN ('DONE','CANCELLED','FAILED')").get(`fix:${repo}#${num}`) as { n: number };
+    return !r?.n;
+  } catch { return true; }
+}
+
 export function ourPr(ev: KernelEvent, item: Item | undefined, s: Settings): boolean {
   if (!item || item.owner !== "me") return false;
   const p = ev.payload ?? {};
@@ -107,7 +118,7 @@ const not = (g: NonNullable<Reaction["guard"]>): NonNullable<Reaction["guard"]> 
 export const REACTIONS: Reaction[] = [
   // W9 – CI watch and auto-fix (pushing without asking is decided by the gate step: settings.pr.autoFixCi)
   { on: "ci_failed", job: "ci_fix", recipe: "ci_fix", priority: 1, merge: "merge",
-    guard: and(ourPr, itemOpen, (ev, item) => ciRound(ev, item) <= CI_MAX_ROUNDS), note: "CI failed → fix" },
+    guard: and(ourPr, itemOpen, noManualFix, (ev, item) => ciRound(ev, item) <= CI_MAX_ROUNDS), note: "CI failed → fix" },
   { on: "ci_failed", job: "none", recipe: "notify", guard: ourPr, note: `CI still failing after ${CI_MAX_ROUNDS} rounds → tell you` },
   { on: "ci_passed", job: "none", recipe: "notify", guard: ourPr, note: "CI green → tell you" },
 

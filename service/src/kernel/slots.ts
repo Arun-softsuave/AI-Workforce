@@ -36,7 +36,9 @@ export function slotPlan(settings: Settings, now = Date.now(), machine = { freeG
   // budget: the most-used project decides (one project at its limit should not starve, but should not grow either)
   let budget = cap;
   let budgetWhy = "";
-  try {
+  // Only when budgets may stop work (workflow.stopForBudget). Otherwise a budget is only reported – the user chose
+  // quality over cost (19 Nov: 402% of a daily budget had cut 3 agents to 1 and tickets waited for hours).
+  if (settings?.workflow?.stopForBudget) try {
     for (const p of loadProjects()) {
       const limit = p.budget?.dailyTokens;
       if (!limit) continue;

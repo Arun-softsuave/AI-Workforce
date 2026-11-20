@@ -172,8 +172,24 @@ export async function flushNotifications(now = new Date()): Promise<number> {
 export interface InboxItem { id: string; task_id: string | null; kind: string; title: string; created_at: string; notice: Notice }
 
 export function inbox(includeRead = false, limit = 30): InboxItem[] {
+  if (!includeRead) settleInbox();
   return (db().prepare(`SELECT id, task_id, kind, title, created_at, body FROM notifications WHERE channel='inbox' ${includeRead ? "" : "AND status='unread'"} ORDER BY created_at DESC LIMIT ?`)
     .all(limit) as any[]).map((r) => ({ ...r, notice: JSON.parse(r.body) }));
+}
+
+/**
+ * A notice about a state the ticket has left is no longer something to do: "KAN-56 paused" after it was resumed, or
+ * "start KAN-56?" after it started (19 Nov: three "paused" notices and a start prompt stayed in the inbox for hours).
+ * The ticket-less "N tickets are waiting for your start" summary goes once none of those tickets wait any more.
+ */
+export function settleInbox(): void {
+  const d = db();
+  const now = nowIso();
+  d.prepare(`UPDATE notifications SET status='read', read_at=? WHERE channel='inbox' AND status='unread' AND task_id IS NOT NULL AND (
+      (kind IN ('paused','failed') AND task_id NOT IN (SELECT id FROM tasks WHERE state IN ('PAUSED','FAILED')))
+   OR (kind = 'burst' AND task_id NOT IN (SELECT id FROM tasks WHERE state IN ('AWAITING_START','DETECTED'))))`).run(now);
+  const waiting = (d.prepare("SELECT COUNT(*) AS n FROM tasks WHERE state IN ('AWAITING_START','DETECTED')").get() as any).n;
+  if (!waiting) d.prepare("UPDATE notifications SET status='read', read_at=? WHERE channel='inbox' AND status='unread' AND task_id IS NULL AND kind='burst'").run(now);
 }
 
 export function markInboxRead(taskId?: string, kind?: string): void {

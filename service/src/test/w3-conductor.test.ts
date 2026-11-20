@@ -322,12 +322,12 @@ test("W1a: quoting an older question with '1' answers THAT question, even when a
 });
 
 test("'you decide' on the fast path; a longer 'go with what fits' through the Conductor – both delegated", async () => {
-  assert.match(await sayFast("you decide"), /I'll check the code and decide for KAN-93/);
+  assert.match(await sayFast("you decide"), /Went with the recommended option for KAN-93/);
   assert.equal(getTask("KAN-93")!.data.clarifications[0].delegated, true);
   item("KAN-94", "NEEDS_INFO", { q: "Should the export include archived orders?", options: ["Yes", "No"] });
   setFocus("KAN-94");
   const r = await sayModel("honestly I have no strong opinion here, go with whatever fits the existing code best", { calls: [{ tool: "decide", args: { decision: "answer", delegated: true, text: "go with whatever fits the existing code best" } }] });
-  assert.match(r, /decide for KAN-94/);
+  assert.match(r, /recommended option for KAN-94: "Yes"/);
   assert.equal(getTask("KAN-94")!.data.clarifications[0].delegated, true);
 });
 

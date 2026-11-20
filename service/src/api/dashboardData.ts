@@ -8,7 +8,7 @@ import { actionsFor } from "./actions.js";
 import { getTask, listTasks, partsOf, stepsFor, type Task, type State } from "../engine/tasks.js";
 import { getPlaybook } from "../engine/playbooks.js";
 import { getRecipe } from "../kernel/recipes.js";
-import { isPaused } from "../engine/engine.js";
+import { isPaused, buildsTogether } from "../engine/engine.js";
 import { latestApproval } from "../approvals/approvals.js";
 import { AGENTS } from "../agents/catalog.js";
 import { taskNow, etaText } from "./ops.js";
@@ -86,7 +86,7 @@ const AGENT_NAME: Record<string, string> = {
   reporter: "PR writer", "memory-keeper": "Note keeper", "rules-writer": "Rules writer", onboarder: "Onboarder", "doc-reader": "Document reader",
   intent: "Conductor", interviewer: "Interviewer", explorer: "Explorer", lead: "Lead engineer", contract: "Contract writer",
   "lead-planner": "Lead planner", coordinator: "Coordinator", "integration-reviewer": "Integration checker", analyser: "Analyser",
-  "pr-reviewer": "PR reviewer", screenshotter: "Screenshot taker", "comment-resolver": "Comment fixer", "qa-planner": "QA planner",
+  "pr-reviewer": "PR reviewer", screenshotter: "Screenshot taker", "ci-explainer": "CI result explainer", "comment-resolver": "Comment fixer", "qa-planner": "QA planner",
   "qa-tester": "QA engineer", "qa-triager": "QA sorter", "stack-profiler": "Setup checker", "report-writer": "Report writer",
 };
 
@@ -192,7 +192,7 @@ export function needsYou(): NeedItem[] {
     } else if (t.state === "AWAITING_START") {
       out.push({
         ...base, id: `s:${t.id}`, kind: "start", title: `Start "${short(t.title ?? ref, 80)}"?${t.size ? ` (size ${t.size})` : ""}`,
-        detail: "Large tasks wait for your go-ahead.",
+        detail: !t.playbook ? `Assigned to you${t.data.ticket?.status ? ` · Jira: ${t.data.ticket.status}` : ""}. Nothing starts until you press Start.` : "Large tasks wait for your go-ahead.",
         options: [...actionsFor(t).filter((x) => (x.body as any)?.action === "start"), { label: "Later", method: "POST", path: "", local: true }, ...actionsFor(t).filter((x) => (x.body as any)?.action !== "start")],
         recommended: 0,
       });
@@ -231,7 +231,8 @@ function runningStep(taskId: string): { name: string; agent: string | null; mode
 /** One card per running job: agent, model, ticket and repo, the plain activity line, progress, minutes, tokens. */
 export function workingNow(now = Date.now()): WorkingCard[] {
   const act = new Map<string, ActivityRow>(listActivity().map((a) => [a.task_id, a]));
-  return listTasks({ states: ["RUNNING", "PUBLISHING"], limit: 50 }).map((t) => {
+  // an item whose job only waits for a slot (or another ticket) has no agent working on it – it is in the queue view
+  return listTasks({ states: ["RUNNING", "PUBLISHING"], limit: 50 }).filter((t) => !slotWait(t)).map((t) => {
     const a = act.get(t.id);
     const st = runningStep(t.id);
     const step = a?.step ?? st?.name ?? currentStep(t) ?? "";
@@ -254,23 +255,42 @@ export interface BoardCard {
   id: string; ref: string; title: string; size: string | null; state: State; label: string; tone: Tone; stage: StageKey;
   now: string; parts: { repo: string; pct: number; state: string }[]; prs: { url: string; label: string }[];
   tokens: number; cost: number; updated: string; ticketUrl?: string;
+  /** The ticket's status in Jira right now (e.g. "In Progress", "Blocked"). */
+  jiraStatus?: string;
   /** Dashboard v2: the sprint / epic / batch it belongs to, its wave, merge position and the PR it is stacked on. */
   scope?: { id: string; ref: string; level: string }; wave?: number; merge?: string; stackedOn?: string;
+}
+
+/**
+ * Waiting for a free agent slot, a repository limit or another ticket on the same files: the item is not being worked
+ * on, even though its state is RUNNING (its kernel job is queued). Shown as such – never as "Building".
+ */
+export function slotWait(t: Pick<Task, "id" | "state">): string | undefined {
+  if (t.state !== "RUNNING" && t.state !== "QUEUED") return undefined;
+  const held = heldReason(t.id);
+  if (!held || !/^(waiting for|all slots|repo limit|budget)/i.test(held)) return undefined;
+  return /^waiting for /i.test(held) ? `Waiting for ${held.replace(/^waiting for /i, "").split(/ [–-] /)[0]}` : "Waiting for a free slot";
 }
 
 export function boardCard(t: Task): BoardCard {
   const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
   const done = t.state === "DONE";
+  const wait = slotWait(t);
+  // a lead whose parts all wait (none is being built right now) waits too
+  const partsWait = t.state === "WAITING_PARTS" && parts.length > 0
+    && parts.every((p) => !!slotWait(p) || (["QUEUED", "PAUSED"].includes(p.state) && !p.tokens_used));
   return {
-    id: t.id, ref: refOf(t), title: t.title ?? "", size: t.size, state: t.state, label: stateLabel(t),
-    tone: done ? "ok" : stateTone(t), stage: stageOf(t), now: nowText(t),
-    parts: parts.length ? parts.map((p) => ({ repo: p.project_id, pct: pctOf(p), state: stateLabel(p) }))
+    id: t.id, ref: refOf(t), title: t.title ?? "", size: t.size, state: t.state,
+    // the lead says what its parts wait for ("Waiting for KAN-54@nue-backend"), a free slot only when that is the reason
+    label: wait ?? (partsWait ? (parts.map((p) => slotWait(p)).find((w) => w && w !== "Waiting for a free slot") ?? "Waiting for a free slot") : stateLabel(t)),
+    tone: done ? "ok" : wait || partsWait ? "wait" : stateTone(t), stage: stageOf(t), now: nowText(t),
+    parts: parts.length ? parts.map((p) => ({ repo: p.project_id, pct: pctOf(p), state: slotWait(p) ?? stateLabel(p) }))
       : t.playbook === "dev-lead" && Array.isArray(t.data.targets) ? t.data.targets.map((r: string) => ({ repo: r, pct: 0, state: "Not started" }))
       : [{ repo: t.project_id, pct: pctOf(t), state: stateLabel(t) }],
     prs: prUrls(t).map((url) => ({ url, label: prLabel(url) })),
     tokens: t.tokens_used + parts.reduce((n, p) => n + p.tokens_used, 0),
     cost: Math.round((t.cost_usd + parts.reduce((n, p) => n + p.cost_usd, 0)) * 100) / 100,
-    updated: t.updated_at, ticketUrl: t.data.ticket?.url, ...scopeOfCard(t),
+    updated: t.updated_at, ticketUrl: t.data.ticket?.url, jiraStatus: t.source === "jira" ? t.data.ticket?.status : undefined, ...scopeOfCard(t),
   };
 }
 
@@ -295,6 +315,22 @@ export function board(doneDays = 14, f: ScopeFilter = {}): { stages: { key: Stag
   return { stages: STAGES.map(([key, label]) => ({ key, label, items: cards.filter((c) => c.stage === key) })) };
 }
 
+/** Why a step ran again, from how its previous run ended. */
+export function rerunReason(prev: { status?: string; error?: string | null }): string {
+  const e = String(prev?.error ?? "");
+  switch (prev?.status) {
+    case "interrupted": case "running": return "the service restarted while it ran";
+    case "error": return /turns/i.test(e) ? "the agent ran out of steps" : /abort|timeout|stopped/i.test(e) ? "the run was stopped" : "retry after an error";
+    case "fail": return "retry after a failed check";
+    case "pause": return "resumed after a pause";
+    case "need_info": return "after your answer";
+    case "await_approval": return "after your decision";
+    case "later": case "wait": return "after waiting for another ticket";
+    case "ok": return "the change was updated (rework, rebase or a fix)";
+    default: return "";
+  }
+}
+
 // ------------------------------------------------------------------ item timeline (the drawer)
 
 export interface TimelineEntry { at: string | null; title: string; who?: string; mark: "done" | "cur" | "ask" | "bad" | "todo" }
@@ -311,13 +347,18 @@ export function itemTimeline(id: string) {
   entries.push({ at: t.created_at, title: t.source === "jira" ? "Arrived from Jira" : "Work started", who: [t.size ? `size ${t.size}` : "", t.project_id].filter(Boolean).join(" · "), mark: "done" });
 
   const stepRows = db().prepare(`SELECT task_id, name, agent, model, status, tokens_in, tokens_out, started_at, ended_at, error FROM steps WHERE task_id IN (${ph}) ORDER BY id`).all(...ids) as any[];
+  const lastOf = new Map<string, any>();                       // the previous run of the same step (per repository)
   for (const s of stepRows) {
     if (s.status === "skipped") continue;
     const part = s.task_id !== t.id ? parts.find((p) => p.id === s.task_id)?.project_id : undefined;
     const tokens = (s.tokens_in ?? 0) + (s.tokens_out ?? 0);
     const who = [agentName(s.agent ?? STEP_AGENT[s.name]), part, tokens ? `${Math.round(tokens / 1000)}k tokens` : ""].filter(Boolean).join(" · ");
     const mark: TimelineEntry["mark"] = s.status === "running" ? "cur" : s.status === "failed" || s.status === "error" ? "bad" : s.status === "waiting" ? "ask" : "done";
-    entries.push({ at: s.ended_at ?? s.started_at, title: (STEP_TEXT[s.name] ?? s.name.replace(/_/g, " ")) + (mark === "bad" && s.error ? `: ${short(s.error, 100)}` : ""), who, mark });
+    // 19 Nov: a step that ran again says WHY (the dashboard showed many builds and tests with no reason)
+    const k = `${s.task_id}:${s.name}`;
+    const again = lastOf.has(k) ? rerunReason(lastOf.get(k)) : "";
+    lastOf.set(k, s);
+    entries.push({ at: s.ended_at ?? s.started_at, title: (STEP_TEXT[s.name] ?? s.name.replace(/_/g, " ")) + (again ? ` (again – ${again})` : "") + (mark === "bad" && s.error ? `: ${short(s.error, 100)}` : ""), who, mark });
   }
 
   for (const a of db().prepare(`SELECT * FROM approvals WHERE task_id IN (${ph}) ORDER BY requested_at`).all(...ids) as any[]) {
@@ -529,7 +570,7 @@ function queueReason(t: Task, runningCount: number, maxParallel: number): { why:
   }
   if (t.kind === "part" && t.data.leadId) {
     const lead = getTask(t.data.leadId);
-    if (lead && lead.data.order !== "parallel") {
+    if (lead && !buildsTogether(lead)) {
       const targets: string[] = lead.data.targets ?? [];
       const before = targets.slice(0, Math.max(0, targets.indexOf(t.project_id)));
       const ps = partsOf(lead.id);

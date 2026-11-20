@@ -147,12 +147,13 @@ test("full-stack ticket: one lead, contract, ONE plan approval, backend first, i
   assert.ok(parts.every((p) => p.state === "PART_READY"));
   for (const p of parts) assert.equal(latestApproval(p.id), undefined, "parts never ask for approvals themselves");
   const back = parts.find((p) => p.project_id === "nue-backend")!, front = parts.find((p) => p.project_id === "nue-frontend")!;
-  // built in order: the frontend started after the backend part was ready, and it saw the backend's change + contract
+  // with an agreed contract both parts are built at the same time (19 Nov): the frontend did not wait for the backend
+  // to be ready, and it builds to the contract and knows the backend part's plan
   const backReady = stepsFor(back.id).find((s) => s.name === "part_ready")!.started_at;
   const frontStart = stepsFor(front.id).find((s) => s.name === "prepare_workspace")!.started_at;
-  assert.ok(frontStart >= backReady, "frontend starts after the backend is ready");
+  assert.ok(frontStart < backReady, "frontend starts together with the backend, not after it");
   assert.match(front.data.contextPack, /Contract between the repositories/);
-  assert.match(front.data.contextPack, /The nue-backend part .*\n[\s\S]*Already built/);
+  assert.match(front.data.contextPack, /The nue-backend part \(another repository/);
   // the integration check sent one fix to the frontend, then passed
   assert.equal(ready.data.integrationRounds, 1);
   assert.equal(ready.data.integration.pass, true);
