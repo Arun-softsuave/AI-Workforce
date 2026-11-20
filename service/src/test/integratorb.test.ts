@@ -1,6 +1,7 @@
 import { makeRepo } from "./helpers.js";
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { db, setMeta } from "../core/db.js";
 import { saveSettings, DEFAULT_SETTINGS, upsertProject, normaliseProject } from "../core/config.js";
 import { connect } from "../connectors/registry.js";
@@ -126,20 +127,36 @@ test("the API server serves the live dashboard, its files, the stream and the da
   const { server, port } = await startApiServer(0, token);
   try {
     const base = `http://127.0.0.1:${port}`;
-    const page = await fetch(`${base}/?t=${token}`);
+    // 21 Nov: the link with ?t= signs this browser in (cookie) and sends it to the plain address – the one to keep
+    const first = await fetch(`${base}/?t=${token}`, { redirect: "manual" });
+    assert.equal(first.status, 302);
+    assert.equal(first.headers.get("location"), "/", "the token leaves the address");
+    const setCookie = first.headers.get("set-cookie") ?? "";
+    assert.match(setCookie, /^aiw_session=test-token-123; HttpOnly; SameSite=Strict; Path=\/; Max-Age=31536000/);
+    const cookie = setCookie.split(";")[0];
+    const page = await fetch(`${base}/`, { headers: { cookie } });
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.ok(html.includes(token), "token put into the page");
     assert.match(page.headers.get("content-security-policy") ?? "", /default-src 'self'; script-src 'self'/);
-    assert.equal((await fetch(`${base}/?t=wrong`)).status, 401);
+    assert.equal((await fetch(`${base}/?t=wrong`, { redirect: "manual" })).status, 401);
+    assert.equal((await fetch(`${base}/`)).status, 401, "no cookie, no token: the sign-in hint");
+    assert.equal((await fetch(`${base}/`, { headers: { cookie: "aiw_session=old-token" } })).status, 401, "an old token's cookie no longer works");
+    // (fetch ignores a Host header – the raw http client sends it as a rebinding site would)
+    const rebound = await new Promise<number>((ok, bad) => {
+      const rq = http.request({ host: "127.0.0.1", port, path: "/", headers: { cookie, host: "evil.example" } }, (rs) => { rs.resume(); ok(rs.statusCode ?? 0); });
+      rq.on("error", bad); rq.end();
+    });
+    assert.equal(rebound, 403, "another site pointing at this port gets nothing");
     const js = await fetch(`${base}/web/app.js`);
     assert.equal(js.status, 200);
     assert.match(js.headers.get("content-type") ?? "", /javascript/);
     assert.equal((await fetch(`${base}/web/../src/api/server.ts`)).status, 404);
     const css = await fetch(`${base}/web/app.css`);
     assert.match(css.headers.get("content-type") ?? "", /text\/css/);
-    const connectPage = await fetch(`${base}/connect/jira?t=${token}`);
+    const connectPage = await fetch(`${base}/connect/jira`, { headers: { cookie } });
     assert.equal(connectPage.status, 200);
+    assert.equal((await fetch(`${base}/connect/jira?t=${token}`, { redirect: "manual" })).headers.get("location"), "/connect/jira");
     const h = { "X-AIW-Token": token };
     const ov = await fetch(`${base}/api/overview`, { headers: h });
     assert.equal(ov.status, 200);

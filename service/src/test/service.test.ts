@@ -33,8 +33,10 @@ test("background service starts, serves the API with a token, and refuses reques
     const ok = await fetch(`${base}/api/status`, { headers: { "X-AIW-Token": rt.token } });
     assert.equal(ok.status, 200);
     assert.equal((await ok.json()).provider, "mock");
-    assert.equal((await fetch(`${base}/?t=wrong`)).status, 401);
-    assert.equal((await fetch(`${base}/?t=${rt.token}`)).status, 200);
+    assert.equal((await fetch(`${base}/?t=wrong`, { redirect: "manual" })).status, 401);
+    const signIn = await fetch(`${base}/?t=${rt.token}`, { redirect: "manual" });
+    assert.equal(signIn.status, 302);
+    assert.equal((await fetch(`${base}/`, { headers: { cookie: (signIn.headers.get("set-cookie") ?? "").split(";")[0] } })).status, 200);
     const status = JSON.parse(aiw("status", "--json"));
     assert.equal(status.service.pid, rt.pid);
     const second = execFileSync(process.execPath, [path.join(dist, "daemon", "main.js")], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -42,4 +44,15 @@ test("background service starts, serves the API with a token, and refuses reques
   } finally {
     child.kill();
   }
+});
+
+test("21 Nov: the dashboard token stays the same at every start (kept in the vault), so the one dashboard link keeps working", async () => {
+  // tests keep secrets in memory, so this runs in one process: two "starts" read the same saved token
+  const { persistentSessionToken } = await import("../api/server.js");
+  const { setSecret, getSecret } = await import("../core/secrets.js");
+  const first = persistentSessionToken();
+  assert.equal(getSecret("api.sessionToken"), first, "saved");
+  assert.equal(persistentSessionToken(), first, "the next start reuses it");
+  setSecret("api.sessionToken", "fresh-one");                       // what `aiw dashboard --new-token` does
+  assert.equal(persistentSessionToken(), "fresh-one");
 });

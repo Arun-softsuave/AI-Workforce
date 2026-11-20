@@ -3,6 +3,8 @@ import { URL } from "node:url";
 import { loadSettings } from "../core/config.js";
 import { logger } from "../core/log.js";
 import { audit } from "../core/db.js";
+import { getSecret, setSecret } from "../core/secrets.js";
+import { randomToken } from "../core/util.js";
 import { connect, disconnect, PROVIDERS, type Provider } from "../connectors/registry.js";
 import { SLACK_APP_MANIFEST } from "../connectors/slack.js";
 import { statusSnapshot, taskDetail, tasksList, inboxView, cost } from "./ops.js";
@@ -130,6 +132,31 @@ async function echoService(title: string, body: string): Promise<void> {
   try { const { notify } = await import("../notify/router.js"); await notify({ kind: "info", dedupeKey: `dash-svc:${Date.now()}`, title, body }); } catch { /* the change already happened */ }
 }
 
+/**
+ * The session token for this start: the saved one (Windows credential vault), or a new one when there is none.
+ * 21 Nov: kept across restarts so the dashboard link stays the same – before, every start made a new one and every
+ * bookmark broke. `aiw dashboard --new-token` saves a fresh one (old links and browser sign-ins stop working).
+ */
+export function persistentSessionToken(): string {
+  const token = getSecret("api.sessionToken") || randomToken();
+  setSecret("api.sessionToken", token);
+  return token;
+}
+
+/** The dashboard's sign-in cookie: the session token, kept by this browser for a year (never readable by scripts). */
+export const SESSION_COOKIE = "aiw_session";
+const sessionCookie = (token: string) => `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`;
+const pageLogin = (host: string) => `<h1>Open the dashboard once with <code>aiw dashboard</code></h1><p>After that, <code>http://${host.replace(/[^\w.:-]/g, "")}/</code> opens it directly in this browser.</p>`;
+
+/** One cookie's value from the request (undefined when absent). */
+export function cookieOf(req: http.IncomingMessage, name: string): string | undefined {
+  for (const part of String(req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === name) { try { return decodeURIComponent(part.slice(i + 1).trim()); } catch { return undefined; } }
+  }
+  return undefined;
+}
+
 export function startApiServer(port: number, token: string): Promise<{ server: http.Server; port: number }> {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -139,9 +166,19 @@ export function startApiServer(port: number, token: string): Promise<{ server: h
       res.end(type === "application/json" ? JSON.stringify(body) : body);
     };
     try {
-      // Pages: the token is passed once in the query string by the CLI ("aiw dashboard").
+      // Pages: the token comes once in the query string ("aiw dashboard"); 21 Nov: it is then kept in a cookie (HttpOnly,
+      // SameSite=Strict, this computer only) and the address loses it – http://127.0.0.1:<port>/ is the one link to keep.
       if (req.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/connect/"))) {
-        if (url.searchParams.get("t") !== token) return send(401, "<h1>Open the dashboard with <code>aiw dashboard</code></h1>", "text/html");
+        const host = String(req.headers.host ?? "");
+        if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return send(403, "<h1>Open the dashboard on this computer</h1>", "text/html");   // DNS-rebinding guard
+        const given = url.searchParams.get("t");
+        if (given !== null) {
+          if (given !== token) return send(401, pageLogin(host), "text/html");
+          url.searchParams.delete("t");
+          res.writeHead(302, { "Set-Cookie": sessionCookie(token), Location: `${url.pathname}${url.search}`, "Cache-Control": "no-store" });
+          return res.end();
+        }
+        if (cookieOf(req, SESSION_COOKIE) !== token) return send(401, pageLogin(host), "text/html");
         if (url.pathname === "/") {
           const html = webPage(token);                         // the live dashboard (service/web); old page if it is missing
           if (!html) return send(200, dashboardHtml(token), "text/html");

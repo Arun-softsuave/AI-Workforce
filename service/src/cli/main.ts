@@ -150,7 +150,8 @@ Daily use
   aiw approve <ticket> | reject <ticket> "reason" | answer [<ticket>] "answer" | run <ticket> | start <ticket|all>
   aiw cancel <ticket> | resume <ticket> | refresh <ticket> | pause [--until ISO] | resume-all
   aiw poll | cost [--days 7] | dashboard | statusline | uninstall [--purge]
-  aiw dashboard [--no-open]         Open the live dashboard in your browser (works only on this computer)
+  aiw dashboard [--no-open] [--new-token]   Open the live dashboard (one fixed link, this computer only); --new-token
+                                    makes a fresh token (old links and saved sign-ins stop working)
   aiw bench [report]                Token and cost baseline: costly steps, agents and tickets
   aiw bench runs | plan <tickets…> | compare <runA> <runB> | mark <runId> <ticket> yes|no
   aiw items [--all] [<ticket>]      Work items as a tree (epic → ticket → parts), with the job each one runs
@@ -763,11 +764,21 @@ export async function main(argv: string[]): Promise<number> {
       out(json ? doc : third === "show" ? doc.text : `${DD.summary(doc.itemId)}\nFile: ${doc.path}`, json); return 0;
     }
     case "dashboard": {
-      const rt = readRuntime();
+      let rt = readRuntime();
       if (!rt || !pidAlive(rt.pid)) { out("Service is not running – start it with `aiw service start`.", json); return 1; }
+      // 21 Nov: a fresh token on request (old links and the browser's saved sign-in stop working); the service restarts
+      // safely (running steps finish first) to use it
+      if (a["new-token"]) {
+        const { setSecret } = await import("../core/secrets.js");
+        const { randomToken } = await import("../core/util.js");
+        setSecret("api.sessionToken", randomToken());
+        await restartService({ now: !!a.now });
+        rt = readRuntime();
+        if (!rt || !pidAlive(rt.pid)) { out("The service did not come back – start it with `aiw service start`.", json); return 1; }
+      }
       const url = `http://127.0.0.1:${rt.port}/?t=${encodeURIComponent(rt.token)}`;
       if (!a["no-open"]) openUrl(url);
-      out(`Dashboard: ${url}\n(This link only works on this computer.)`, json); return 0;
+      out(`Dashboard: http://127.0.0.1:${rt.port}/\n(Bookmark this one: after opening it once from here, it opens directly in this browser – also after restarts. It only works on this computer.)\nFirst time in a browser: ${url}${a["new-token"] ? "\nA new token was made: old links and saved sign-ins no longer work." : ""}`, json); return 0;
     }
     case "statusline": console.log(inboxSummaryLine()); return 0;
     case "items": {
