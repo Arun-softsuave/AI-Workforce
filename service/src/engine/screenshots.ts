@@ -15,6 +15,7 @@ import { notify } from "../notify/router.js";
 import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
 import type { StepCtx, StepResult } from "./steps.js";
+import type { SignInCause } from "./cloudKeys.js";
 
 /**
  * PR screenshots of a frontend change, without a test account or a backend: the app runs from the task's folder and
@@ -23,7 +24,13 @@ import type { StepCtx, StepResult } from "./steps.js";
  */
 
 export interface Shot { name: string; route: string; state: string; desktop?: string; mobile?: string; note?: string }
-export interface Screenshots { taken: boolean; reason?: string; pages: Shot[]; problems: string[]; head?: string; dir?: string; shareUrl?: string; at: string }
+/**
+ * stubbed: the pictures were taken on FAKE API answers (test data), not the live local app. 21 Nov: when the live app
+ * failed, such pictures counted as "taken" and went into a PR as if real. Now a failed live app means taken=false;
+ * stub pictures reach a PR only when it goes out without live ones ("skip screenshots", or a frontend with no backend
+ * to run), each labelled "test data – not the live app". signIn: the classified cause when the live sign-in failed.
+ */
+export interface Screenshots { taken: boolean; reason?: string; pages: Shot[]; problems: string[]; head?: string; dir?: string; shareUrl?: string; at: string; stubbed?: boolean; signIn?: { cause?: SignInCause; evidence?: string } }
 
 const SPEC = ".aiw-shots/capture.spec.ts";
 const CONFIG = ".aiw-shots/playwright.config.ts";
@@ -109,11 +116,42 @@ export default defineConfig({
 });
 `;
 
+/**
+ * The helper every capture spec takes its pictures with (written next to the spec as .aiw-shots/settle.ts). 21 Nov: a
+ * mobile picture was taken mid-animation (faded). Before each picture: the network quiet (short wait, a timeout is
+ * fine), web fonts loaded, every running animation finished (at most ~3 s – an endless spinner does not hold it), then
+ * the picture with animations and the text caret switched off.
+ */
+export const SETTLE_FILE = ".aiw-shots/settle.ts";
+export const SETTLE_HELPER = `// Temporary – written by AI Workforce for the PR screenshots (removed afterwards, never committed)
+import type { Page } from "@playwright/test";
+
+/** Wait until the page is still: network quiet, web fonts loaded, running animations finished (capped). */
+export async function settle(page: Page, maxAnimationMs = 3_000): Promise<void> {
+  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+  await page.evaluate(async (cap) => {
+    try { await (document as any).fonts?.ready; } catch { /* no font API */ }
+    const anims = typeof document.getAnimations === "function" ? document.getAnimations() : [];
+    await Promise.race([
+      Promise.all(anims.map((a) => a.finished.catch(() => undefined))),
+      new Promise((r) => setTimeout(r, cap)),
+    ]);
+  }, maxAnimationMs).catch(() => {});
+}
+
+/** A settled picture: settle(), then the screenshot with animations and the caret off. Use it for EVERY picture. */
+export async function shot(page: Page, file: string, options: Record<string, unknown> = {}): Promise<void> {
+  await settle(page);
+  await page.screenshot({ path: file, fullPage: true, animations: "disabled", caret: "hide", ...options });
+}
+`;
+
 /** Text for Teams and the PR approval message. */
 export function screenshotsLine(s: Screenshots | undefined): string {
   if (!s) return "";
-  if (!s.taken) return `⚠️ Could not be taken – ${s.reason ?? s.problems[0] ?? "unknown reason"}`;
+  if (!s.taken) return `⚠️ Could not be taken – ${s.reason ?? s.problems[0] ?? "unknown reason"}${s.stubbed && s.pages.length ? `\n(${s.pages.length} page(s) exist on test data only – they go into the PR only if you skip the live screenshots, labelled "test data – not the live app")` : ""}`;
   const ok = s.pages.filter((p) => p.desktop || p.mobile);
+  if (s.stubbed) s = { ...s, problems: [...s.problems, "pictures use test data (fake API answers) – not the live app"] };
   const lines = ok.map((p) => `- ${p.name}${p.state ? ` – ${p.state}` : ""} (\`${p.route}\`)`);
   if (s.shareUrl) lines.push(`👀 View them: ${s.shareUrl}`);
   else if (s.dir) lines.push(`Saved on this computer: ${s.dir}`);
@@ -158,8 +196,18 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
   const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendPart ? G.headSha(backendPart.worktree!) : undefined, false);   // the report step asks (the PR waits for its screenshots)
   try {
     const res = await withBuiltApp(ctx.project, `${ctx.task.id}-shots`, head, (a) => shootIn(ctx, a.dir, a.port, done, "env" in live ? live : undefined), "env" in live ? live.env : {});
-    if (res.ok) { if ("reason" in live) res.value.problems.push(`not tested in the live local app – ${live.reason} (fake API answers were used)`); return res.value; }
-    return done({ taken: false, reason: res.reason, pages: [], problems: "reason" in live ? [`not tested in the live local app – ${live.reason}`] : [] });
+    const signIn = "reason" in live && live.cause ? { cause: live.cause, evidence: live.evidence } : undefined;
+    if (res.ok && "reason" in live) {
+      // 21 Nov: pictures on fake answers are never "taken" when the live app failed – they are test data, not the change
+      // running against the real backend. A frontend with no backend to run at all: fake answers are the only way, so
+      // they count, but are marked stubbed and labelled as test data in the PR.
+      const { at: _at, head: _head, ...v } = res.value;
+      const note = `not tested in the live local app – ${live.reason} (fake API answers were used)`;
+      if (live.noBackend) return done({ ...v, stubbed: true, problems: [...v.problems, note] });
+      return done({ ...v, taken: false, stubbed: v.pages.length > 0, reason: note, problems: [...(v.reason ? [v.reason] : []), ...v.problems], signIn });
+    }
+    if (res.ok) return res.value;
+    return done({ taken: false, reason: res.reason, pages: [], problems: "reason" in live ? [`not tested in the live local app – ${live.reason}`] : [], signIn });
   } finally { if ("stop" in live) await live.stop(); }
 }
 
@@ -228,7 +276,7 @@ export function writeAppConfig(a: BuiltApp, testMatch: string, reporter = `"line
   return `npx playwright test -c ${CONFIG}`;
 }
 
-async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit<Screenshots, "at" | "head">) => Screenshots, live?: { env: Record<string, string>; note: string; log?: () => string; renew?: () => Promise<void> }): Promise<Screenshots> {
+async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit<Screenshots, "at" | "head">) => Screenshots, live?: { env: Record<string, string>; note: string; log?: () => string; renew?: () => Promise<void>; lastProblem?: { reason: string } }): Promise<Screenshots> {
   {
     // 20 Nov: a capture failed with only "No PNGs exist" as the reason – the real cause (a crashed page, a 500 from the
     // backend) was in outputs nobody kept. Every run's output, the backend's errors during it and Playwright's picture
@@ -238,13 +286,14 @@ async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit
     let evidence = "";
     const app = webApp(ctx.project)!;
     fs.writeFileSync(path.join(shots, CONFIG), configText(port, app.start));
+    fs.writeFileSync(path.join(shots, SETTLE_FILE), SETTLE_HELPER);
     const d = ctx.task.data;
     const diff = truncate(G.diffAgainst(shots, d.baseSha), 15_000);
     const base = [
       `## The change\n${d.plan?.summary ?? ctx.task.title ?? ""}\n${(d.requirements?.acceptanceCriteria ?? []).map((x: string) => `- ${x}`).join("\n")}`,
       `## Changed files\n${(d.changedFiles ?? G.changedFiles(shots, d.baseSha)).join("\n")}`,
       `## Diff\n${untrusted("diff", diff)}`,
-      `## Where things go\n- Write the spec to: ${SPEC} (the only file you may create or edit)\n- Save screenshots to: ${OUT}/<name>-desktop.png and ${OUT}/<name>-mobile.png (name = short kebab-case page name)\n- The app is already built. After you finish, I run \`${CAPTURE_COMMAND}\` (it starts the app on port ${port}; the base URL is set, so use page.goto("/route")) and give you its output if something fails.`,
+      `## Where things go\n- Write the spec to: ${SPEC} (the only file you may create or edit)\n- Save screenshots to: ${OUT}/<name>-desktop.png and ${OUT}/<name>-mobile.png (name = short kebab-case page name)\n- Take EVERY picture with the ready helper: \`import { shot } from "./settle";\` then \`await shot(page, "${OUT}/<name>-desktop.png")\` – never page.screenshot directly. It waits for the network, the fonts and every animation to finish and turns animations off (a picture taken mid-animation comes out faded). ${SETTLE_FILE} exists already; do not edit it.\n- The app is already built. After you finish, I run \`${CAPTURE_COMMAND}\` (it starts the app on port ${port}; the base URL is set, so use page.goto("/route")) and give you its output if something fails.`,
       live ? `${LIVE_INSTRUCTIONS}
 Look at the repository's live browser tests (e.g. e2e/live) first and reuse their login helper – import it with a relative path from .aiw-shots/.` : "Look at the repository's existing browser tests (e.g. e2e/, tests/, playwright folders) first and reuse their helpers for the fake API and the fake sign-in – import them with a relative path from .aiw-shots/.",
       "So that failures can be fixed: in the spec, print every browser error and every API call that got no fake answer – page.on('pageerror', e => console.log('PAGEERROR', e.message)); page.on('console', m => m.type() === 'error' && console.log('CONSOLE', m.text())); and log each request to the API that your stubs did not answer as 'UNSTUBBED <method> <url>'.",
@@ -306,6 +355,8 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
       if (m?.[2] === "mobile") page.mobile = path.join(keep, f); else page.desktop = path.join(keep, f);
     }
     const problems: string[] = (r.data.problems ?? []).filter(Boolean);
+    // a renewed sign-in that failed before a later run: its classified cause and the backend's line (21 Nov)
+    if (live?.lastProblem) problems.unshift(live.lastProblem.reason);
     const shared = pages.length ? await shareInTeams(`${key} screenshots`, pngs.map((f) => ({ local: path.join(keep, f), name: f }))) : undefined;
     const reason = pages.length ? undefined : truncate(`${problems[0] ?? "no page could be captured"}${evidence ? ` – evidence from the last run: ${evidence}` : ""} (all runs: ${runsDir})`, 900);
     return done({ taken: pages.length > 0, reason, pages, problems: pages.length ? problems : problems.slice(1), dir: keep, shareUrl: shared?.url });
@@ -404,11 +455,23 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
   if (s?.taken) { if (getTask(t.id)?.data.blocked?.reason?.match(/^(qa-login|screenshots)$/)) mergeData(t.id, { blocked: null }); return undefined; }
   const login = liveLoginProblem(p, s);
   if (login) {
-    mergeData(t.id, { blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });
-    if (part) ctx.save({ blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });   // the lead waits at its publish – the login reply resumes it
-    const { askForLogin } = await import("./localStack.js");
-    await askForLogin(p, login, ref);
-    return { status: "pause", reason: `Approved – the PR waits only for its screenshots: a test login is needed (asked in Teams). Nothing is pushed yet.\n${login}` };
+    // 21 Nov: keys are asked for only when a check proves them bad; otherwise the real cause is said and the PR tries
+    // again by itself when waiting can solve it (throttling, a sign-in service that did not answer)
+    const decision = await askForLogin(p, login, ref, s?.signIn);
+    if (decision.askedForKeys) {
+      mergeData(t.id, { blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });
+      if (part) ctx.save({ blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });   // the lead waits at its publish – the login reply resumes it
+      return { status: "pause", reason: `Approved – the PR waits only for its screenshots: fresh cloud keys are needed (asked in Teams – ${decision.keys && ["expired", "invalid"].includes(decision.keys.state) ? `checked: ${decision.keys.evidence}` : `the backend's log: ${decision.evidence ?? "–"}`}). Nothing is pushed yet.\n${login}` };
+    }
+    const { retryAfterFor, CAUSE_TEXT } = await import("./cloudKeys.js");
+    const prev = getTask(t.id)?.data.blocked;
+    const attempt = prev?.reason === "screenshots" && typeof prev.retries === "number" ? prev.retries + 1 : 0;
+    const retryAfter = retryAfterFor(decision.cause, attempt);
+    const why = truncate(`the live sign-in failed – ${CAUSE_TEXT[decision.cause]}${decision.evidence ? ` (evidence: "${decision.evidence}")` : ""}; cloud keys: ${decision.keys ? `${decision.keys.state} – ${decision.keys.evidence}` : "not checked"}`, 600);
+    const blocked = { reason: "screenshots", why, cause: decision.cause, at: new Date().toISOString(), ...(retryAfter ? { retryAfter, retries: attempt } : {}) };
+    mergeData(t.id, { blocked });
+    if (part) ctx.save({ blocked });
+    return { status: "pause", reason: `Approved – the PR waits only for its screenshots: ${why}.\n${retryAfter ? `I try again by myself after ${new Date(retryAfter).toLocaleTimeString()}. ` : ""}Nothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again now, or "skip screenshots ${ref}" to raise the PR without them.` };
   }
   const why = truncate([s?.reason, ...(s?.problems ?? [])].filter(Boolean).join(" · ") || "no page could be captured", 400);
   mergeData(t.id, { blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
@@ -481,7 +544,10 @@ export async function prScreenshotsStep(ctx: StepCtx): Promise<StepResult> {
       return { status: "done", note: `${s.pages.length} page(s) added to PR #${pr.num}` } as StepResult;
     }
     const login = liveLoginProblem(ctx.project, s);
-    if (login) { await askForLogin(ctx.project, login); return { status: "done", note: `waiting for a test login: ${login}` } as StepResult; }
+    if (login) {
+      const decision = await askForLogin(ctx.project, login, undefined, s?.signIn);
+      return { status: "done", note: decision.askedForKeys ? `waiting for fresh cloud keys: ${login}` : `the live sign-in failed (${decision.cause}) – not a key problem: ${truncate(login, 300)}` } as StepResult;
+    }
     await notify({ kind: "failed", taskId: item.id, taskRef: key, dedupeKey: `pr-shots-failed:${item.id}:${sha}`, title: `⚠️ Screenshots for PR #${pr.num} could not be taken – ${key}`,
       body: `${s?.reason ?? "unknown reason"}\nSay "screenshots ${key}" to try again.`, url: pr.url }).catch(() => {});
     return { status: "done", note: `not taken: ${truncate(s?.reason ?? "unknown", 200)}` } as StepResult;
@@ -528,7 +594,10 @@ export function withScreenshots(task: Task, project: ProjectConfig, body: string
   if (!s || !project.github?.repo) return body;
   const repo = project.github.repo;
   let section: string;
-  if (!s.taken) {
+  // 21 Nov: pictures on fake API answers go into a PR only when it goes out without live ones (skipped on request, or
+  // no backend to run), each labelled as test data – never as if they showed the live app
+  const stubsAllowed = !!s.stubbed && s.pages.length > 0 && (s.taken || !!task.data.screenshotsWaived);
+  if (!s.taken && !stubsAllowed) {
     section = task.data.screenshotsWaived ? `Skipped on request (${task.data.screenshotsWaived.by}). Automatic capture did not work: ${s.reason ?? "unknown reason"}.` : `Could not be taken automatically: ${s.reason ?? "unknown reason"}. Please add them by hand.`;
   } else {
     const key = jiraKey(task) || task.source_ref || task.id;
@@ -542,17 +611,22 @@ export function withScreenshots(task: Task, project: ProjectConfig, body: string
       return replaceSection(body, section);
     }
     const url = (f: string) => `https://github.com/${repo}/blob/${branch}/${key}/${encodeURIComponent(path.basename(f))}?raw=true`;
+    const label = s.stubbed ? ` – ${STUB_LABEL}` : "";
     section = s.pages.map((p) => [
-      `**${p.name}**${p.state ? ` – ${p.state}` : ""}${p.route ? ` (\`${p.route}\`)` : ""}`,
+      `**${p.name}**${p.state ? ` – ${p.state}` : ""}${p.route ? ` (\`${p.route}\`)` : ""}${label}`,
       "",
       "| Desktop | Mobile |",
       "|---|---|",
       `| ${p.desktop ? `<img src="${url(p.desktop)}" width="620" alt="${p.name} desktop">` : "–"} | ${p.mobile ? `<img src="${url(p.mobile)}" width="260" alt="${p.name} mobile">` : "–"} |`,
     ].join("\n")).join("\n\n");
+    if (s.stubbed) section = `${!s.taken && task.data.screenshotsWaived ? `Live screenshots skipped on request (${task.data.screenshotsWaived.by}): ${s.reason ?? "the live app could not be used"}.\n\n` : ""}⚠️ These pictures use ${STUB_LABEL} (fake API answers).\n\n${section}`;
     if (s.problems.length) section += `\n\nNot captured: ${s.problems.join("; ")}`;
   }
   return replaceSection(body, section);
 }
+
+/** The label every picture taken on fake API answers carries in a PR. */
+export const STUB_LABEL = "test data – not the live app";
 
 function replaceSection(body: string, content: string): string {
   const head = /^(#{2,3})\s*Screenshots?\b.*$/im.exec(body);

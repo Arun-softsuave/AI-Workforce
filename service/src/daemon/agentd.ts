@@ -183,8 +183,9 @@ function nextDaily(hhmm: string | undefined): Date | null {
  * put them back in the queue when it is fixed, with one short message.
  */
 async function resumeEnvironmentBlocked(): Promise<number> {
-  const { resumeEnvironmentBlockedTasks } = await import("../engine/envResume.js");
-  const n = await resumeEnvironmentBlockedTasks();
+  const { resumeEnvironmentBlockedTasks, resumeRetryDueTasks } = await import("../engine/envResume.js");
+  // also work paused with a time to try again (21 Nov: screenshots after a throttled / unanswered sign-in)
+  const n = await resumeEnvironmentBlockedTasks() + resumeRetryDueTasks().length;
   if (n) await tick();
   return n;
 }

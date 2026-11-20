@@ -6,7 +6,8 @@ import type { ProjectConfig } from "../core/config.js";
 import { getSecret, setSecret } from "../core/secrets.js";
 import { logger } from "../core/log.js";
 import { profileOf } from "./testProfile.js";
-import { findPython, readDotEnv } from "./localStack.js";
+import { findPython, backendEnv } from "./localStack.js";
+import { classifySignIn, retryDelay, sleep } from "./cloudKeys.js";
 
 /**
  * A signed-in session for QA's live checks and the PR screenshots – any project, driven by its test profile:
@@ -42,6 +43,35 @@ export function totp(secretBase32: string, at = Date.now()): string {
   const o = h[h.length - 1] & 0xf;
   const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
   return String(n % 1_000_000).padStart(6, "0");
+}
+
+/** Milliseconds until the next 30-second authenticator step begins (a new code). */
+export function nextTotpWindowMs(now = Date.now()): number {
+  return 30_000 - (now % 30_000);
+}
+
+/**
+ * When each authenticator secret last had a code ACCEPTED (in memory, by a hash of the secret – never the secret).
+ * 21 Nov: the sign-up's own MFA step and the first sign-in ran in the same 30 s window; the backend refuses a code it
+ * has just seen (401 "the authenticator code was not accepted") and the user was asked for new cloud keys.
+ */
+const codeUsedAt = new Map<string, number>();
+const secretId = (secret: string) => crypto.createHash("sha256").update(secret.replace(/\s/g, "").toUpperCase()).digest("hex").slice(0, 16);
+export function noteTotpUsed(secret: string, at = Date.now()): void { codeUsedAt.set(secretId(secret), at); }
+/** The code of `secret` at `now` is the one already accepted (same 30 s step). */
+export function sameTotpWindow(secret: string, now = Date.now()): boolean {
+  const last = codeUsedAt.get(secretId(secret));
+  return last !== undefined && Math.floor(last / 30_000) === Math.floor(now / 30_000);
+}
+/** A code of `secret` was accepted within the last 90 s – a refusal now is most likely the same code seen twice. */
+function recentlyUsed(secret: string, now = Date.now()): boolean {
+  const last = codeUsedAt.get(secretId(secret));
+  return last !== undefined && now - last < 90_000;
+}
+/** Wait for a fresh code when this secret's current one was already accepted (at most 31 s). */
+export async function freshTotp(secret: string): Promise<string> {
+  if (sameTotpWindow(secret)) await sleep(retryDelay(Math.min(nextTotpWindowMs() + 500, 31_000)));
+  return totp(secret);
 }
 
 export function saveSession(projectId: string, access: string, refresh?: string): void {
@@ -100,10 +130,22 @@ async function post(url: string, body: unknown): Promise<{ status: number; json:
  * revoked every session of the account and every call answered 401. opts.totp: an authenticator secret held in memory
  * (an account made for a temporary database is never saved).
  */
-export async function getSession(frontend: ProjectConfig, backend: ProjectConfig, api: string, account?: { email: string; password: string }, opts: { fresh?: boolean; totp?: string } = {}): Promise<Session | { reason: string }> {
+/**
+ * 21 Nov: a failure also says the last answer's HTTP status and error code, and whether a code of the same authenticator
+ * secret had just been accepted – so the caller can tell throttling, expired keys, a reused code and a refused account
+ * apart (classifySignIn) instead of reading one sentence.
+ */
+export interface SignInFailure { reason: string; status?: number; code?: string; sameWindow?: boolean }
+const errorCode = (j: any): string | undefined => {
+  const c = j?.error?.code ?? j?.code ?? j?.detail?.code ?? j?.error_code ?? (typeof j?.error === "string" ? j.error : undefined) ?? j?.__type;
+  return c === undefined || c === null ? undefined : String(c).slice(0, 80);
+};
+
+export async function getSession(frontend: ProjectConfig, backend: ProjectConfig, api: string, account?: { email: string; password: string }, opts: { fresh?: boolean; totp?: string } = {}): Promise<Session | SignInFailure> {
   const auth = profileOf(backend).login;
   const names = { access: auth.accessCookie || undefined, refresh: auth.refreshCookie || undefined };
   const reasons: string[] = [];
+  const last: { status?: number; code?: string; sameWindow?: boolean } = {};
   // 1) the saved session
   const saved = opts.fresh && account ? undefined : savedSession(frontend.id);
   if (saved) {
@@ -116,6 +158,7 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
         const t = findTokens(r.json, r.cookies, names);
         if (r.status < 300 && t.access) { saveSession(frontend.id, t.access, t.refresh ?? saved.refresh); return { access: t.access, refresh: t.refresh ?? saved.refresh, via: "the saved session, renewed" }; }
         reasons.push(`renewing the saved session failed (HTTP ${r.status})`);
+        Object.assign(last, { status: r.status, code: errorCode(r.json) });
       } catch (e: any) { reasons.push(`renewing the saved session failed (${e.message})`); }
     } else reasons.push("the saved session has expired");
   }
@@ -130,16 +173,22 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
         if (!secret) reasons.push("the demo account needs an authenticator code (save its authenticator secret with `aiw qa account <project> <email> --totp`)");
         else if (!auth.mfaPath) reasons.push("the app asks for MFA but the profile has no MFA path (set qa.profile.login.mfaPath)");
         else {
-          const v = await post(`${api}${auth.mfaPath}`, { [auth.mfaTokenField || "mfa_token"]: t.mfa, [auth.mfaCodeField || "code"]: totp(secret) });
+          // never the code the backend has just accepted (same 30 s window): wait for the next one first
+          const code = await freshTotp(secret);
+          const v = await post(`${api}${auth.mfaPath}`, { [auth.mfaTokenField || "mfa_token"]: t.mfa, [auth.mfaCodeField || "code"]: code });
           const s = findTokens(v.json, v.cookies, names);
-          if (v.status < 300 && s.access) { if (!opts.fresh) saveSession(frontend.id, s.access, s.refresh); return { access: s.access, refresh: s.refresh, via: "the demo account with its authenticator code" }; }
-          reasons.push(`the authenticator code was not accepted (HTTP ${v.status})`);
+          if (v.status < 300 && s.access) { noteTotpUsed(secret); if (!opts.fresh) saveSession(frontend.id, s.access, s.refresh); return { access: s.access, refresh: s.refresh, via: "the demo account with its authenticator code" }; }
+          reasons.push(`the authenticator code was not accepted (HTTP ${v.status}${errorCode(v.json) ? ` ${errorCode(v.json)}` : ""})`);
+          Object.assign(last, { status: v.status, code: errorCode(v.json), sameWindow: recentlyUsed(secret) });
         }
-      } else if (r.status >= 300) reasons.push(`the demo login failed (HTTP ${r.status}${r.json?.error?.code ? ` ${r.json.error.code}` : r.json?.detail ? ` ${String(r.json.detail).slice(0, 80)}` : ""})`);
+      } else if (r.status >= 300) {
+        reasons.push(`the demo login failed (HTTP ${r.status}${r.json?.error?.code ? ` ${r.json.error.code}` : r.json?.detail ? ` ${String(r.json.detail).slice(0, 80)}` : ""})`);
+        Object.assign(last, { status: r.status, code: errorCode(r.json) });
+      }
     } catch (e: any) { reasons.push(`the demo login failed (${e.message})`); }
   } else if (!saved) reasons.push("no saved session and no demo account");
   logger.info("qa session not available", { project: frontend.id, reasons });
-  return { reason: reasons.join("; ") };
+  return { reason: reasons.join("; "), ...(last.status !== undefined ? { status: last.status } : {}), ...(last.code ? { code: last.code } : {}), ...(last.sameWindow ? { sameWindow: true } : {}) };
 }
 
 // ------------------------------------------------------------------ the plugin's own test account (19 Nov)
@@ -157,7 +206,7 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
  *   3. sign up → log in → authenticator setup (the plugin keeps the secret and answers MFA itself) → signed in.
  * Email, password, authenticator secret and session go to the OS credential vault; nothing is logged.
  */
-export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | { reason: string }> {
+export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | SignInFailure> {
   // keep=false: an account for a TEMPORARY database – used for this run only, never replacing the saved one (20 Nov)
   const keep = opts.keep !== false;
   const put = (k: `qa.${string}`, v: string) => { if (keep) setSecret(k, v); };
@@ -179,25 +228,28 @@ export async function createDemoAccount(frontend: ProjectConfig, backend: Projec
       for (const f of asked) if (body[f] === undefined || body[f] === null) body = { ...body, [f]: guessValue(f, {}, { email, password, proof: proof.token }) };
       reg = await post(flow.register, body);
     }
-    if (reg.status >= 300) return { reason: `creating the test account failed (${msg(reg)})${cloudHint(reg)}` };
+    // 21 Nov: the answer's status and code go back with the reason, so the caller classifies the cause (throttled, keys…)
+    const fail = (what: string, r: { status: number; json: any }): SignInFailure => ({ reason: `${what} (${msg(r)})${cloudHint(r)}`, status: r.status, ...(errorCode(r.json) ? { code: errorCode(r.json) } : {}) });
+    if (reg.status >= 300) return fail("creating the test account failed", reg);
     // saved at once: a failed MFA step below can be finished at the next sign-in
     put(`qa.${frontend.id}.email`, email);
     put(`qa.${frontend.id}.password`, password);
     const login = await post(flow.login, { email, password });
     const challenge = findTokens(login.json, login.cookies, names);
-    if (login.status >= 300) return { reason: `the new test account could not sign in (${msg(login)})${cloudHint(login)}` };
+    if (login.status >= 300) return fail("the new test account could not sign in", login);
     if (challenge.access && !challenge.mfa) { if (keep) saveSession(frontend.id, challenge.access, challenge.refresh); return { access: challenge.access, refresh: challenge.refresh, via: "the plugin's own test account (just created)", made: { email, password } }; }
     if (!challenge.mfa) return { reason: `the new test account signed in but got no session and no MFA step (${msg(login)})` };
     const field = auth.mfaTokenField || "mfa_token";
     const s1 = await post(flow.setup, { [field]: challenge.mfa });
     const secret = String(s1.json?.data?.secret ?? s1.json?.secret ?? /secret=([A-Z2-7]+)/i.exec(JSON.stringify(s1.json ?? {}))?.[1] ?? "");
     const next = findTokens(s1.json, s1.cookies, names).mfa ?? challenge.mfa;
-    if (s1.status >= 300 || !secret) return { reason: `authenticator setup failed (${msg(s1)})${cloudHint(s1)}` };
+    if (s1.status >= 300 || !secret) return fail("authenticator setup failed", s1);
     const totpSecret = secret.replace(/\s/g, "").toUpperCase();
     put(`qa.${frontend.id}.totp`, totpSecret);
     const s2 = await post(flow.setupVerify, { [field]: next, [auth.mfaCodeField || "code"]: totp(secret) });
     const t = findTokens(s2.json, s2.cookies, names);
-    if (s2.status >= 300 || !t.access) return { reason: `finishing the authenticator setup failed (${msg(s2)})${cloudHint(s2)}` };
+    if (s2.status >= 300 || !t.access) return fail("finishing the authenticator setup failed", s2);
+    noteTotpUsed(totpSecret);                                    // the next sign-in waits for a new code (21 Nov)
     if (keep) saveSession(frontend.id, t.access, t.refresh);
     logger.info("qa test account created", { project: frontend.id, fromSpec: flow.fromSpec, kept: keep });
     return { access: t.access, refresh: t.refresh, via: "the plugin's own test account (just created)", made: { email, password, totp: totpSecret } };
@@ -306,9 +358,13 @@ export function missingFields(json: any): string[] {
   return [...out].filter((f) => !/^(body|query|path)$/i.test(f));
 }
 
-/** A failure that means the backend's cloud keys (its sign-in service) are missing or expired – the one thing the user is asked for. */
+/**
+ * A failure whose own words say the backend's cloud keys are missing, invalid or expired. 21 Nov: a 503 /
+ * AUTH_SERVICE_UNAVAILABLE alone no longer counts – the backend gives that answer for throttling and missing settings
+ * too; the cause is read by classifySignIn (with the backend's log) and the keys are checked before anyone is asked.
+ */
 export function cloudKeysProblem(text: string): boolean {
-  return /AUTH_SERVICE_UNAVAILABLE|HTTP 503|ExpiredToken|UnrecognizedClient|InvalidClientTokenId|security token|credentials|NoCredentials|Unable to locate credentials|invalid_grant|DefaultCredentialsError|ClientAuthenticationError/i.test(text);
+  return /^keys_/.test(classifySignIn({ text }).cause);
 }
 function cloudHint(r: { status: number; json: any }): string {
   return cloudKeysProblem(`HTTP ${r.status} ${JSON.stringify(r.json ?? {})}`) ? " – the backend's cloud keys for its sign-in service look missing or expired" : "";
@@ -357,9 +413,7 @@ function emailProof(backend: ProjectConfig, email: string): { token?: string } |
   const custom = prof.login.proofCommand;
   if (custom === "none") return {};
   const repo = backend.local.path;
-  let saved: Record<string, string> = {};
-  try { saved = JSON.parse(getSecret(`qa.${backend.id}.env`) ?? "{}"); } catch { /* none */ }
-  const env = { ...process.env, ...readDotEnv(repo), ...saved, PYTHONPATH: repo, AIW_EMAIL: email };
+  const env = { ...process.env, ...backendEnv(backend), PYTHONPATH: repo, AIW_EMAIL: email };
   if (custom) {
     const r = spawnSync(custom.replace(/\{email\}/g, email), { cwd: repo, env, shell: true, encoding: "utf8", timeout: 60_000, windowsHide: true });
     const tok = (r.stdout ?? "").trim().split(/\s+/).pop();
