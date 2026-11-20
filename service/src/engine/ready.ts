@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { execFile } from "node:child_process";
 import { getProject, loadProjects, loadSettings, type ProjectConfig } from "../core/config.js";
+import { paths } from "../core/paths.js";
+import { detectCiPipeline, localCiJobs, ciNotCheckedLocally } from "../brain/ciPipeline.js";
+import type { FetchLike } from "./cloudKeys.js";
+import { machine, dataFolders, gb, GB, HEAVY_MIN_FREE_BYTES, MOVE_DATA_FIX } from "./machine.js";
 import { audit } from "../core/db.js";
 import { truncate } from "../core/util.js";
 import { clients, isConnected } from "../connectors/registry.js";
@@ -168,22 +173,154 @@ function checkLearning(p: ProjectConfig): ReadyItem[] {
   return out;
 }
 
-export async function readyCheck(projectId: string): Promise<ReadyReport> {
+// ------------------------------------------------------------------ 21 Nov (E2): the gaps found once, at setup
+//
+// Before, a frontend with no paired backend, expired cloud keys, a CI job that can only run on GitHub, a missing Docker
+// or a nearly full disk were found in the middle of a ticket (a paused PR, a "send fresh keys" message, a half-built
+// environment). These checks find them when a project is added and in the onboarding ready step, each with its fix.
+
+/** What the ready report may be given instead of the real thing (tests): the cloud's identity check, the tool probes. */
+export interface ReadyOptions {
+  fetchImpl?: FetchLike;
+  /** Is the tool there? Defaults: `docker version`, uv on PATH or in the plugin's tools folder. */
+  tools?: Partial<Record<"docker" | "uv", () => Promise<boolean>>>;
+}
+
+const runs = (cmd: string, args: string[]) => () => new Promise<boolean>((resolve) => {
+  execFile(cmd, args, { timeout: 15_000, windowsHide: true }, (err) => resolve(!err));
+});
+const DEFAULT_TOOLS: Record<"docker" | "uv", () => Promise<boolean>> = {
+  // the server's version: Docker Desktop installed but not running answers with an error (it is never started from here)
+  docker: () => (process.env.AIW_NO_DOCKER === "1" ? Promise.resolve(false) : runs("docker", ["version", "--format", "{{.Server.Version}}"])()),
+  uv: async () => {
+    const win = process.platform === "win32";
+    if (fs.existsSync(path.join(paths.home(), "tools", "uv", win ? "Scripts" : "bin", win ? "uv.exe" : "uv"))) return true;
+    return runs("uv", ["--version"])();
+  },
+};
+
+const isWebFrontend = async (p: ProjectConfig): Promise<boolean> => {
+  const { isFrontendProject } = await import("./steps.js");
+  const { webApp } = await import("./screenshots.js");
+  let web = false;
+  try { web = !!webApp(p); } catch { /* unreadable */ }
+  return web || (isFrontendProject(p) && fs.existsSync(path.join(p.local.path, "package.json")));
+};
+
+/** A web frontend's backend: paired (same product group) or not – without one, screenshots use fake data, labelled as such. */
+export async function checkPairing(p: ProjectConfig): Promise<ReadyItem[]> {
+  if (!(await isWebFrontend(p))) return [];
+  const { backendOf } = await import("./localStack.js");
+  const be = backendOf(p);
+  if (be) return [{ area: "Backend", state: "ok", detail: `Paired with ${be.id} – PR screenshots run against it on this computer.` }];
+  const others = loadProjects().filter((x) => x.id !== p.id && ["backend", "fullstack"].includes(profileOf(x).role));
+  return [{ area: "Backend", state: "warn",
+    detail: `No backend is paired with this frontend${p.group ? ` (group ${p.group})` : ""}, so its PR screenshots use fake API answers and are labelled "test data – not the live app".`,
+    fix: others.length ? `Put both in one product group: aiw project set ${p.id} --group <name> and aiw project set ${others[0].id} --group <name>` : "Add its backend repository with `aiw project add … --group <name>` (and the same --group here)" }];
+}
+
+/** A backend's cloud keys (the ones its sign-in service runs with): valid / expired / invalid / not checkable, with the evidence. */
+export async function checkKeys(p: ProjectConfig, opts: ReadyOptions = {}): Promise<ReadyItem[]> {
+  if (!["backend", "fullstack"].includes(profileOf(p).role)) return [];
+  const { cloudKeyNames } = await import("./localStack.js");
+  const names = cloudKeyNames(p);
+  if (!names.length) return [];
+  const { checkCloudKeys } = await import("./cloudKeys.js");
+  const k = await checkCloudKeys(p, { fetchImpl: opts.fetchImpl });
+  const what = `Cloud keys (${names.join(", ")})`;
+  if (k.state === "valid") return [{ area: "Cloud keys", state: "ok", detail: `${what}: valid – ${k.evidence}.` }];
+  if (k.state === "expired" || k.state === "invalid")
+    return [{ area: "Cloud keys", state: "warn", detail: `${what}: ${k.state} – ${k.evidence}. The live sign-in (screenshots, QA) will fail until they are replaced.`,
+      fix: `Send fresh keys in Teams as SET NAME=value lines (${names.map((n) => `SET ${n}=…`).join(", ")}), or \`aiw qa env ${p.id}\` in your own terminal.` }];
+  return [{ area: "Cloud keys", state: "ok", detail: `${what}: not checkable here – ${k.evidence}. They are checked again before the first live sign-in.` }];
+}
+
+/** Can the plugin sign in to the live app? A light look only (no backend is started): a saved session or a kept account. */
+export async function checkSignIn(p: ProjectConfig): Promise<ReadyItem[]> {
+  if (!(await isWebFrontend(p))) return [];
+  const { backendOf, demoAccount } = await import("./localStack.js");
+  if (!backendOf(p)) return [];
+  const { getSecret } = await import("../core/secrets.js");
+  const acct = demoAccount(p);
+  if (acct) return [{ area: "Test sign-in", state: "ok", detail: `A test account is kept (${acct.source})${getSecret(`qa.${p.id}.totp`) ? " with its authenticator" : ""}.` }];
+  if (getSecret(`qa.${p.id}.session`)) return [{ area: "Test sign-in", state: "ok", detail: "A saved session exists (renewed by signing in again when it expires)." }];
+  return [{ area: "Test sign-in", state: "ok", detail: "No test account yet – checked at the first screenshot run: the plugin makes its own (a qa-demo address, its password and authenticator) through the app's sign-up." }];
+}
+
+/** Which CI jobs on a PR can run on this computer before the PR, and which only on GitHub. */
+export function checkCiLocal(p: ProjectConfig): ReadyItem[] {
+  const ci = detectCiPipeline(p.local.path);
+  const prJobs = (ci?.jobs ?? []).filter((j) => j.onPullRequest);
+  if (!prJobs.length) return [];
+  const local = [...new Set(localCiJobs(ci, "python", { withServices: true }).map((j) => j.job))];
+  const githubOnly = ciNotCheckedLocally(ci);
+  const runsHere = local.length ? `Run here before every PR: ${local.join(", ")}.` : "None of the PR checks can run here.";
+  if (!githubOnly.length) return [{ area: "CI on this computer", state: "ok", detail: runsHere }];
+  return [{ area: "CI on this computer", state: "warn", detail: `${runsHere} Only on GitHub (secrets, scans or services this computer can't run): ${githubOnly.join(", ")}.`,
+    fix: "Nothing to set up – each PR names these as \"not checked locally\" and the plugin watches them on GitHub." }];
+}
+
+/** Tools heavy work needs for this project: Docker for a temporary database when it has migrations, uv for a uv.lock. */
+export async function checkHeavyTools(p: ProjectConfig, opts: ReadyOptions = {}): Promise<ReadyItem[]> {
+  const tools = { ...DEFAULT_TOOLS, ...(opts.tools ?? {}) };
+  const prof = profileOf(p);
+  const out: ReadyItem[] = [];
+  if (prof.database.engine !== "none" && prof.database.engine !== "sqlite" && prof.migrate) {
+    out.push(await tools.docker() ? { area: "Docker", state: "ok", detail: "Docker is running – a branch with new migrations gets its own temporary database." }
+      : { area: "Docker", state: "warn", detail: `Docker is not running, so a branch that adds migrations can't get a temporary ${prof.database.engine} database (its live checks and screenshots would not run).`,
+        fix: `Start Docker Desktop (or install it), or save a local database login once with \`aiw qa database ${p.id}\` in your own terminal.` });
+  }
+  if (fs.existsSync(path.join(p.local.path, "uv.lock"))) {
+    out.push(await tools.uv() ? { area: "Python packages", state: "ok", detail: "uv is available – environments are built from the repository's uv.lock." }
+      : { area: "Python packages", state: "warn", detail: "uv is not available, so the packages in uv.lock can't be installed – the project's own environment is used instead.", fix: "Install uv (https://docs.astral.sh/uv/getting-started/installation/), or keep a working Python on PATH so the plugin can install it." });
+  }
+  return out;
+}
+
+/** The setup gaps of one project (no agent, no lint or test run): fast enough for `aiw project add`. */
+export async function setupGaps(p: ProjectConfig, opts: ReadyOptions = {}): Promise<ReadyItem[]> {
+  const items: ReadyItem[] = [];
+  for (const part of [() => checkDesign(p), () => checkPairing(p), () => checkSignIn(p), () => checkKeys(p, opts), () => checkCiLocal(p), () => checkHeavyTools(p, opts)]) {
+    try { items.push(...(await part())); } catch (e: any) { items.push({ area: "Check", state: "warn", detail: `A check could not run: ${truncate(e.message, 200)}` }); }
+  }
+  return items;
+}
+
+/** This computer: free memory against the heavy-work limit, free disk where the plugin keeps its data, the big folders. */
+export function machineReady(): ReadyItem[] {
+  const out: ReadyItem[] = [];
+  const minGb = Number(loadSettings().limits?.minFreeGbForHeavy ?? 2.5) || 0;
+  const mem = machine().freeMemBytes();
+  out.push(minGb && mem < minGb * GB
+    ? { area: "This computer", state: "warn", detail: `${gb(mem)} of free memory (heavy work needs ${minGb} GB) – builds and browser runs go one at a time.`, fix: "Close other programs, or lower limits.minFreeGbForHeavy if this computer copes." }
+    : { area: "This computer", state: "ok", detail: `${gb(mem)} of free memory.` });
+  const d = dataFolders();
+  const sizes = d.sizes.filter((s) => s.bytes !== undefined).map((s) => `${s.name} ${gb(s.bytes!)}`).join(", ");
+  const where = `${d.home}${sizes ? ` (${sizes})` : ""}`;
+  if (d.freeBytes === undefined) out.push({ area: "Disk", state: "ok", detail: `Free disk at ${where} can't be read here.` });
+  else if (d.freeBytes < HEAVY_MIN_FREE_BYTES) out.push({ area: "Disk", state: "fail", detail: `Only ${gb(d.freeBytes)} free where the plugin keeps its data: ${where}. Environments, temporary databases and browser runs stop below ${gb(HEAVY_MIN_FREE_BYTES)}.`, fix: MOVE_DATA_FIX.replace(/^m/, "M") + "." });
+  else if (d.freeBytes < 10 * GB) out.push({ area: "Disk", state: "warn", detail: `${gb(d.freeBytes)} free where the plugin keeps its data: ${where} – a few environments and builds can fill it.`, fix: MOVE_DATA_FIX.replace(/^m/, "M") + "." });
+  else out.push({ area: "Disk", state: "ok", detail: `${gb(d.freeBytes)} free at ${where}.` });
+  return out;
+}
+
+export async function readyCheck(projectId: string, opts: ReadyOptions = {}): Promise<ReadyReport> {
   const p = getProject(projectId);
   if (!p) throw new Error(`Unknown project ${projectId}`);
   const items: ReadyItem[] = [];
   if (!fs.existsSync(p.local.path)) items.push({ area: "Repository", state: "fail", detail: `Folder not found: ${p.local.path}`, fix: `Re-add the project with: aiw project add --id ${p.id} --path <clone> ...` });
   else {
-    for (const part of [() => checkLearning(p), () => checkGithub(p), () => checkTools(p), () => checkTests(p), () => checkScreenshots(p), () => checkDesign(p)]) {
+    for (const part of [() => checkLearning(p), () => checkGithub(p), () => checkTools(p), () => checkTests(p), () => checkScreenshots(p)]) {
       try { items.push(...(await part())); } catch (e: any) { items.push({ area: "Check", state: "warn", detail: `A check could not run: ${truncate(e.message, 200)}` }); }
     }
+    items.push(...(await setupGaps(p, opts)));
   }
   const report = { project: projectId, items, ok: !items.some((i) => i.state === "fail"), at: new Date().toISOString() };
   audit("service", "ready.checked", projectId, { ok: report.ok, fails: items.filter((i) => i.state === "fail").map((i) => i.area) });
   return report;
 }
 
-/** Checks that are not about one repository: model, connectors, notifications. */
+/** Checks that are not about one repository: model, connectors, notifications, this computer. */
 export function globalReady(): ReadyItem[] {
   const s = loadSettings();
   const out: ReadyItem[] = [];
@@ -192,6 +329,7 @@ export function globalReady(): ReadyItem[] {
   out.push(s.notifications.primary === "teams-personal" ? { area: "Teams", state: "ok", detail: "Two-way Teams chat is the place you work." } : { area: "Teams", state: "warn", detail: `Messages go to ${s.notifications.primary}; plans and approvals can't be answered from Teams.`, fix: "aiw connect teams-personal --bot" });
   out.push({ area: "Preferences", state: "ok", detail: `PRs: ${s.pr.draft ? "draft" : "ready for review"} · plan approval: ${s.workflow.planApproval === "skip" ? "not asked" : "asked"} · PR approval: ${s.workflow.prApproval === "skip" ? "not asked" : "asked"} · CI failures: ${s.pr.autoFixCi ? "fixed without asking" : "fix shown first"} · up to ${s.limits.maxParallel} tasks at once.` });
   out.push(s.team.members.length ? { area: "Team", state: "ok", detail: `Team: ${s.team.members.map((m) => `${m.name} (@${m.github})`).join(", ")}.` } : { area: "Team", state: "warn", detail: "No teammates set – reviews can't be requested by name.", fix: "aiw team detect <project>" });
+  try { out.push(...machineReady()); } catch { /* the machine check is extra */ }
   return out;
 }
 
@@ -205,8 +343,8 @@ export function readyText(reports: ReadyReport[], global: ReadyItem[]): string {
   return parts.join("\n\n");
 }
 
-export async function readyAll(): Promise<{ reports: ReadyReport[]; global: ReadyItem[] }> {
+export async function readyAll(opts: ReadyOptions = {}): Promise<{ reports: ReadyReport[]; global: ReadyItem[] }> {
   const reports: ReadyReport[] = [];
-  for (const p of loadProjects()) reports.push(await readyCheck(p.id));
+  for (const p of loadProjects()) reports.push(await readyCheck(p.id, opts));
   return { reports, global: globalReady() };
 }

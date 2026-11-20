@@ -13,6 +13,7 @@ import * as G from "../git/git.js";
 import { detectCiPipeline } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
 import type { SignInCause, KeyCheck } from "./cloudKeys.js";
+import { requireFreeDisk } from "./machine.js";
 
 /**
  * Testing on THIS computer, for ANY project – everything follows the repository's test profile (testProfile.ts:
@@ -242,6 +243,8 @@ export async function ensureLockedEnv(dir: string): Promise<{ python?: string; e
   if (ready) return { python: ready };
   const running = building.get(e.key);
   if (running) return running;
+  // 21 Nov (E2): a nearly full disk stops here with the folder named, not half-way through the install
+  requireFreeDisk(path.dirname(e.envDir), "building the Python environment of a lockfile");
   const job = (async () => {
     const uv = await uvBinary();
     if (!uv) return { error: "uv is not available on this computer, so the lockfile's packages cannot be installed" };
@@ -499,6 +502,8 @@ export async function tempDatabase(project: ProjectConfig, tag: string): Promise
   // …or the database image the repository's own CI runs its tests with (20 Nov: a branch's migrations need the
   // `vector` extension; CI uses pgvector/pgvector:pg16, the plain image would fail the migration)
   const image = ciDatabaseImage(project, engine) ?? (engine === "postgres" && /pgvector|\bvector extension/i.test(`${prof.notes} ${JSON.stringify(prof.database)}`) ? "pgvector/pgvector:pg16" : undefined);
+  // 21 Nov (E2): a database container (image + data) needs room – stop with the folder named when the disk is nearly full
+  if (process.env.AIW_NO_DOCKER !== "1") requireFreeDisk(paths.home(), "a temporary database in Docker");
   const d = await dockerServer(engine as "postgres" | "mysql" | "mongo", name, image);
   if (d) {
     const sync = dbUrl(d.url);

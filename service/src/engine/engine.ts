@@ -12,6 +12,7 @@ import { getPlaybook, stepIndex } from "./playbooks.js";
 import { STEPS, BudgetPause, ticketText, type StepResult } from "./steps.js";
 import { buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, answerHint, liveStep, noteConnectorError, runWithAskDesk, answerScopeOf } from "./stepRun.js";
 import { resumeWhenCleared } from "./autoResume.js";
+import { LowDisk, lowDiskReason } from "./machine.js";
 
 export { askUser, answerHint };
 import {
@@ -375,6 +376,8 @@ export async function runTask(taskId: string): Promise<Task> {
       keepWorkspace(task, ctx);
       noteConnectorError(e);
       if (e instanceof BudgetPause) return pause(getTask(task.id)!, `Budget: ${e.message}. Reply \`/aiw resume ${task.source_ref ?? task.id}\` to continue or \`/aiw cancel\` to stop.`);
+      // 21 Nov (E2): a nearly full disk is not retried – it pauses for you with the folder and its free space
+      if (e instanceof LowDisk) return pause(getTask(task.id)!, lowDiskReason(e, task.source_ref ?? task.id), { waitsFor: "user" });
       return retryOrFail(getTask(task.id)!, `${spec.name}: ${e.message}`);
     }
     flushUsage(ctx, sid, result.status === "ok" || result.status === "done" ? "ok" : result.status, "reason" in result ? result.reason : undefined, (result as any).note);

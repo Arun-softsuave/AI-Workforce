@@ -5,6 +5,7 @@ import { audit } from "../core/db.js";
 import { sha256 } from "../core/util.js";
 import { logger } from "../core/log.js";
 import * as G from "../git/git.js";
+import { requireFreeDisk } from "./machine.js";
 
 /**
  * B7 (21 Nov): Node packages from the lockfile, installed once per lockfile content and shared by every task folder
@@ -84,6 +85,8 @@ async function buildEnv(dir: string, e: NodeEnv, installCommand?: string): Promi
   if (isReady(e)) { try { const now = new Date(); fs.utimesSync(e.envDir, now, now); } catch { /* recency only */ } return true; }
   const running = building.get(e.key);
   if (running) return running;
+  // 21 Nov (E2): a nearly full disk stops here with the folder named, not half-way through the install
+  requireFreeDisk(path.dirname(e.envDir), "installing the Node packages of a lockfile");
   const job = (async () => {
     fs.rmSync(e.envDir, { recursive: true, force: true });
     ensureDir(e.envDir);
@@ -128,7 +131,8 @@ function keepOutOfGit(wt: string): void {
 /**
  * Give a JS folder the packages its lockfile asks for: the shared environment for that lockfile, linked in. Re-run after
  * a rebase – a changed lockfile gets its own environment and the link moves. A folder with its OWN installed packages
- * (a real node_modules folder) keeps them. Returns how the folder ended up. Never throws.
+ * (a real node_modules folder) keeps them. Returns how the folder ended up. Throws only LowDisk (21 Nov, E2: less than
+ * 2 GB free where the packages would go – the step pauses with the folder named).
  */
 export async function ensureLockedNodeModules(wt: string, opts: { installCommand?: string } = {}): Promise<"env" | "own" | "none"> {
   const e = nodeEnvFor(wt);

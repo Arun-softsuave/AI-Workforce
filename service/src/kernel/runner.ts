@@ -22,6 +22,7 @@ import {
   buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk, crashRetryDelayMs,
 } from "../engine/stepRun.js";
 import { notify, markInboxRead } from "../notify/router.js";
+import { LowDisk, lowDiskReason } from "../engine/machine.js";
 import { clearActivity, progressFrom } from "../live/activity.js";
 import { getItem, setItemState } from "./items.js";
 import { pendingEvents, markHandled } from "./events.js";
@@ -400,10 +401,16 @@ async function endFailed(job: Job, item: Item, owned: boolean, reason: string): 
 async function onStepError(job: Job, item: Item, owned: boolean, step: string, e: any): Promise<Job> {
   const ref = item.source_ref ?? item.id;
   if (owned) {
+    // 21 Nov (E2): a nearly full disk is not retried (it would fail the same way) – it pauses for you, folder named
     const t = e instanceof BudgetPause
       ? await pause(item, `Budget: ${e.message}. Reply \`/aiw resume ${ref}\` to continue or \`/aiw cancel\` to stop.`)
+      : e instanceof LowDisk ? await pause(item, lowDiskReason(e, ref), { waitsFor: "user" })
       : await retryOrFail(item, `${step}: ${e.message}`);
     return toWaiting(job, `${step}: ${truncate(e.message, 150)}`, { retryAt: t.data.retryAt ?? null });
+  }
+  if (e instanceof LowDisk) {
+    await notify({ kind: "paused", taskId: item.id, taskRef: ref, dedupeKey: `job:${job.id}:disk`, title: `${ref} paused – disk nearly full`, body: lowDiskReason(e, ref) }).catch(() => {});
+    return toWaiting(job, `disk: ${truncate(e.message, 150)}`);
   }
   if (e instanceof BudgetPause) {
     await notify({ kind: "paused", taskId: item.id, taskRef: ref, dedupeKey: `job:${job.id}:budget`, title: `${ref} paused`, body: `Budget: ${e.message}` }).catch(() => {});

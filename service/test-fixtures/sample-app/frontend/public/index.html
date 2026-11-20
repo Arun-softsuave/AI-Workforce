@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notes</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+    header { background: #2f4b7c; color: #fff; padding: 16px 24px; }
+    main { max-width: 720px; margin: 24px auto; padding: 0 16px; }
+    .note { background: #fff; border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+    .note h2 { font-size: 1.05rem; margin: 0 0 4px; }
+    .muted { color: #687083; }
+  </style>
+</head>
+<body>
+  <header><h1>Your notes</h1></header>
+  <main><p id="state" class="muted">Loading…</p><section id="notes" aria-label="notes"></section></main>
+  <script src="/app.js"></script>
+</body>
+</html>

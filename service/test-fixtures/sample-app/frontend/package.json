@@ -1,0 +1,12 @@
+{
+  "name": "sample-notes-web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node src/server.mjs",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}

@@ -1079,8 +1079,16 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
     fs.mkdirSync(paths.projectDir(pid), { recursive: true });
     audit("user", "project.add", pid, { keys, repo });
     progress("project", "done", `${pid} → ${keys.join(",") || "no Jira"} · ${repo ?? "no GitHub remote"} · ${abs}`);
+    // 21 Nov (E2): the setup gaps (paired backend, cloud keys, CI that only runs on GitHub, Docker / uv, disk) are found
+    // now, once – not in the middle of the first ticket. Fast: no agent, no lint or test run (`aiw ready` does those).
+    let ready: string | undefined;
+    try {
+      const R = await import("../engine/ready.js");
+      const items = await R.setupGaps(p);
+      ready = R.readyText([{ project: pid, items, ok: !items.some((i) => i.state === "fail"), at: new Date().toISOString() }], R.machineReady());
+    } catch (e: any) { ready = `The setup check could not run: ${String(e?.message ?? e).slice(0, 200)}`; }
     out({ project: p, warning: clash ? `Jira key(s) also used by project "${clash.id}" – add --jql-extra to split them (e.g. by component).` : undefined,
-      next: `aiw brain onboard ${pid}` }, json);
+      ready, next: `aiw brain onboard ${pid}` }, json);
     return 0;
   }
   out("Usage: aiw project add|list|show|set|remove", json);

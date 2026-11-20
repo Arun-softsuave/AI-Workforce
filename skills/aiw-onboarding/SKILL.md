@@ -168,11 +168,16 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
 
 10e. **Ready check** – one sentence: it finds now what would otherwise fail in the middle of a ticket. Read-only: it never edits
     files or commits, and tests never touch the `.env` database.
-    `aiw ready` (all projects) or `aiw ready <project>`. It checks the model, Jira/GitHub connections, Teams, preferences and team,
-    then per repo: push access and the base branch, reviewers, the rules card and CI checks, lint/format tools, the test runner and a
-    temporary test database, and PR screenshots (Playwright). Show the result as it is; for each ✘ line give the printed fix and offer
-    *Fix it now* · *Later*. Work still runs with open items – anything that can't run here is reported as "not tested locally".
-    Re-run `aiw ready <project>` after a fix.
+    `aiw ready` (all projects) or `aiw ready <project>`. It checks the model, Jira/GitHub connections, Teams, preferences, team and
+    this computer (free memory, free disk where the plugin keeps its data and the size of its worktrees / environments), then per
+    repo: push access and the base branch, reviewers, the rules card and CI checks, lint/format tools, the test runner and a
+    temporary test database, PR screenshots (Playwright), the Figma design file of each frontend, the backend paired with each
+    frontend, the backend's cloud keys (valid / expired / invalid, with the evidence), whether a test sign-in exists, which CI jobs
+    run here and which only on GitHub, and Docker / uv when the repo needs them. `aiw project add` already printed the quick part.
+    **This is the one place gaps are asked about**: go through every ✘ and ! line once, give the printed fix and offer
+    *Fix it now* · *Later* (expired keys: the user sends them in Teams as `SET NAME=value` lines; a nearly full disk: set AIW_HOME to
+    a bigger drive and restart the service). Don't ask again mid-ticket for anything answered *Later* here. Work still runs with
+    open items – anything that can't run here is reported as "not tested locally". Re-run `aiw ready <project>` after a fix.
 
 10f. **Environment doctor** – one sentence: it checks that each repo's tests can really run on this computer; it also runs by itself
     before every build (cached for an hour). For each project: `aiw doctor <project> --smoke`. It checks, read-only: Python / Node

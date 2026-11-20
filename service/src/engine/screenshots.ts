@@ -16,6 +16,7 @@ import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
 import type { StepCtx, StepResult } from "./steps.js";
 import type { SignInCause } from "./cloudKeys.js";
+import { requireFreeDisk } from "./machine.js";
 
 /**
  * PR screenshots of a frontend change, without a test account or a backend: the app runs from the task's folder and
@@ -226,6 +227,8 @@ export async function withBuiltApp<T>(project: ProjectConfig, id: string, head: 
   if (!fs.existsSync(path.join(repo, "node_modules"))) return { ok: false, reason: "the app's packages are not installed in the repository (node_modules is missing)" };
   // its own container: the production build writes a few files next to the copy, and the whole container is deleted after
   const root = captureRoot(repo, project.id);
+  // 21 Nov (E2): the copy, its packages and the browser need room – a nearly full disk pauses the step with the folder named
+  requireFreeDisk(root, "the app's copy for a browser run (screenshots / QA)");
   const box = path.join(root, id);
   const dir = path.join(box, "app");
   const before = new Set(fs.readdirSync(root));

@@ -1,0 +1,18 @@
+[project]
+name = "sample-notes-api"
+version = "0.1.0"
+description = "A tiny generic notes API used by the plugin's live tests (sign-up, sign-in with an authenticator code, notes)."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "sqlalchemy>=2.0",
+    "alembic>=1.13",
+    "psycopg[binary]>=3.1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
