@@ -23,6 +23,7 @@ import { removeWorktree } from "../git/git.js";
 import { clients } from "../connectors/registry.js";
 import { clearActivity } from "../live/activity.js";
 import { kernelTick, recoverJobs, itemRunning, stopItemJobs, jobForApproval, resumeJob } from "../kernel/runner.js";
+import { isDraining, registerRunningCounter } from "../kernel/drain.js";
 import { needsApproval } from "../policy/gate.js";
 import { describeInForce } from "../policy/directives.js";
 import { isBlockedByConnector, unavailableConnectors } from "../intake/healthGate.js";
@@ -37,6 +38,7 @@ const readDocSafe = (id: string) => { try { return readDoc(id); } catch { return
  */
 const running = new Set<string>();
 export const isRunning = (id: string) => running.has(id) || itemRunning(id);
+registerRunningCounter(() => running.size);
 
 /** Only the background service executes work; CLI / MCP processes are clients that ask it to tick. */
 let role: "daemon" | "client" = "client";
@@ -227,6 +229,7 @@ export async function releaseTicks(): Promise<void> {
 /** One scheduler pass: expire approvals, triage new tasks, start queued tasks within concurrency limits. */
 export async function tick(): Promise<void> {
   if (role !== "daemon") return;
+  if (isDraining()) return;                            // 21 Nov (B1): the service is stopping – nothing new starts
   if (tickHold > 0) { tickWanted = true; return; }
   if (ticking) { tickWanted = true; return; }          // run again right after the current pass
   ticking = true;
@@ -375,10 +378,14 @@ export async function runTask(taskId: string): Promise<Task> {
     liveStep(task, spec.name, pb.steps.length, "end");
     keepWorkspace(task, ctx);
     task = getTask(task.id)!;
+    // 21 Nov (B5): a poll that waits for the same thing as last time adds no step row
+    if (result.status === "later" && task.data.waitingFor === result.reason) { try { db().prepare("DELETE FROM steps WHERE id=?").run(sid); } catch { /* display only */ } }
     switch (result.status) {
       case "ok":
         updateTask(task.id, { step_index: task.step_index + 1 });
         if (task.data.errorCount) mergeData(task.id, { errorCount: 0 });
+        // 21 Nov (B1): the service is stopping – the next step starts after the restart
+        if (isDraining()) return transition(task.id, "QUEUED", "waiting for the service restart");
         continue;
       case "done":
         return finish(task);
@@ -410,7 +417,7 @@ export async function runTask(taskId: string): Promise<Task> {
       case "fail":
         return fail(task, result.reason);
       case "later":
-        mergeData(task.id, { retryAt: result.retryAt, waitingFor: result.reason });
+        mergeData(task.id, { retryAt: result.retryAt, waitingFor: result.reason, waitsOnItem: result.waitsOn ?? null });
         return transition(task.id, "QUEUED", result.reason);
     }
   }

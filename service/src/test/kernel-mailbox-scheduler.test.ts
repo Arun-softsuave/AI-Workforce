@@ -251,7 +251,8 @@ test("scheduler: limitsFrom reads settings.limits", () => {
   assert.deepEqual({ buildsPerRepo: d.buildsPerRepo, honourEdges: d.honourEdges, areaLocks: d.areaLocks }, { buildsPerRepo: DEFAULT_SETTINGS.limits.maxPerProject, honourEdges: true, areaLocks: true });
   const s = structuredClone(DEFAULT_SETTINGS);
   s.limits.maxParallel = 1; s.limits.maxPerProject = 1;
-  assert.deepEqual({ ...limitsFrom(s) }, { slots: 1, buildsPerRepo: 1, honourEdges: true, areaLocks: true });
+  // 21 Nov (B6): the memory floor for starting another build comes from settings too
+  assert.deepEqual({ ...limitsFrom(s) }, { slots: 1, buildsPerRepo: 1, honourEdges: true, areaLocks: true, minFreeGbForHeavy: 2.5 });
 });
 
 // ------------------------------------------------------------------ scheduler with the database

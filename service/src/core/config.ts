@@ -26,6 +26,8 @@ export interface Settings {
     maxParallel: number; maxPerProject: number; burstThreshold: number;
     pollMinutes: number; pollMinutesOffHours: number; askBeforeStart: Size[];
     implementLoops: number; reviewRounds: number; maxDiffLines: number;
+    /** 21 Nov (B6): no further build-type job starts while free memory is below this (GB). */
+    minFreeGbForHeavy?: number;
   };
   notifications: {
     primary: Channel; fallback: Channel[]; quietHours?: string; digestTime: string;
@@ -120,7 +122,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cost: { maxBudgetUsd: 25, taskBudget: false, taskBudgetTokens: { small: 60_000, medium: 300_000, large: 600_000 } },
   limits: {
     maxParallel: 8, maxPerProject: 2, burstThreshold: 5, pollMinutes: 3, pollMinutesOffHours: 3,
-    askBeforeStart: ["L"], implementLoops: 3, reviewRounds: 2, maxDiffLines: 1500,
+    askBeforeStart: ["L"], implementLoops: 3, reviewRounds: 2, maxDiffLines: 1500, minFreeGbForHeavy: 2.5,
   },
   notifications: { primary: "desktop", fallback: ["inbox"], quietHours: "off", digestTime: "09:00", jiraComments: false, exclusive: true },
   workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always" },

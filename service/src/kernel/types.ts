@@ -171,6 +171,8 @@ export interface SchedulerLimits {
   honourEdges: boolean;
   /** Two items whose `areas` overlap never build at once. */
   areaLocks: boolean;
+  /** 21 Nov (B6): while free memory (GB) is below this, no further build-type job starts (one may still run). */
+  minFreeGbForHeavy?: number;
 }
 export const DEFAULT_LIMITS: SchedulerLimits = { slots: 5, buildsPerRepo: 2, honourEdges: true, areaLocks: true };
 

@@ -9,6 +9,7 @@
  */
 import { db, tx } from "../core/db.js";
 import { newId, nowIso, safeJson } from "../core/util.js";
+import { wakeWaitersOf } from "../engine/wake.js";
 import {
   ACTIVE_JOB_STATES,
   type ActiveJob, type ClearMailbox, type Enqueue, type Job, type JobState, type JobType, type KernelEvent,
@@ -132,12 +133,16 @@ export function startJob(jobId: string): Job | undefined {
  * so the caller (runner / tick) can start it.
  */
 export function onJobEnd(jobId: string, state: Extract<JobState, "done" | "failed" | "cancelled">, error?: string): Job | undefined {
-  return atomic(() => {
+  const ended = getJob(jobId);
+  const next = atomic(() => {
     const j = getJob(jobId);
     if (!j) return undefined;
     db().prepare("UPDATE jobs SET state=?, error=?, updated_at=? WHERE id=?").run(state, error ?? (state === "done" ? null : j.error), nowIso(), j.id);
     return nextForItem(j.item_id);
   });
+  // 21 Nov (B5): a build that ended frees its files – work waiting on this item looks again at once
+  if (ended && ["build", "ci_fix", "comment_fix", "qa", "rebase"].includes(ended.type)) wakeWaitersOf(ended.item_id);
+  return next;
 }
 
 /** Cancel queued (and optionally the active) jobs of an item. Returns how many. */

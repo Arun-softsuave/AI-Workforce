@@ -6,7 +6,7 @@ import { paths, ensureDir } from "../core/paths.js";
 import { truncate, slugify, sha256 } from "../core/util.js";
 import { audit, getMeta, setMeta } from "../core/db.js";
 import { logger } from "../core/log.js";
-import { type Runner, type AgentResult, untrusted } from "../agents/runner.js";
+import { type Runner, type AgentResult, untrusted, outOfTurns } from "../agents/runner.js";
 import { AGENTS, effortFor, type Effort } from "../agents/catalog.js";
 import { compact as compactOutput, failingTestIds, type CompactProfile } from "../agents/tools/compact.js";
 import { buildContextPack, proposeFacts, recordTaskMemory, refreshProject } from "../brain/brain.js";
@@ -34,7 +34,10 @@ import { captureScreenshots, screenshotsLine, withScreenshots } from "./screensh
 import { scopeRules, scopePrompt, scopeViolations, repoExcluded } from "../policy/scopeGuard.js";
 import { classifyFile, docstringLine } from "../brain/standards.js";
 import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrings } from "./standardsGuard.js";
-import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices } from "./localStack.js";
+import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
+import { cachedPass, commandKey, reusedLine } from "../git/cmdCache.js";
+import { ensureNodePackages } from "./nodeEnv.js";
+import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
 import { ensureProfile, profileOf } from "./testProfile.js";
 import { writePlan, writeUnderstanding, writeContract, docBlock } from "./steps/design_doc.js";
 import { readDoc as readDesignDoc } from "../knowledge/designDoc.js";
@@ -55,7 +58,9 @@ export interface StepCtx {
     /** Default: the effort table (agents/catalog.ts), by ticket size for the implementer. */
     effort?: Effort;
     /** Compact run_tests / run_lint / git_diff_stat tools in the worktree (needs cwd). */
-    compact?: CompactProfile }): Promise<AgentResult>;
+    compact?: CompactProfile;
+    /** 21 Nov (B1): an agent that ran out of turns returns { ok: false, outOfTurns: true } instead of throwing (its work stays in the folder). */
+    softMaxTurns?: boolean }): Promise<AgentResult & { outOfTurns?: boolean }>;
   save(patch: Record<string, any>): Task;
 }
 
@@ -69,7 +74,7 @@ export type StepResult =
   | { status: "fail"; reason: string }
   | { status: "done"; note?: string }
   /** Not yet – try this same step again at retryAt (e.g. another ticket is changing the same files right now). */
-  | { status: "later"; reason: string; retryAt: string }
+  | { status: "later"; reason: string; retryAt: string; /** the item it waits for: its next move wakes this one at once */ waitsOn?: string }
   /** Multi-repository work: the lead waits for its parts (WAITING_PARTS), a finished part waits for the lead (PART_READY). */
   | { status: "wait"; state: "WAITING_PARTS" | "PART_READY"; note?: string };
 
@@ -104,7 +109,7 @@ export function lookupScopeFor(ctx: StepCtx, base: string): import("../agents/lo
 
 /** Budget-checked agent call used by every AI step. */
 export function makeAgentCaller(ctxRef: () => StepCtx) {
-  return async (name: string, prompt: string, opts: Parameters<StepCtx["agent"]>[2] = {}): Promise<AgentResult> => {
+  return async (name: string, prompt: string, opts: Parameters<StepCtx["agent"]>[2] = {}): Promise<AgentResult & { outOfTurns?: boolean }> => {
     const ctx = ctxRef();
     const b = checkBudget(ctx.project, ctx.task);
     if (!b.ok) throw new BudgetPause(`${b.reason} (${b.used.toLocaleString()} / ${b.limit.toLocaleString()} tokens)`);
@@ -142,6 +147,9 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
     addStepUsage(ctx.task.id, { freshIn, cacheRead, cacheWrite, effort: r.effort ?? effort });
     // keep the budget view current between calls
     ctx.task = { ...ctx.task, tokens_used: ctx.task.tokens_used + r.tokensIn + r.tokensOut, cost_usd: ctx.task.cost_usd + r.costUsd };
+    // 21 Nov (B1): out of turns (after its own continuations) is not a crash for a step that can go on from the folder –
+    // measured: the implementer hit 60 turns 3 times and the whole step started again with a fresh session
+    if (!r.ok && opts.softMaxTurns && outOfTurns({ result: { subtype: r.error, result: r.text }, error: r.error })) return { ...r, outOfTurns: true };
     if (!r.ok) throw new Error(`${name} agent failed: ${r.error ?? "unknown error"}`);
     return r;
   };
@@ -271,10 +279,13 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     // every test passed and only a whole-suite rule (coverage minimum) failed: that says nothing about the change
     const res = withResults(commandFor(fs_));                       // exact pass / fail counts where the runner can give them
     const finish = (r: { code: number; output: string }) => ({ ...r, code: testRunPassed(r, res.read()) ? 0 : r.code || 1, scope });
-    if (!testsNeedDatabase(ctx.project)) return finish(await G.runCommand(res.cmd, wt));
+    // 21 Nov (B4): the whole suite that already passed on exactly this code is not run again (a targeted run is cheap)
+    const cache = fs_.length ? {} : { cacheKey: "tests", cacheCmd: commandFor(fs_), cacheEnv: {} };
+    if (!testsNeedDatabase(ctx.project)) return finish(await G.runCommand(res.cmd, wt, undefined, {}, cache));
+    if (!fs_.length && cachedPass(commandKey(commandFor(fs_), wt, {}, "tests"))) return finish(await G.runCommand(res.cmd, wt, undefined, {}, cache));
     const te = await suiteEnvironment(ctx.project, wt, ctx.task.id, testDbMode(ctx));
     if ("error" in te) return { code: 1, output: te.error, envError: te.error, scope };
-    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, 30 * 60_000, te.env))), where: te.where }; } finally { te.cleanup(); }
+    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, 30 * 60_000, te.env, cache))), where: te.where }; } finally { te.cleanup(); }
   };
   const r = await once(files);
   // the runner found none of the named files (not its tests): that is not a failure of the code – run its whole suite
@@ -462,8 +473,11 @@ async function overlapCheck(ctx: StepCtx, wt: string): Promise<StepResult | unde
     const reason = `waiting for ${hit.ref} – it is changing the same files right now`;
     await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `overlap:${ctx.task.id}:${hit.id}`, title: `⏳ ${ref} waits for ${hit.ref}`,
       body: `Both change ${areas.slice(0, 3).join(", ")} in ${ctx.project.id}. I build ${ref} as soon as ${hit.ref}'s PR is raised (stacked on it), so the two never clash.` }).catch(() => {});
-    return { status: "later", reason, retryAt: new Date(Date.now() + 10 * 60_000).toISOString() };
+    // 21 Nov (B5): woken by the other item's next move (engine/wake.ts); the hour is only a fallback (was a 10-minute poll)
+    if (ctx.task.data.waitsOnItem !== hit.id) ctx.save({ waitsOnItem: hit.id });
+    return { status: "later", reason, retryAt: new Date(Date.now() + 60 * 60_000).toISOString(), waitsOn: hit.id };
   }
+  if (ctx.task.data.waitsOnItem) ctx.save({ waitsOnItem: null });
   if (hit?.prOpen && hit.branch && G.headSha(wt) === ctx.task.data.baseSha) {
     const repo = ctx.project.local.path;
     const target = G.resolveBase(repo, hit.branch);
@@ -526,6 +540,45 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   return true;
 }
 
+/**
+ * Bring the latest base branch into the work (rebase; a small conflict is resolved by the coding agent). Shared by the
+ * early CI run in implement_test (B3, 21 Nov) and prepublish. ok: false with a short reason when it could not (the work
+ * is left as it was).
+ */
+export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok: true; baseBranch: string; moved: boolean } | { ok: false; baseBranch: string; why: string }> {
+  const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
+  const latest = G.resolveBase(ctx.project.local.path, baseBranch);
+  if (latest.sha === ctx.task.data.baseSha) return { ok: true, baseBranch, moved: false };
+  if (!G.rebaseOnto(wt, latest.ref)) {
+    // E8: nothing is pushed yet – bring the latest base in and let the coding agent resolve a SMALL conflict; the
+    // checks and tests run again on the result. A bigger one still stops and tells you.
+    const resolved = await resolveBaseConflict(ctx, wt, latest.ref, baseBranch);
+    if (resolved !== true) return { ok: false, baseBranch, why: resolved };
+  }
+  ctx.save({ baseSha: latest.sha });
+  // B7: a lockfile the base changed gets its own packages (the link moves)
+  await ensureNodePackages(wt, ctx.project.local.path);
+  return { ok: true, baseBranch, moved: true };
+}
+
+/**
+ * B3 (21 Nov): once the change is green on its own tests – the latest base in first, then the FULL CI once (every job,
+ * cheapest first; the change's browser specs before the whole E2E suite), so lint / type / E2E problems are found inside
+ * the build loop instead of at the final check (measured: lint failed only at prepublish, after a rebase). The results
+ * are cached (B4), so the final check reuses them while the code is unchanged. A person's check (eval / recorded
+ * results) is left for the final check, which asks you.
+ */
+async function earlyCiRun(ctx: StepCtx, wt: string): Promise<{ ok: true } | { ok: false; failure: string }> {
+  if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) return { ok: true };   // never rebase over uncommitted work
+  let base: Awaited<ReturnType<typeof bringInLatestBase>>;
+  try { base = await bringInLatestBase(ctx, wt); } catch (e: any) { base = { ok: false, baseBranch: "", why: String(e?.message ?? e) }; }
+  if (!base.ok) audit("service", "build.early_ci_no_rebase", ctx.task.id, { why: truncate(base.why, 300) });
+  const checks = await runChecks(ctx, wt, { withServices: true, browserSpecsFirst: true });
+  audit("service", "build.early_ci", ctx.task.id, { ok: checks.ok || !!checks.needsPerson, rebased: base.ok && base.moved, ran: checks.ran.length });
+  if (checks.ok || checks.needsPerson) return { ok: true };
+  return { ok: false, failure: `The full CI run${base.ok && base.moved ? ` (after bringing in the latest ${base.baseBranch})` : ""} fails – fix it (it runs on the PR exactly like this):\n${checks.output}` };
+}
+
 /** N2: one Jira story per proposed story (QUESTION lines stay as a comment). Undefined when there is nothing to create. */
 async function createStories(ctx: StepCtx, jira: { createIssue: (p: any) => Promise<{ key: string; url: string }>; addComment: (k: string, t: string) => Promise<void> }): Promise<StepResult | undefined> {
   if (ctx.task.data.published?.stories) return { status: "ok", note: "stories already created" };
@@ -548,7 +601,7 @@ async function createStories(ctx: StepCtx, jira: { createIssue: (p: any) => Prom
 }
 
 /** Run the project's detected lint / format / type checks on the changed files. */
-async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[] } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
+async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
   const ran: string[] = [];
   const notRun: string[] = [];
@@ -566,7 +619,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
     const cmd = expandCheck(raw, files);
     if (!cmd) continue;
     ran.push(raw);
-    const r = await G.runCommand(cmd, wt, 10 * 60_000);
+    // 21 Nov (B4): a check that passed on exactly this code is not run again
+    const r = await G.runCommand(cmd, wt, 10 * 60_000, {}, { cacheKey: "check" });
     // only the errors with file:line (compact), not the whole log
     if (r.code !== 0) return { ok: false, output: `$ ${raw}\n${compactOutput(r.output, r.code).text}`, ran };
   }
@@ -579,7 +633,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   await ensureLockedEnv(wt);
   const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt) });
   // CI's JS commands (build, E2E) need the folder's OWN packages – a folder made before 19 Nov still links them
-  if (jobs.some((j) => j.steps.some((s) => !/^"?[A-Za-z]:|python/i.test(s.command)))) G.ensureOwnPackages(wt, ctx.project.local.path);
+  // 21 Nov (B7): from the lockfile's shared environment (installed once, asynchronously; relinked when a rebase changed it)
+  if (jobs.some((j) => j.steps.some((s) => !/^"?[A-Za-z]:|python/i.test(s.command)))) await ensureNodePackages(wt, ctx.project.local.path);
   // one build per check run (19 Nov: the same PR showed the app built for "Build", again for "E2E" and again for the
   // screenshots): code-only jobs (lint / format / types) first, each on a clean folder; then the build and test jobs one
   // after another on ONE clean folder – nothing changes the code in between, so a command already run (e.g. the build)
@@ -590,8 +645,15 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const ordered = [...jobs.filter(codeOnly), ...jobs.filter((j) => !codeOnly(j))].filter((j) => !skip.has(j.job.trim().toLowerCase()));
   const done = new Set<string>();
   let buildPhase = false;
+  // 21 Nov (B4): the variables that decide a CI step's result – not the folder path or a service's random port
+  const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env });
+  const browserSpecs = opts.browserSpecsFirst ? browserSpecsForChange(wt, G.changedFiles(wt, ctx.task.data.baseSha)) : [];
   try {
     for (const job of ordered) {
+      // 21 Nov (B4): a whole CI job that already passed on exactly this code (every step) is reused, not run again – a job
+      // is reused only whole, so a later step never misses what an earlier one built
+      const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, wt, keyEnv(job, s), `ci:${job.job}`)));
+      if (job.steps.length && passedAt.every(Boolean)) { ran.push(`CI ${job.job}: ${reusedLine(passedAt[passedAt.length - 1]!)}`); continue; }
       // every code-only job starts from a fresh checkout; the build / test phase starts clean once and keeps its build
       if (codeOnly(job) || !buildPhase || job.services.length) G.cleanCheckOutputs(wt);
       if (!codeOnly(job)) buildPhase = true;
@@ -607,7 +669,21 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           done.add(key);
           ran.push(`CI ${job.job}: ${s.command}`);
           const env = { PYTHONPATH: wt, CI: "true", ...(services && "env" in services ? services.env({ ...job.env, ...s.env }) : { ...job.env, ...s.env }) };
-          const r = await G.runCommand(s.command, wt, 45 * 60_000, env);
+          // 21 Nov (B6): one browser run at a time on this computer; B3: the browser specs of the change first (minutes,
+          // not the whole suite) – their failure is reported at once
+          const browser = isBrowserCommand(wt, s.command);
+          const run = (cmd: string, cache: boolean) => {
+            const go = () => G.runCommand(cmd, wt, 45 * 60_000, env, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s) } : {});
+            return browser ? withBrowserLock(go) : go();
+          };
+          let r: { code: number; output: string } = { code: 1, output: "" };
+          if (browser && browserSpecs.length) {
+            const targeted = `${s.command}${/^(npm|pnpm|yarn|bun)\s/.test(s.command.trim()) ? " --" : ""} ${browserSpecs.join(" ")}`;
+            ran.push(`CI ${job.job}: ${targeted} (the change's browser specs first)`);
+            const t = await run(targeted, false);
+            if (t.code !== 0 && !NO_TESTS_FOUND.test(t.output)) r = t;
+            else r = await run(s.command, true);
+          } else r = await run(s.command, true);
           if (r.code !== 0) {
             const scan = job.kinds.includes("security");
             // a scanner that is not installed here (pip-audit, osv-scanner…): named in the PR as not run, never a failure
@@ -794,7 +870,7 @@ async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; 
       for (const { d: old } of mine.slice(2)) { try { G.removeWorktree(repo, path.join(root, old)); } catch { /* best effort */ } fs.rmSync(path.join(root, old), { recursive: true, force: true }); }
       G.git(repo, ["worktree", "add", "--detach", dir, base.sha]);
       for (const f of fs.readdirSync(repo).filter((n) => /^\.env(\..+)?$/.test(n))) { try { fs.copyFileSync(path.join(repo, f), path.join(dir, f)); } catch { /* optional */ } }
-      G.ensureOwnPackages(dir, repo);
+      await ensureNodePackages(dir, repo);            // 21 Nov (B7): the lockfile's shared packages, async
     }
     G.cleanCheckOutputs(dir);
     audit("service", "ci.base_compare", ctx.task.id, { job: job.job, base: base.sha.slice(0, 10), command: step.command });
@@ -854,7 +930,18 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
   await ensureLockedEnv(wt);
   const testCmd = ctx.task.data.testsUnavailable ? undefined : testCommandOf(ctx);
   const dirty = () => G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim() !== "";
-  for (let round = 0; ; round++) {
+  // 21 Nov (B1/B2): the rounds and what each tried are saved per caller, so a restart continues at its round and the next
+  // fix sees the earlier ones; cleared when the call ends
+  const stateKey = `green:${slugify(when).slice(0, 40)}`;
+  const saved: { round?: number; attempts?: Attempt[] } = (ctx.task.data.greenState ?? {})[stateKey] ?? {};
+  const keep = (s: { round: number; attempts: Attempt[] } | null) => {
+    const all = { ...(ctx.task.data.greenState ?? {}) };
+    if (s) all[stateKey] = s; else delete all[stateKey];
+    if (s || stateKey in (ctx.task.data.greenState ?? {})) ctx.save({ greenState: all });
+  };
+  const history: Attempt[] = Array.isArray(saved.attempts) ? saved.attempts : [];
+  const endWith = <T,>(r: T): T => { keep(null); return r; };
+  for (let round = Math.max(0, Math.min(Number(saved.round) || 0, rounds)); ; round++) {
     let failure = "";
     // a formatter's earlier rewrite still in the folder (whitespace only, e.g. from a stopped run): it belongs in the PR
     if (dirty() && !G.git(wt, ["diff", "-w", "--ignore-blank-lines"], { allowFail: true }).trim() && !G.git(wt, ["ls-files", "--others", "--exclude-standard"], { allowFail: true }).trim()) {
@@ -867,7 +954,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       checks = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs });
     }
     // an eval / recorded baseline that changed is a person's decision – reported, never "fixed" by the agent
-    if (!checks.ok && checks.needsPerson) return { ok: false, failure: checks.output, rounds: round, needsPerson: checks.needsPerson, personOutput: checks.personOutput, personReport: checks.personReport };
+    if (!checks.ok && checks.needsPerson) return endWith({ ok: false as const, failure: checks.output, rounds: round, needsPerson: checks.needsPerson, personOutput: checks.personOutput, personReport: checks.personReport });
     let flaky = false;
     let untested: string | undefined;
     if (!checks.ok) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${checks.output}`;
@@ -884,18 +971,33 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
         }
       }
     }
-    if (!failure) return { ok: true, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: checks.preexisting };
-    if (round >= rounds) return { ok: false, failure, rounds: round };
+    if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: checks.preexisting });
+    if (round >= rounds) return endWith({ ok: false as const, failure, rounds: round });
     audit("service", "build.fix_round", ctx.task.id, { when, round: round + 1, failure: truncate(failure, 400) });
-    await ctx.agent("implementer", [
+    // B2: the same failure as the round before → the strongest model, thinking harder
+    const sig = failureSignature(failure);
+    const escalate = sameInARow(history, sig.sig) >= 1;
+    const before = G.headSha(wt);
+    const r = await ctx.agent("implementer", [
       ticketBlock(ctx.task),
       `## ${when}: this must pass before the PR – fix it (round ${round + 1} of ${rounds})`,
       untrusted("check-output", truncate(failure, 6000)),
+      historyBlock(history, 4000),
       "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.",
       `## Plan\n${json(ctx.task.data.plan ?? {})}`,
-    ].join("\n\n"), { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: 60 });
+    ].filter(Boolean).join("\n\n"), { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true,
+      ...(escalate ? { tier: "large" as const, effort: "high" as Effort } : {}) });
     if (dirty()) commitWithConvention(ctx, wt, round === 0 ? "fix failing checks" : "fix failing checks (again)", "bug");
+    // B1: out of turns is a round like any other – what it changed is committed and checked; the history says so
+    history.push({ n: round + 1, failureSig: sig.sig, failure: sig.summary, diffStat: diffStatSince(wt, before), summary: r.outOfTurns ? "ran out of turns before finishing" : String(r.data?.summary ?? ""), escalated: escalate || undefined });
+    keep({ round: round + 1, attempts: history.slice(-6) });
   }
+}
+
+/** `git diff --stat` of what changed since a commit (short), or "" when nothing / unknown. */
+function diffStatSince(wt: string, since: string | undefined): string {
+  if (!since) return "";
+  return truncate(G.git(wt, ["diff", "--stat", "--stat-width=100", since, "HEAD"], { allowFail: true }).split(/\r?\n/).slice(-12).join("\n"), 800);
 }
 
 /** For artefacts posted to Jira: match the team's ticket style (title prefix, labels, issue types). */
@@ -1377,9 +1479,12 @@ export const STEPS: Record<string, StepFn> = {
     const key = jiraKey(ctx.task) || ctx.task.id;                    // branch names use the plain ticket key (no "@repo" suffix)
     // Branch name follows the team's detected convention (e.g. feat/KAN-42/input-guard).
     const branch = G.uniqueBranch(repo, branchNameFor(ctx.project.conventions, key, ctx.task.data.triage?.type, ctx.task.title ?? "change"));
-    const wt = G.createWorktree(repo, ctx.project.id, ctx.task.id, branch, base.ref, ctx.project.conventions?.env?.linkedDirs ?? []);
+    // 21 Nov (B7): the JS packages come from the lockfile's shared environment, installed asynchronously (the service is
+    // not blocked for minutes by a synchronous install)
+    const wt = G.createWorktree(repo, ctx.project.id, ctx.task.id, branch, base.ref, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
     ctx.task = { ...ctx.task, worktree: wt, branch };
     ctx.save({ baseSha: base.sha, baseRef: base.ref, worktreePath: wt, branchName: branch });
+    await ensureNodePackages(wt, repo);
     const install = ctx.project.local.installCommand;
     if (install) {
       const r = await G.runCommand(install, wt, 20 * 60_000);
@@ -1505,8 +1610,58 @@ export const STEPS: Record<string, StepFn> = {
     const testCmd = ctx.task.data.testsUnavailable ? undefined : testCommandOf(ctx);
     const loops = ctx.settings.limits.implementLoops;
     if (testCmd) { const blocked = await environmentGate(ctx); if (blocked) return blocked; }
-    let lastFailure = "";
-    for (let i = 1; i <= loops; i++) {
+    // 21 Nov (B1): the attempt, its failure and what every attempt tried are saved after each attempt – a restart (or a
+    // crash) continues at the next attempt with that history instead of starting again at attempt 1
+    const saved: Partial<LoopState> = ctx.task.data.implementState ?? {};
+    const attempts: Attempt[] = Array.isArray(saved.attempts) ? [...saved.attempts] : [];
+    let lastFailure = String(saved.lastFailure ?? "");
+    let lastGreenSha = saved.lastGreenSha;
+    let dryRunSha = saved.dryRunSha;
+    const first = Math.max(1, (Number(saved.attempt) || 0) + 1);
+    const resumed = first > 1 && G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim() !== "";
+    const keepState = (attempt: number) => ctx.save({ implementState: { attempt, lastFailure: truncate(lastFailure, 6000), attempts: attempts.slice(-8), lastGreenSha, dryRunSha } satisfies LoopState });
+    // B2: the same failure twice in a row → the next attempt uses the strongest model and thinks harder
+    let escalate = attempts.length > 0 && sameInARow(attempts, attempts[attempts.length - 1].failureSig) >= 2;
+    // implementer turns by the size of the change (S 100 / M 150 / L 200)
+    const turns = implementTurns(ctx.task.size ?? ctx.task.data.plan?.size ?? ctx.task.data.triage?.size);
+    /**
+     * An attempt failed: record it (signature, diff stat, what the agent said) and save. The same signature a third time
+     * in a row stops early – another attempt would only repeat it (returns the stuck result).
+     */
+    const failed = (i: number, failure: string, o: { before?: string; summary?: string; comparable?: boolean } = {}): StepResult | undefined => {
+      lastFailure = failure;
+      const sig = o.comparable === false ? undefined : failureSignature(failure);
+      attempts.push({ n: i, failureSig: sig?.sig, failure: sig?.summary ?? truncate(failure.split(/\r?\n/)[0] ?? "", 300), diffStat: diffStatSince(wt, o.before), summary: o.summary ? truncate(o.summary, 400) : undefined, escalated: escalate || undefined });
+      const same = sameInARow(attempts, sig?.sig);
+      escalate = same >= 2;
+      keepState(i);
+      if (same >= 3) {
+        audit("service", "build.same_failure_stop", ctx.task.id, { attempt: i, signature: sig?.sig, failure: sig?.summary });
+        return giveUp(`the same failure ${same} times in a row – another attempt would repeat it`);
+      }
+      return undefined;
+    };
+    const giveUp = (why: string): StepResult => {
+      ctx.save({ tests: { ran: true, passed: false, lastFailure: truncate(lastFailure, 3000) },
+        // a resume starts with fresh attempts; the history stays for the prompt but no longer counts as "the same failure"
+        implementState: { attempt: 0, lastFailure: truncate(lastFailure, 6000), attempts: attempts.slice(-8).map((a) => ({ ...a, failureSig: undefined })), lastGreenSha, dryRunSha } satisfies LoopState });
+      // E13: the agent is stuck – one message with what failed, what it tried and the options
+      return stuckResult(ctx, { step: "implement", failed: failureSummary(lastFailure || "tests or project checks"), tried: why });
+    };
+    /** B3: the first green attempt brings in the latest base and runs the FULL CI once (cheapest first) – a failure there is the next attempt's. */
+    const earlyCi = async (i: number): Promise<string | undefined> => {
+      const head = G.headSha(wt);
+      lastGreenSha = head;
+      if (dryRunSha === head) return undefined;
+      const r = await earlyCiRun(ctx, wt);
+      if (r.ok) { dryRunSha = G.headSha(wt); lastGreenSha = dryRunSha; keepState(i - 1); return undefined; }
+      return r.failure;
+    };
+    const done = (patch: Record<string, any>, note: string): StepResult => {
+      ctx.save({ ...patch, implementState: null });
+      return { status: "ok", note };
+    };
+    for (let i = first; i <= loops; i++) {
       // compact test / lint / diff tools: the agent sees failures with file:line, never a full log (§9.1.2). With a
       // temporary test database the agent gets its OWN one for this round (dropped right after); only when none can be
       // made does the plugin run the suite for it.
@@ -1531,61 +1686,92 @@ export const STEPS: Record<string, StepFn> = {
           ? `## Tests\nThe tests CANNOT run on this computer (${unavailable.reason}). Still add or update focused tests in the project's test structure, and check your change and the tests very carefully by reading the code. Do not try to run them.`
           : testCmd && safeOnly ? "## Tests\nAdd or update focused tests in the project's test structure. Do NOT run the test suite yourself: it needs a temporary database that I set up – I run the tests after your change and give you the output if they fail."
           : testCmd ? `## Test command\nRun the tests with the run_tests tool (pass the test files for your change). The command it runs: ${testCmd}` : "## Tests\nNo test command detected – add focused tests where the project has a test structure.",
+        // B2: what every earlier attempt tried, not only the last failure
+        historyBlock(attempts, 8000 - Math.min(6000, lastFailure.length)),
+        resumed && i === first ? "## Continuing after an interruption\nThe folder has changes from an earlier run of this attempt that was interrupted – look at them (git status / git diff) and finish from there." : "",
         lastFailure ? `## Previous attempt failed – fix this\n${untrusted("test-output", truncate(lastFailure, 6000))}` : "",
       ].filter(Boolean).join("\n\n");
       ctx.save({ implementAttempt: i, implementLoops: loops });
+      const before = G.headSha(wt);
       // a Python backend's tests need a temporary database the agent cannot set up – the plugin runs them instead
       let r: Awaited<ReturnType<typeof ctx.agent>>;
-      try { r = await ctx.agent("implementer", prompt, { cwd: wt, allow: implementerAllow(safeOnly ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: 100, compact: compactProfile }); }
-      finally { agentDb.cleanup(); }
-      const asked = normaliseQuestions(r.data.questions, 3);
+      try {
+        r = await ctx.agent("implementer", prompt, { cwd: wt, allow: implementerAllow(safeOnly ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: turns, compact: compactProfile, softMaxTurns: true,
+          ...(escalate ? { tier: "large" as const, effort: "high" as Effort } : {}) });
+      } finally { agentDb.cleanup(); }
+      if (escalate) audit("service", "build.escalated", ctx.task.id, { attempt: i, why: "the same failure twice in a row" });
+      // B1: out of turns is not a crash – what it changed is kept (committed) and the next attempt continues from there
+      if (r.outOfTurns) {
+        if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) {
+          try { commitWithConvention(ctx, wt, "work in progress"); } catch { /* a hook refused: the files stay for the next attempt */ }
+        }
+        const stat = diffStatSince(wt, before);
+        const steps = Array.isArray(ctx.task.data.plan?.steps) ? ctx.task.data.plan.steps.map((s: any) => `- ${String(s)}`).join("\n") : "";
+        audit("service", "build.out_of_turns", ctx.task.id, { attempt: i, turns });
+        const stop = failed(i, `You ran out of turns before finishing – continue where you stopped (do not start again).\nWhat changed so far (git diff --stat):\n${stat || "(nothing committed yet)"}${steps ? `\nThis is still left – check which of the plan's steps are not done yet:\n${steps}` : ""}`, { before, summary: "ran out of turns before finishing", comparable: false });
+        if (stop) return stop;
+        continue;
+      }
+      const asked = normaliseQuestions(r.data?.questions, 3);
       if (asked.length) {
         // Keep the work done so far (committed in the task branch), then ask instead of guessing.
         if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) commitWithConvention(ctx, wt, String(r.data.commitSubject || r.data.summary || "work in progress").split("\n")[0]);
         if (clarifyRoundsLeft(ctx.task, ctx.settings) > 0) return { status: "need_info", questions: asked, context: `While implementing (attempt ${i} of ${loops})` };
         ctx.save({ assumptions: [...(ctx.task.data.assumptions ?? []), ...questionTexts(asked)] });
         lastFailure = `You asked:\n${questionTexts(asked).map((q) => `- ${q}`).join("\n")}\nNo more questions can be asked for this task – use your recommended (first) option for each, finish the change and mention the assumption in your summary.`;
+        keepState(i);
         continue;
       }
+      const summary = String(r.data?.summary ?? "");
       // E11: the team's git hook refused the commit – the agent fixes what the hook reports in the next round (never skipped)
-      try { commitWithConvention(ctx, wt, String(r.data.commitSubject || r.data.summary || "implement change").split("\n")[0]); }
+      try { commitWithConvention(ctx, wt, String(r.data?.commitSubject || r.data?.summary || "implement change").split("\n")[0]); }
       catch (e: any) {
         const out = String(e?.message ?? e);
         if (!/hook|pre-commit|commit-msg|Failed|exit code/i.test(out)) throw e;
         audit("service", "build.hook_failed", ctx.task.id, { attempt: i, output: truncate(out, 400) });
-        lastFailure = `The repository's git hook refused the commit. Fix exactly what it reports (do not disable or skip the hook):\n${truncate(out.replace(/^git \S+ failed:\s*/i, ""), 4000)}`;
+        const stop = failed(i, `The repository's git hook refused the commit. Fix exactly what it reports (do not disable or skip the hook):\n${truncate(out.replace(/^git \S+ failed:\s*/i, ""), 4000)}`, { before, summary });
+        if (stop) return stop;
         continue;
       }
-      if (!G.changedFiles(wt, ctx.task.data.baseSha).length) { lastFailure = "No files were changed."; continue; }
+      if (!G.changedFiles(wt, ctx.task.data.baseSha).length) { const stop = failed(i, "No files were changed.", { before, summary }); if (stop) return stop; continue; }
       // The team's lint / format / type checks are part of "done", just like the tests.
       const checks = await runChecks(ctx, wt);
-      if (!checks.ok && !checks.needsPerson) { lastFailure = `Project checks failed (fix them; follow the repository's lint/format rules):\n${checks.output}`; continue; }
+      if (!checks.ok && !checks.needsPerson) { const stop = failed(i, `Project checks failed (fix them; follow the repository's lint/format rules):\n${checks.output}`, { before, summary }); if (stop) return stop; continue; }
       if (!testCmd) {
         const u = ctx.task.data.testsUnavailable;
-        ctx.save({ implementation: r.data, tests: { ran: false, ...(u ? { unavailable: u.reason } : {}) }, checks: checks.ran });
-        return { status: "ok", note: u ? `not tested on this computer: ${u.reason}` : "no test command" };
+        const ci = await earlyCi(i);
+        if (ci) { const stop = failed(i, ci, { before, summary }); if (stop) return stop; continue; }
+        return done({ implementation: r.data, tests: { ran: false, ...(u ? { unavailable: u.reason } : {}) }, checks: checks.ran }, u ? `not tested on this computer: ${u.reason}` : "no test command");
       }
       const t = await runTests(ctx, testCmd, wt);
-      if (t.code === 0) { ctx.save({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, scope: t.scope, where: t.where }, checks: checks.ran }); return { status: "ok", note: `tests passed (attempt ${i}, ${t.scope})` }; }
-      // The test command itself could not run here (missing Python, database or Docker…): that says nothing about the code.
-      const env = t.envError ? `no safe test database – ${t.envError}` : environmentFailure(t.output);
-      if (env && ctx.settings.workflow.untestedWork !== "pause") {
-        markUntested(ctx, `the test command could not run here (${env})`, await environmentReport(ctx, true));
-        ctx.save({ implementation: r.data, tests: { ran: false, unavailable: ctx.task.data.testsUnavailable.reason }, checks: checks.ran });
-        return { status: "ok", note: `not tested on this computer: ${env}` };
+      let green: { flaky?: boolean; where?: string; scope?: string } | undefined = t.code === 0 ? { scope: t.scope, where: t.where } : undefined;
+      if (!green) {
+        // The test command itself could not run here (missing Python, database or Docker…): that says nothing about the code.
+        const env = t.envError ? `no safe test database – ${t.envError}` : environmentFailure(t.output);
+        if (env && ctx.settings.workflow.untestedWork !== "pause") {
+          markUntested(ctx, `the test command could not run here (${env})`, await environmentReport(ctx, true));
+          return done({ implementation: r.data, tests: { ran: false, unavailable: ctx.task.data.testsUnavailable.reason }, checks: checks.ran }, `not tested on this computer: ${env}`);
+        }
+        // flaky check: re-run once before spending another AI round – only the test files that failed (19 Nov: re-running
+        // all 14 files cost another 20 minutes); everything when the failures can't be read from the output
+        const again = await runTests(ctx, testCmd, wt, failedTestFiles(t.output, t.code, wt));
+        if (again.code === 0) green = { flaky: true, where: again.where };
       }
-      // flaky check: re-run once before spending another AI round – only the test files that failed (19 Nov: re-running
-      // all 14 files cost another 20 minutes); everything when the failures can't be read from the output
-      const again = await runTests(ctx, testCmd, wt, failedTestFiles(t.output, t.code, wt));
-      if (again.code === 0) { ctx.save({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, flaky: true, where: again.where }, checks: checks.ran }); return { status: "ok", note: "tests passed on re-run (flaky)" }; }
+      if (green) {
+        // B3: before the step is done, the latest base and the full CI once – lint / E2E problems surface here, not at
+        // the final check
+        const ci = await earlyCi(i);
+        if (ci) { const stop = failed(i, ci, { before, summary }); if (stop) return stop; continue; }
+        return green.flaky
+          ? done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, flaky: true, where: green.where }, checks: checks.ran }, "tests passed on re-run (flaky)")
+          : done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, scope: green.scope, where: green.where }, checks: checks.ran }, `tests passed (attempt ${i}, ${green.scope})`);
+      }
       // only the failures with file:line (about 1.5 KB) when the output is recognised; else the failing section
       const c = compactOutput(t.output, t.code);
-      lastFailure = c.failures.length ? c.text : truncate(failingSection(t.output), 4000);
+      const stop = failed(i, c.failures.length ? c.text : truncate(failingSection(t.output), 4000), { before, summary });
+      if (stop) return stop;
     }
-    ctx.save({ tests: { ran: true, passed: false, lastFailure: truncate(lastFailure, 3000) } });
-    // E13: the agent is stuck after its round limit – one message with what failed, what it tried and the options
-    const failed = failureSummary(lastFailure || "tests or project checks");
-    return stuckResult(ctx, { step: "implement", failed, tried: `${loops} attempts to make the tests and checks pass` });
+    return giveUp(`${loops} attempts to make the tests and checks pass`);
   },
 
   async reviews(ctx) {
@@ -1631,7 +1817,8 @@ export const STEPS: Record<string, StepFn> = {
       if (round === rounds) break;
       const issues = failing.flatMap((k) => results[k].issues.map((x: any) => ({ reviewer: k, ...x })));
       await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## Fix these review findings (keep the change minimal)\n${json(issues)}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
-        { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCommandOf(ctx), extraAgentCommands(ctx.project)), maxTurns: 60 });
+        // 21 Nov (B1): 60 turns ran out on real tickets; out of turns keeps what it fixed (committed below) instead of crashing the step
+        { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCommandOf(ctx), extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true });
       if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) { commitWithConvention(ctx, wt, "address review findings"); fixed = true; }
       pending = failing;
     }
@@ -1657,20 +1844,15 @@ export const STEPS: Record<string, StepFn> = {
   async prepublish(ctx) {
     { const missing = needWorkspace(ctx); if (missing) return missing; }
     const wt = ctx.task.worktree!;
-    const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
-    const latest = G.resolveBase(ctx.project.local.path, baseBranch);
-    if (latest.sha !== ctx.task.data.baseSha) {
-      if (!G.rebaseOnto(wt, latest.ref)) {
-        // E8: nothing is pushed yet – bring the latest base in and let the coding agent resolve a SMALL conflict; the
-        // checks and tests below run again on the result. A bigger one still stops and tells you.
-        const resolved = await resolveBaseConflict(ctx, wt, latest.ref, baseBranch);
-        if (resolved !== true) return { status: "pause", reason: `Conflicts with the latest ${baseBranch}${resolved ? ` (${resolved})` : ""}. Resolve in ${wt} and say "resume ${ctx.task.source_ref}".` };
-      }
-      ctx.save({ baseSha: latest.sha });
-    }
+    // the latest base in (a small conflict resolved by the coding agent – shared with the early CI run, B3)
+    const based = await bringInLatestBase(ctx, wt);
+    if (!based.ok) return { status: "pause", reason: `Conflicts with the latest ${based.baseBranch}${based.why ? ` (${based.why})` : ""}. Resolve in ${wt} and say "resume ${ctx.task.source_ref}".` };
+    // 21 Nov (B1): a re-run after a restart on the same code and the same base does not redo the clean-up passes below
+    const prep = ctx.task.data.prepublishPrep;
+    const reuse = !based.moved && !!prep && prep.head === G.headSha(wt) && prep.base === ctx.task.data.baseSha;
     // your area rules (B20): a changed file they keep out is put back as it was before this work, and listed
-    const outOfScope = scopeViolations(G.changedFiles(wt, ctx.task.data.baseSha), scopeRules(ctx.task.id));
-    if (outOfScope.length) {
+    const outOfScope: ReturnType<typeof scopeViolations> = reuse ? (prep.outOfScope ?? []) : scopeViolations(G.changedFiles(wt, ctx.task.data.baseSha), scopeRules(ctx.task.id));
+    if (!reuse && outOfScope.length) {
       for (const v of outOfScope) {
         const existed = G.git(wt, ["ls-tree", "--name-only", ctx.task.data.baseSha, "--", v.file], { allowFail: true }).trim() !== "";
         if (existed) G.git(wt, ["checkout", ctx.task.data.baseSha, "--", v.file], { allowFail: true });
@@ -1682,8 +1864,8 @@ export const STEPS: Record<string, StepFn> = {
     }
     // R-STD: scratch / debug scripts, logs, local .env files, coverage output and tests outside the team's test layout
     // never go into the PR – taken out of the change (the work itself stays) and listed in the result
-    const stray = strayFiles(ctx, wt);
-    if (stray.length) {
+    const stray: ReturnType<typeof strayFiles> = reuse ? (prep.stray ?? []) : strayFiles(ctx, wt);
+    if (!reuse && stray.length) {
       for (const f of stray) G.git(wt, ["rm", "-q", "-f", "--cached", "--", f.file], { allowFail: true });
       if (G.git(wt, ["diff", "--cached", "--name-only"], { allowFail: true }).trim()) {
         const key = jiraKey(ctx.task) || "";
@@ -1705,6 +1887,7 @@ export const STEPS: Record<string, StepFn> = {
       ].join("\n\n"), { cwd: wt, allow: ["Read", "Edit", "Grep", "Glob"], maxTurns: 15, tier: "small" } as any).catch(() => undefined);
       if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) commitWithConvention(ctx, wt, "add doc comments to new public functions", "docs");
     }
+    if (!reuse) ctx.save({ prepublishPrep: { head: G.headSha(wt), base: ctx.task.data.baseSha, outOfScope, stray, at: new Date().toISOString() } });
     const diff = G.diffAgainst(wt, ctx.task.data.baseSha);
     const marks = attributionInDiff(diff);
     if (marks.length) return { status: "fail", reason: `Hard rule: the change mentions Claude/AI authorship – ${marks.slice(0, 5).map((m) => `${m.file}: "${m.line}"`).join("; ")}` };

@@ -131,7 +131,16 @@ async function main(): Promise<void> {
   const teamsTimer = setInterval(() => { void runTimed("Teams inbox", () => pollTeamsCommands()).catch(() => {}); }, 10_000);
   void loop();
 
+  // 21 Nov (B1): a signal first lets the running steps finish (nothing new starts, up to 10 minutes); a second signal
+  // stops at once
+  let stopping = false;
   const shutdown = (sig: string) => {
+    if (stopping) { logger.info("aiw-agentd stopping now", { sig }); stopNow(sig); return; }
+    stopping = true;
+    logger.info("aiw-agentd draining before it stops", { sig });
+    void import("../kernel/drain.js").then((D) => D.drain()).catch(() => undefined).finally(() => stopNow(sig));
+  };
+  const stopNow = (sig: string) => {
     logger.info("aiw-agentd stopping", { sig });
     clearInterval(timer);
     clearInterval(teamsTimer);

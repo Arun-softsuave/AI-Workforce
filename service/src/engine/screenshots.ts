@@ -10,7 +10,7 @@ import { untrusted } from "../agents/runner.js";
 import { shareInTeams } from "../notify/files.js";
 import { jiraKey, getTask, partsOf, mergeData, listTasks, type Task } from "./tasks.js";
 import { logger } from "../core/log.js";
-import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS } from "./localStack.js";
+import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS, withBrowserLock } from "./localStack.js";
 import { notify } from "../notify/router.js";
 import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
@@ -308,7 +308,8 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
       // a fresh sign-in for every browser run – no refresh token is ever used twice (20 Nov: 401 on every call)
       if (round > 1) await live?.renew?.();
       const logFrom = live?.log?.().length ?? 0;
-      const run = await G.runCommand(CAPTURE_COMMAND, shots, 12 * 60_000, live?.env ?? {});
+      // 21 Nov (B6): one browser run at a time on this computer
+      const run = await withBrowserLock(() => G.runCommand(CAPTURE_COMMAND, shots, 12 * 60_000, live?.env ?? {}));
       const got = listPngs();
       const all = live?.log?.() ?? "";
       const backend = backendErrors(all.length >= logFrom ? all.slice(logFrom) : all.slice(-20_000));   // the kept log may have been trimmed

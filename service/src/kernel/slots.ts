@@ -11,7 +11,7 @@ import { tokensToday } from "../engine/budget.js";
  *  - cap: limits.maxParallel (8 by default; "use 4 slots" in Teams changes it)
  *  - budget: the projects' daily token budgets – ¾ used → half the cap; 90 % used → 1
  *  - rate limit: a model 429 / overload in the last 10 minutes → half the cap
- *  - this computer: about one slot per 0.4 GB of free memory and per CPU core, never fewer than 2
+ *  - this computer: about one slot per 0.4 GB of free memory and per CPU core, never fewer than 2 (1 when memory is low)
  *
  * Jobs that call no model (git and GitHub only: rebase checks, close-out, the CI watch) never use a slot.
  */
@@ -49,7 +49,10 @@ export function slotPlan(settings: Settings, now = Date.now(), machine = { freeG
   } catch { /* no projects yet */ }
   const last = Number(getMeta(RATE_KEY) ?? 0);
   const rate = last && now - last < RATE_WINDOW_MS ? Math.max(1, Math.ceil(cap / 2)) : cap;
-  const fromMachine = Math.max(2, Math.min(Math.floor(machine.freeGb / 0.4), machine.cpus));   // ~0.4 GB per agent process
+  // ~0.4 GB per agent process; at least 2 – but only 1 when memory is low (21 Nov, B6: ~2 GB free and two builds at once
+  // made both crawl)
+  const lowMemory = machine.freeGb < (Number(settings?.limits?.minFreeGbForHeavy) || 2.5);
+  const fromMachine = Math.max(lowMemory ? 1 : 2, Math.min(Math.floor(machine.freeGb / 0.4), machine.cpus));
   const slots = Math.max(1, Math.min(cap, budget, rate, fromMachine));
   let limitedBy: string | undefined;
   if (slots < cap) {

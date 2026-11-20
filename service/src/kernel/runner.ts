@@ -13,13 +13,13 @@
 import { loadSettings, updateSettings, getProject, type Settings } from "../core/config.js";
 import { db, audit, getMeta, setMeta } from "../core/db.js";
 import { logger } from "../core/log.js";
-import { nowIso, sha256, truncate, backoff } from "../core/util.js";
+import { nowIso, sha256, truncate } from "../core/util.js";
 import { normaliseQuestions } from "../core/questions.js";
 import { getRunner, type Runner, type AgentRequest, type AgentResult } from "../agents/runner.js";
 import { STEPS, BudgetPause, type StepResult, type StepCtx } from "../engine/steps.js";
 import { getTask, transition, mergeData, updateTask, startStep, canTransition, type Task, type State } from "../engine/tasks.js";
 import {
-  buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk,
+  buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk, crashRetryDelayMs,
 } from "../engine/stepRun.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { clearActivity, progressFrom } from "../live/activity.js";
@@ -31,6 +31,7 @@ import { getRecipe, advance, firstStepIndex } from "./recipes.js";
 import { enqueue, getJob, startJob, onJobEnd, activeJob, clearMailbox, createJob, queuedJobs, rowToJob } from "./mailbox.js";
 import { pickRunnable, limitsFrom } from "./scheduler.js";
 import { linkParts, migrateToKernel, repairIgnoredPrEvents } from "./migrate.js";
+import { isDraining, registerRunningCounter } from "./drain.js";
 import type { Item, Job, Recipe, StepOutcome, ApplyStepResult, RecoverJobs, ResumeJob, RunJob } from "./types.js";
 
 /** Steps a recipe names that STEPS does not have yet ([] = it can run). */
@@ -69,6 +70,7 @@ const ENDED: State[] = ["DONE", "CANCELLED", "MERGED"];
 /** Jobs running in this process (a restart forgets them: recoverJobs puts them back in the queue). */
 const live = new Set<string>();
 export const liveJobs = (): string[] => [...live];
+registerRunningCounter(() => live.size);
 export const isJobLive = (id: string) => live.has(id);
 /** Is a job of this item running in this process? */
 export function itemRunning(itemId: string): boolean {
@@ -347,6 +349,9 @@ async function runLoop(start: Job): Promise<Job> {
       item = getItem(item.id)!;
     }
 
+    // 21 Nov (B5): one step row per distinct wait – a "later" with the same reason as the last one (polling) adds none
+    // (measured: ~80 "waiting for X – it is changing the same files" rows for one ticket)
+    if (result.status === "later" && job.data?.laterReason === result.reason) dropStepRow(sid);
     const outcome = applyStepResult({ ...job, step_index: idx }, item, recipe, result);
     if (outcome.next === "continue") {
       const adv = advance(recipe, idx, job, item);
@@ -356,10 +361,17 @@ async function runLoop(start: Job): Promise<Job> {
         if (item.data.errorCount) mergeData(item.id, { errorCount: 0 });
       }
       patchJob(job.id, { step_index: outcome.stepIndex, attempts: 0 });
+      // 21 Nov (B1): the service is stopping – no new step starts; the job waits in the queue at its next step
+      if (isDraining()) return patchJob(job.id, { state: "queued", activity: "waiting for the service restart", activity_at: nowIso() });
       continue;
     }
     return applyOutcome(job, item, owned, owned && item.state !== "PR_OPEN", spec.name, idx, result, outcome);
   }
+}
+
+/** Remove a step row that only repeated the previous one (a poll with an unchanged reason). Never throws. */
+function dropStepRow(sid: number): void {
+  try { db().prepare("DELETE FROM steps WHERE id=?").run(sid); } catch { /* display only */ }
 }
 
 function keepJobWorkspace(job: Job, owned: boolean, before: Task, ctx: StepCtx): void {
@@ -399,7 +411,7 @@ async function onStepError(job: Job, item: Item, owned: boolean, step: string, e
   }
   const n = job.attempts + 1;
   if (n < 3) {
-    return patchJob(job.id, { state: "queued", attempts: n, error: truncate(`${step}: ${e.message}`, 2000), data: { ...job.data, retryAt: new Date(Date.now() + backoff(n + 4)).toISOString() } });
+    return patchJob(job.id, { state: "queued", attempts: n, error: truncate(`${step}: ${e.message}`, 2000), data: { ...job.data, retryAt: new Date(Date.now() + crashRetryDelayMs(n)).toISOString() } });
   }
   return endFailed(job, item, owned, `Stopped after repeated errors in ${step}: ${truncate(e.message, 500)}`);
 }
@@ -423,7 +435,8 @@ async function applyOutcome(job: Job, item: Item, owned: boolean, drives: boolea
     case "later":
       // back in the queue at the same step; the scheduler starts it again after retryAt (the reason is shown)
       if (drives) mergeData(item.id, { waitingFor: result.reason });
-      return patchJob(job.id, { state: "queued", activity: truncate(result.reason, 200), activity_at: nowIso(), data: { ...getJob(job.id)!.data, retryAt: result.retryAt, laterReason: result.reason } });
+      // waitsOn: the item it waits for – that item's next move wakes it at once (engine/wake.ts), retryAt is the fallback
+      return patchJob(job.id, { state: "queued", activity: truncate(result.reason, 200), activity_at: nowIso(), data: { ...getJob(job.id)!.data, retryAt: result.retryAt, laterReason: result.reason, waitsOnItem: result.waitsOn ?? null } });
     case "need_info": {
       const qs = normaliseQuestions(result.questions, 4);
       if (drives && item.kind === "part") {
@@ -563,6 +576,7 @@ export async function kernelTick(opts: KernelTickOpts = {}): Promise<void> {
   sweepJobs();
   requeuePausedJobs();
   ensureJobs(opts.eligible);
+  if (isDraining()) return;                         // 21 Nov (B1): stopping – nothing new starts
   const d = pickRunnable(limitsFrom(settings), []);
   // L1: why each queued job waits, kept on the job (status, the dashboard's queue)
   try { const up = db().prepare("UPDATE jobs SET activity=? WHERE id=? AND state='queued'"); for (const w of d.waiting) up.run(w.reason.slice(0, 200), w.jobId); } catch { /* display only */ }

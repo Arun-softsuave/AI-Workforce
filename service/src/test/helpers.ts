@@ -14,6 +14,7 @@ process.env.AIW_NO_TOOL_INSTALL = "1";                     // tests never downlo
 process.env.AIW_NO_DOCKER = "1";                           // tests never start Docker
 process.env.AIW_NO_CLOUD_CHECK = "1";                      // tests never call a cloud's identity check (a fetch is injected where tested)
 process.env.AIW_FAST_RETRY = "1";                          // sign-in retries wait milliseconds, not minutes
+process.env.AIW_FREE_MEM_GB ??= "64";                      // the scheduler's memory hold does not depend on this computer (B6)
 process.env.AIW_PLAYBOOKS = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..", "playbooks");
 
 export const testHome = home;

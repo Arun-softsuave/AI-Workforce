@@ -1,7 +1,7 @@
 import { requiredDecisionChannel, type ProjectConfig, type Settings } from "../core/config.js";
 import type { Question } from "../core/questions.js";
 import { logger } from "../core/log.js";
-import { truncate, backoff } from "../core/util.js";
+import { truncate } from "../core/util.js";
 import type { Runner } from "../agents/runner.js";
 import { makeAgentCaller, type StepCtx, type StepResult, type WaitsFor } from "./steps.js";
 import { getTask, transition, mergeData, updateTask, addUsage, endStep, type Task } from "./tasks.js";
@@ -147,12 +147,18 @@ export function noteConnectorError(e: any): void {
   void import("../intake/health.js").then((H) => H.reportConnectorError(p, e)).catch(() => {});
 }
 
+/**
+ * How long a crashed step waits before its re-run: 2 minutes, then 5 (21 Nov, B2: the old ≤30 s back-off re-ran a
+ * whole build at once into the same outage). At most 2 re-runs; then the item pauses.
+ */
+export const crashRetryDelayMs = (n: number): number => (n <= 1 ? 2 : 5) * 60_000 + Math.floor(Math.random() * 1000);
+
 /** Transient errors (API outage, network) retry with back-off; after 3 attempts the task pauses for a human. */
 export async function retryOrFail(task: Task, reason: string): Promise<Task> {
   const n = (task.data.errorCount ?? 0) + 1;
   logger.warn("step error", { task: task.id, attempt: n, reason });
   if (n < 3) {
-    mergeData(task.id, { errorCount: n, retryAt: new Date(Date.now() + backoff(n + 4)).toISOString(), lastError: reason });
+    mergeData(task.id, { errorCount: n, retryAt: new Date(Date.now() + crashRetryDelayMs(n)).toISOString(), lastError: reason });
     return transition(task.id, "QUEUED", `retry ${n} after error`);
   }
   mergeData(task.id, { errorCount: 0, stuck: { step: reason.split(":")[0], failed: truncate(reason, 200), tried: "3 attempts with back-off", at: new Date().toISOString() } });

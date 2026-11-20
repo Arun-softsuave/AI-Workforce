@@ -50,7 +50,9 @@ test("dynamic slots: cap from settings, halved after a rate limit, lowered by a 
   const small = slotPlan(S(), Date.now(), { freeGb: 1.3, cpus: 12 });
   assert.equal(small.slots, 3);
   assert.match(small.limitedBy!, /this computer \(1\.3 GB free memory/);
-  assert.equal(slotPlan(S(), Date.now(), { freeGb: 0.1, cpus: 1 }).slots, 2, "never fewer than 2 because of the computer");
+  assert.equal(slotPlan(S(), Date.now(), { freeGb: 3, cpus: 1 }).slots, 2, "never fewer than 2 because of the computer");
+  // 21 Nov (B6): when memory is low (below limits.minFreeGbForHeavy) one slot is the floor
+  assert.equal(slotPlan(S(), Date.now(), { freeGb: 0.1, cpus: 1 }).slots, 1, "1 when memory is low");
 });
 
 test("git-only jobs (rebase, close-out) never take a slot", () => {

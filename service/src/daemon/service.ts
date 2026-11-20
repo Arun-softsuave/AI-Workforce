@@ -64,9 +64,20 @@ export async function startService(): Promise<{ started: boolean; pid?: number; 
   return { started: false, message: `service did not answer within 10 s – see ${path.join(paths.logs(), "aiw-agentd.log")}` };
 }
 
-export async function stopService(): Promise<string> {
+/**
+ * Stop the service. 21 Nov (B1): it first DRAINS (POST /api/drain): nothing new starts and the steps that are running
+ * finish (up to `drainMs`, default 10 minutes) – a restart no longer throws away a build that ran for two hours.
+ * `now: true` skips the wait (aiw service stop --now).
+ */
+export async function stopService(opts: { now?: boolean; drainMs?: number } = {}): Promise<string> {
   const rt = readRuntime();
   if (!rt || !pidAlive(rt.pid)) { clearRuntime(); return "not running"; }
+  let drained = "";
+  if (!opts.now) {
+    const ms = opts.drainMs ?? 10 * 60_000;
+    const d = await api<{ idle: boolean; running: number; waitedMs: number }>("POST", "/api/drain", { timeoutMs: ms }, ms + 30_000).catch(() => undefined);
+    drained = !d ? " (could not ask it to finish its steps first)" : d.idle ? (d.waitedMs > 1000 ? ` after the running steps finished (${Math.round(d.waitedMs / 1000)} s)` : "") : ` – ${d.running} step${d.running === 1 ? "" : "s"} still running after ${Math.round(ms / 60_000)} min were stopped and resume after the start`;
+  }
   // Windows has no SIGTERM: process.kill ends the service at once, its shutdown never runs and the agents it started
   // (claude.exe → bash → pytest) lived on as orphans (19 Nov). taskkill /T stops the service with everything it started.
   if (process.platform === "win32") { try { execFileSync("taskkill", ["/PID", String(rt.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ } }
@@ -78,5 +89,12 @@ export async function stopService(): Promise<string> {
   }
   clearRuntime();
   try { fs.rmSync(paths.lock()); } catch { /* ignore */ }
-  return "stopped";
+  return `stopped${drained}`;
+}
+
+/** Stop (draining first unless `now`) and start again. */
+export async function restartService(opts: { now?: boolean; drainMs?: number } = {}): Promise<string> {
+  const stopped = await stopService(opts);
+  const r = await startService();
+  return `${stopped}; ${r.message}`;
 }

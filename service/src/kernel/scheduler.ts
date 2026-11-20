@@ -18,9 +18,11 @@
  *  6. area lock: another item's build job with overlapping areas is running or starts in this pass
  *                                                          → "waiting for KAN-52 (same area)"
  *  7. at most `buildsPerRepo` build jobs per repository     → "repo limit (2 builds in nue-backend)"
+ *  7b. free memory below limits.minFreeGbForHeavy and a build already running → "low memory (…)"
  *  8. at most `slots` running jobs in total                 → "all slots busy (5 of 5)"
  * Order of start: job priority, item priority (lower = more urgent), item due date (none last), then age.
  */
+import os from "node:os";
 import { slotPlan, LIGHT_JOBS } from "./slots.js";
 import { db, getMeta } from "../core/db.js";
 import { safeJson } from "../core/util.js";
@@ -59,13 +61,20 @@ export interface SchedulerSnapshot {
   down?: Map<HealthProvider, HealthRow>;
   /** Items whose budget is used up while settings.workflow.stopForBudget is on: item id → plain reason. */
   overBudget?: Record<string, string>;
+  /** Free memory of this computer in GB (21 Nov, B6); none = not checked. */
+  freeGb?: number;
   now?: Date;
 }
+
+/** Free memory in GB – replaceable for tests (setFreeMemProbe, or AIW_FREE_MEM_GB for a whole test run). */
+const osFreeGb = (): number => (process.env.AIW_FREE_MEM_GB ? Number(process.env.AIW_FREE_MEM_GB) : os.freemem() / 2 ** 30);
+let freeMemProbe = osFreeGb;
+export function setFreeMemProbe(fn?: () => number): void { freeMemProbe = fn ?? osFreeGb; }
 
 /** Why a job waits (finer than the contract's HoldReason). */
 export type WaitCode =
   | "paused" | "blocked" | "budget" | "taken_over" | "needs_start" | "needs_answer" | "item_paused" | "item_closed" | "retry_later"
-  | "item_busy" | "depends_on" | "area_lock" | "repo_busy" | "slots";
+  | "item_busy" | "depends_on" | "area_lock" | "repo_busy" | "memory" | "slots";
 
 export interface WaitingJob { jobId: string; itemId: string; code: WaitCode; reason: string }
 
@@ -81,7 +90,7 @@ export interface Decision {
 const HOLD: Record<WaitCode, HoldReason> = {
   paused: "paused", blocked: "connector", budget: "budget", taken_over: "paused", needs_start: "paused", needs_answer: "paused", item_paused: "paused",
   item_closed: "paused", retry_later: "retry_later", item_busy: "slots", depends_on: "depends_on",
-  area_lock: "area_lock", repo_busy: "repo_busy", slots: "slots",
+  area_lock: "area_lock", repo_busy: "repo_busy", memory: "slots", slots: "slots",
 };
 
 /** Item states whose dependants may start (a depends_on edge is met). */
@@ -211,6 +220,13 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
     if (build) {
       const inRepo = building.filter((b) => items[b.item_id]?.project_id === it.project_id).length;
       if (inRepo >= limits.buildsPerRepo) { hold(job, "repo_busy", `repo limit (${limits.buildsPerRepo} build${limits.buildsPerRepo === 1 ? "" : "s"} in ${it.project_id})`); continue; }
+      // 7b. memory (21 Nov, B6): builds, tests and browsers need memory – while it is low no FURTHER build starts. One
+      // build may always run, so a computer that is low on memory for other reasons still gets its work done.
+      const min = limits.minFreeGbForHeavy ?? 0;
+      if (min > 0 && snap.freeGb !== undefined && snap.freeGb < min && building.length > 0) {
+        hold(job, "memory", `low memory (${snap.freeGb.toFixed(1)} GB free, a build needs ${min} GB) – starts when another build ends`);
+        continue;
+      }
     }
 
     // 8. slots
@@ -269,7 +285,9 @@ export function loadSnapshot(now: Date = new Date()): SchedulerSnapshot {
   }
   let down: SchedulerSnapshot["down"];
   try { down = unavailableConnectors(); } catch { down = undefined; }       // connector_health missing: nothing is down
-  return { queued, active, items, edges, paused: pausedNow(now), now, down, overBudget: overBudgetOf(queued, items) };
+  let freeGb: number | undefined;
+  try { freeGb = freeMemProbe(); } catch { freeGb = undefined; }
+  return { queued, active, items, edges, paused: pausedNow(now), now, down, overBudget: overBudgetOf(queued, items), freeGb };
 }
 
 /** Items whose queued job may not start because a budget is used up (stopForBudget on). One cheap check per item. */
@@ -309,4 +327,5 @@ export const limitsFrom: LimitsFrom = (settings: Settings) => ({
   // dynamic: the cap (limits.maxParallel) lowered by budget, rate limits and this computer (kernel/slots.ts)
   slots: slotPlan(settings).slots,
   buildsPerRepo: Math.max(1, Number(settings?.limits?.maxPerProject) || DEFAULT_LIMITS.buildsPerRepo),
+  minFreeGbForHeavy: Number(settings?.limits?.minFreeGbForHeavy ?? 2.5) || 0,
 });
