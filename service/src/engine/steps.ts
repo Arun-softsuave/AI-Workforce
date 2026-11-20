@@ -11,6 +11,7 @@ import { AGENTS, effortFor, type Effort } from "../agents/catalog.js";
 import { compact as compactOutput, failingTestIds, type CompactProfile } from "../agents/tools/compact.js";
 import { buildContextPack, proposeFacts, recordTaskMemory, refreshProject } from "../brain/brain.js";
 import { syncHandbookInto } from "../brain/handbook.js";
+import { lessonsBlock, lessonsFromConflict, lessonsFromEnvironment, lessonsFromFlaky, lessonsFromIntegration, noteReviewFindings, verifyLessons } from "../brain/lessons.js";
 import { loadCodeMap } from "../brain/codemap.js";
 import * as G from "../git/git.js";
 import { scanDiff } from "../git/secretScan.js";
@@ -303,6 +304,12 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
  * re-running only those. Undefined (= re-run everything) when the output can't be read, or a failure has no test file
  * (a collection error, a crash): then only the full set says whether it was flaky.
  */
+/** 21 Nov (lessons): the test files that failed once and passed on the re-run are remembered in the Brain (by name). */
+function noteFlaky(ctx: StepCtx, files: string[] | undefined): void {
+  if (!files?.length) return;
+  try { lessonsFromFlaky(ctx.project, { files, source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* never breaks the run */ }
+}
+
 export function failedTestFiles(output: string, code: number, wt: string): string[] | undefined {
   let c: ReturnType<typeof compactOutput>;
   try { c = compactOutput(output, code); } catch { return undefined; }
@@ -393,7 +400,11 @@ async function environmentGate(ctx: StepCtx): Promise<StepResult | undefined> {
   if (ctx.settings.workflow.untestedWork !== "pause") return undefined;
   const report = await environmentReport(ctx);
   if (!report) {
-    if (ctx.task.data.blocked?.reason === "environment") ctx.save({ blocked: null });
+    if (ctx.task.data.blocked?.reason === "environment") {
+      // 21 Nov (lessons): the setup that was missing is in place now – what was learned about it is proven
+      try { verifyLessons(ctx.project, { source: ctx.task.source_ref ?? ctx.task.id, kinds: ["environment"] }); } catch { /* best effort */ }
+      ctx.save({ blocked: null });
+    }
     return undefined;
   }
   ctx.save({ blocked: { reason: "environment", report, at: new Date().toISOString() } });
@@ -407,6 +418,8 @@ async function environmentReport(ctx: StepCtx, force = false): Promise<string | 
   try {
     const { checkEnvironment, envReport } = await import("./envDoctor.js");
     const env = await checkEnvironment(repo, { project: ctx.project, force });
+    // 21 Nov (lessons): what this repository's tests need on the computer, remembered in its Brain
+    if (!env.ok) { try { lessonsFromEnvironment(ctx.project, { checks: env.checks.filter((c) => !c.ok && !c.warn), source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* best effort */ } }
     return env.ok ? undefined : envReport(env);
   } catch (e: any) {
     logger.warn("environment check failed", { project: ctx.project.id, error: e.message });
@@ -530,6 +543,8 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   const names = G.git(wt, ["diff", "--name-only", "--diff-filter=U"], { allowFail: true }).split("\n").map((s) => s.trim()).filter(Boolean);
   const abort = (why: string) => { G.git(wt, ["merge", "--abort"], { allowFail: true }); return why; };
   if (!names.length) return abort(/hook|Failed/i.test(error) ? "the git hook refused the merge commit" : "git refused the merge");
+  // 21 Nov (lessons): which files conflict with the base (resolved or not) – the seen count in the Brain says how often
+  try { lessonsFromConflict(ctx.project, { files: names, base: baseBranch, source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* never breaks the merge */ }
   const files = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary */ } return { path: p, ...conflictStats(t) }; });
   const simple = isSimpleConflict(files);
   if (!simple) {
@@ -981,8 +996,9 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       const env = t.envError ? `no test database: ${t.envError}` : t.code !== 0 ? environmentFailure(t.output) : undefined;
       if (env) untested = env;
       else if (t.code !== 0) {
-        const again = await runTests(ctx, testCmd, wt, failedTestFiles(t.output, t.code, wt));
-        if (again.code === 0) flaky = true;
+        const rerun = failedTestFiles(t.output, t.code, wt);
+        const again = await runTests(ctx, testCmd, wt, rerun);
+        if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); }
         else {
           const c = compactOutput(again.output, again.code);
           failure = `Tests fail:\n${c.failures.length ? c.text : truncate(failingSection(again.output), 4000)}`;
@@ -1832,8 +1848,9 @@ export const STEPS: Record<string, StepFn> = {
         }
         // flaky check: re-run once before spending another AI round – only the test files that failed (19 Nov: re-running
         // all 14 files cost another 20 minutes); everything when the failures can't be read from the output
-        const again = await runTests(ctx, testCmd, wt, failedTestFiles(t.output, t.code, wt));
-        if (again.code === 0) green = { flaky: true, where: again.where };
+        const rerun = failedTestFiles(t.output, t.code, wt);
+        const again = await runTests(ctx, testCmd, wt, rerun);
+        if (again.code === 0) { green = { flaky: true, where: again.where }; noteFlaky(ctx, rerun); }
       }
       if (green) {
         // B3: before the step is done, the latest base and the full CI once – lint / E2E problems surface here, not at
@@ -1880,12 +1897,16 @@ export const STEPS: Record<string, StepFn> = {
       ? `\n\n## The tests could NOT be run on this computer (${ctx.task.data.testsUnavailable.reason})\nNobody has executed this change. Check extra carefully, by reading, that the code and the new tests are correct (imports, names, types, edge cases); report anything that would fail at run time as a major issue.`
       : "";
     const contract = `${leadTask?.data.contract ? `\n\n## Contract with the other repositories (this repository's side must match it)\n${contractText(leadTask.data.contract)}` : ""}${untested}`;
+    // 21 Nov (lessons): the reviewers see what earlier work in this repository taught (they do not get the context pack)
+    const lessons = lessonsBlock(ctx.project);
     for (let round = 0; round <= rounds; round++) {
       const diff = truncate(G.diffAgainst(wt, ctx.task.data.baseSha), 30_000);
       const doc = designDocFor(ctx.task, "reviews");
       const out = await Promise.all(pending.map((k) => ctx.agent(`reviewer:${k}`,
-        `${focus[k] ?? ""}\n\n${rulesBlock(ctx.project, 3000)}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}`)));
+        `${focus[k] ?? ""}\n\n${rulesBlock(ctx.project, 3000)}${lessons ? `\n\n${lessons}` : ""}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}`)));
       pending.forEach((k, i) => (results[k] = out[i].data));
+      // 21 Nov (lessons): the first round's findings are counted per repository; one that comes back on a 2nd ticket becomes a lesson
+      if (round === 0) { try { noteReviewFindings(ctx.project, ctx.task.source_ref ?? ctx.task.id, Object.fromEntries(pending.map((k) => [k, results[k] ?? {}]))); } catch { /* best effort */ } }
       const asked = normaliseQuestions(pending.flatMap((k) => results[k].questions ?? []), 3);
       if (asked.length && clarifyRoundsLeft(ctx.task, ctx.settings) > 0) {
         ctx.save({ reviews: results });
@@ -2399,7 +2420,11 @@ export const STEPS: Record<string, StepFn> = {
     const blocking = (r.data.issues ?? []).filter((x: any) => x.severity !== "minor");
     const failingTests = parts.filter((p) => p.data.tests?.ran && !p.data.tests.passed);
     const rounds = ctx.task.data.integrationRounds ?? 0;
+    // 21 Nov (lessons): each concrete mismatch is remembered in the repositories' Brain; passing after a fix round proves them
+    const lessonRef = ctx.task.source_ref ?? ctx.task.id;
+    if (blocking.length) { try { lessonsFromIntegration(ids, blocking, lessonRef); } catch { /* a lesson never breaks the step */ } }
     if (!blocking.length && !failingTests.length) {
+      if (rounds > 0) { try { for (const id of ids) verifyLessons(id, { source: lessonRef, kinds: ["integration"] }); } catch { /* best effort */ } }
       ctx.save({ integration: { ...r.data, pass: true, rounds } });
       return { status: "ok", note: "the repositories fit together" };
     }

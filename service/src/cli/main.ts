@@ -473,6 +473,20 @@ export async function main(argv: string[]): Promise<number> {
       return 1;
     }
 
+    // 21 Nov: the lessons the plugin learned in a repository (brain/lessons.ts) – read from the project's Handbook
+    case "lessons": {
+      const p = sub ? getProject(sub) : undefined;
+      if (!p) { out(sub ? `No project ${sub}` : "Usage: aiw lessons <project> [--all]", json); return 1; }
+      const { listLessons } = await import("../brain/lessons.js");
+      const all = listLessons(p, { all: !!a.all });
+      const shown = a.all ? all : all.slice(0, 30);
+      if (json) { out(shown, true); return 0; }
+      if (!all.length) { out(`No lessons yet for ${p.id} – they are added as tickets are worked.`, false); return 0; }
+      out([`Lessons for ${p.id} (${all.length}${a.all ? "" : `, showing ${shown.length} – --all for every one`}):`,
+        ...shown.map((l) => `- [${l.status}] seen ${l.seen}× · last ${l.last} · ${l.kind}\n  ${l.text}${l.evidence ? `\n  evidence: ${l.evidence}` : ""}`)].join("\n"), false);
+      return 0;
+    }
+
     // ------------------------------------------------------------ daily use
     case "status": {
       const s = statusSnapshot();

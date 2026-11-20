@@ -76,9 +76,10 @@ test("w4-surface: README daily use has no draft PRs and lists the new commands",
   assert.ok(daily.length > 100);
   assert.doesNotMatch(daily, /draft/i);
   for (const c of ["aiw-explain", "aiw-rules", "aiw-doctor", "aiw-bench", "aiw-adopt", "aiw-dashboard"]) assert.ok(daily.includes(c), c);
-  assert.match(readme, /## What's new in 1\.0/);
-  assert.match(read("QUICKSTART.md"), /## 5a\. How to test 1\.0/);
-  assert.match(read("ARCHITECTURE.md"), /^# AI Workforce – Architecture \(1\.0\)/);
+  // 21 Nov: the docs describe 1.2 (the per-version "what's new" lives in the plugin handbook, built from the git log)
+  assert.match(readme, /## Key features \(1\.2\)/);
+  assert.match(read("QUICKSTART.md"), /## 5\. Readiness report/);
+  assert.match(read("ARCHITECTURE.md"), /^# AI Workforce – Architecture \(1\.2\)/);
 });
 
 test("w4-surface: the onboarding skill covers team, preferences, ready check, environment doctor, Figma token first and dashboard", () => {

@@ -39,6 +39,7 @@ Setup
   aiw conventions set <project> [--base dev] [--branch "{type}/{key}/{slug}"] [--commit "{type}({scope}): {summary} {key}"] [--checks "a;;b"]
   aiw brain add-doc <project> <file.pdf|.docx|.md|.txt> [--title T] [--private]   store a PRD / requirements doc in the Brain
   aiw brain docs <project>          list stored documents
+  aiw lessons <project> [--all]     What earlier work in the repo taught (CI checks, conflicts, flaky tests…) – verified first
   aiw setup skip <step>             mark an optional onboarding step as skipped
   aiw team detect <project>         suggest teammates (GitHub contributors, git history) and CODEOWNERS
   aiw team add --github LOGIN [--name N --email E] | remove <login> | me --github LOGIN | list

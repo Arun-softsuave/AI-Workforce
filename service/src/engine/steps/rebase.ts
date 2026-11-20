@@ -26,6 +26,7 @@ import { commitMessageFor } from "../../brain/conventions.js";
 import type { StepCtx, StepResult } from "../steps.js";
 import { runningJob, jobEvents, prOf, jobFolderId, refOf } from "./common.js";
 import { decide as decideGate } from "../../policy/gate.js";
+import { lessonsFromConflict } from "../../brain/lessons.js";
 
 /** How the team brings the base branch into a PR: "merge" (a merge commit, the safe default) or "rebase". */
 export function teamUpdateStyle(project: Pick<ProjectConfig, "conventions">): "merge" | "rebase" {
@@ -213,6 +214,8 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
 
     // conflicts: simple ones are resolved by the agent; bigger ones only on your explicit order ("resolve them yourself")
     const files: ConflictFile[] = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary or gone */ } return { path: p, ...conflictStats(t) }; });
+    // 21 Nov (lessons): which files conflict with the base after the PR – the Brain's seen count says how often
+    try { lessonsFromConflict(ctx.project, { files: names, base: r.base, source: ref }); } catch { /* never breaks the rebase */ }
     const stop = async (why: string, list: string[] = names) => {
       G.git(wt, ["merge", "--abort"], { allowFail: true });
       recordConflict(ctx.task.id, { state: "open", num: r.num, base: r.base, files: names, why });

@@ -8,6 +8,7 @@ import type { PrReviewInfo } from "../connectors/github.js";
 import * as G from "../git/git.js";
 import { scanDiff } from "../git/secretScan.js";
 import { buildContextPack } from "../brain/brain.js";
+import { lessonFromCiFix, verifyLessons } from "../brain/lessons.js";
 import { stripAttribution, attributionHits, attributionInDiff } from "../core/attribution.js";
 import { requestApproval, latestApproval, getApproval, verifyBinding, decide, type Approval } from "../approvals/approvals.js";
 import { notify } from "../notify/router.js";
@@ -677,6 +678,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     }
     if (general.length && gh.commentOnPr) { await gh.commentOnPr(d.fix.repo, d.fix.num, stripAttribution(`Thanks for the review – updates:\n${general.join("\n")}`)); posted.push("one general reply"); }
     setMeta(handledKey(d.fix.repo, d.fix.num), JSON.stringify([...new Set([...handled(d.fix.repo, d.fix.num), ...ids])].slice(-500)));
+    // 21 Nov (lessons): each failing CI check fixed here – the check, its first error line and what fixed it – goes into the
+    // repository's Brain; it is verified when CI goes green on the PR (ci_watch)
+    if (changed) { try { ciFixLessons(ctx, items, plan); } catch { /* a lesson never breaks the push */ } }
     ctx.save({ fixPublished: { pushed: pushed || null, replies: posted, at: new Date().toISOString() } });
     audit("service", "fix.published", ctx.task.id, { repo: d.fix.repo, num: d.fix.num, pushed, replies: posted.length, approvalId: a.id });
     // clean up this task's folder; the PR branch on GitHub has the change
@@ -750,6 +754,28 @@ export async function answerJob(ref: string, answer: string, by: string, opts: {
   audit(`user:${by}`, "job.clarified", t.id, { job: job.id, ...(rec ? { recommended: rec.picked } : {}) });
   if (rec?.picked.length) return { ok: true, message: `👍 Went with the recommended ${rec.picked.length > 1 ? "options" : "option"} for ${t.source_ref ?? t.id}: ${rec.picked.map((p) => `"${p}"`).join(", ")}.` };
   return { ok: true, message: `👍 Thanks – ${t.source_ref ?? t.id} continues with your answer.` };
+}
+
+/**
+ * 21 Nov (lessons): the failing CI checks a pushed fix round fixed become lessons in the repository's Brain – the check,
+ * its first error line (redacted) and what fixed it (the project's own command, or the fix instruction). Source: the
+ * PR, so CI going green on it proves them. Checks whose new results a person accepted are recorded by acceptResultsHere.
+ */
+export function ciFixLessons(ctx: StepCtx, items: FixItem[], plan: any[]): number {
+  const d = ctx.task.data;
+  if (!d.fix?.repo || !d.fix?.num) return 0;
+  const ref = ctx.task.source_ref ?? ctx.task.id;
+  let n = 0;
+  for (const x of plan) {
+    if (x.action !== "fix" && x.action !== "auto") continue;
+    const i = items.find((y) => y.n === x.n);
+    if (!i || i.kind !== "check" || !i.check || i.acceptBy) continue;
+    const lines = String(i.body ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const evidence = lines.find((l) => /\b(error|failed|failure|fail|expected|assert)/i.test(l)) ?? lines[0];
+    const auto = x.action === "auto" || (i.ciClass === "auto" && i.autoFixed);
+    if (lessonFromCiFix(ctx.project, { check: i.check, word: i.word, command: auto ? i.fixCommand : undefined, instruction: auto ? undefined : x.instruction, evidence, source: `PR ${d.fix.repo}#${d.fix.num}`, refs: [ref] })) n++;
+  }
+  return n;
 }
 
 /** "lint in 2 files", "tests and types in 3 files" – what a CI fix round changed (for the one result message). */
@@ -856,6 +882,8 @@ export async function pollCiWatches(): Promise<void> {
         await notify({ kind: "info", taskRef: ref, dedupeKey: `ci-green:${w.repo}#${w.num}:${w.sha}`, title: w.fixed ? `✅ CI green on PR #${w.num} – fixed ${w.fixed}` : `✅ CI passes on PR #${w.num}`,
           body: `All ${checks.length} checks passed on ${w.sha.slice(0, 7)} (${pr.headRef}).\n\n${checks.map((c) => `- ${c.name} ✅`).join("\n")}\n\nNothing merged – the PR is ready for review.`, url: pr.url });
         audit("service", "fix.ci_green", undefined, { repo: w.repo, num: w.num, sha: w.sha });
+        // 21 Nov (lessons): CI green after the fix proves what the fix round learned
+        if (project) { try { verifyLessons(project, { source: `PR ${w.repo}#${w.num}`, kinds: ["ci"] }); } catch { /* best effort */ } }
         watchEnded(w.repo, w.num);
         continue;
       }

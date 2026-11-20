@@ -5,6 +5,7 @@ import { resumeTask } from "./engine.js";
 import { checkEnvironment, type EnvResult } from "./envDoctor.js";
 import { notify } from "../notify/router.js";
 import { waitsForOf } from "./autoResume.js";
+import { verifyLessons } from "../brain/lessons.js";
 
 /**
  * Auto-resume for "Blocked: environment" (W2 12a). A task the environment check paused keeps
@@ -49,6 +50,8 @@ export async function resumeEnvironmentBlockedTasks(
       let env = results.get(p.id);
       if (!env) { env = await check(p.local.path, p); results.set(p.id, env); }
       if (!env.ok) continue;
+      // 21 Nov (lessons): the setup this repository's tests need is proven by the passing check
+      try { verifyLessons(p, { source: t.source_ref ?? t.id, kinds: ["environment"] }); } catch { /* best effort */ }
       mergeData(t.id, { blocked: null });
       const r = resumeTask(t.id);
       if (r?.state !== "QUEUED") continue;

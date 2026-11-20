@@ -17,6 +17,7 @@ import { emit } from "../../kernel/events.js";
 import { endCiWatch } from "./ci_watch.js";
 import type { StepCtx, StepResult } from "../steps.js";
 import { prOf, refOf } from "./common.js";
+import { verifyLessons } from "../../brain/lessons.js";
 
 const FINISHED = ["MERGED", "DONE", "CANCELLED"];
 
@@ -134,6 +135,11 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     const now = getItem(it.id)!;
     if (canTransition(now, "DONE")) setItemState(it.id, "DONE", "close-out finished");
     mergeData(it.id, { mergedAt: new Date().toISOString() });
+    // 21 Nov (lessons): the merged PR proves what its work learned (the ticket, its lead's ticket and the PR itself)
+    try {
+      const leadRef = lead ? getItem(lead)?.source_ref : undefined;
+      verifyLessons(ctx.project, { source: [ref, it.source_ref ?? it.id, ...(leadRef ? [leadRef] : []), ...(pr ? [`PR ${pr.repo}#${pr.num}`] : [])] });
+    } catch { /* best effort */ }
     markInboxRead(it.id);
     const c = ctx.task.data.closeOut ?? {};
     const lines = [

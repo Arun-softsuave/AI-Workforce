@@ -15,6 +15,7 @@ import { AGENTS } from "../agents/catalog.js";
 import { git } from "../git/git.js";
 import { listDocuments } from "./docs.js";
 import { detectConventions } from "./conventions.js";
+import { lessonsBlock } from "./lessons.js";
 
 /** Day-one study of a project (Brain Architecture doc §2). Resumable and budgeted. */
 export async function onboardProject(projectId: string, opts: { useAi?: boolean; full?: boolean } = {}): Promise<{ map: CodeMap; facts: number; tokens: number; mode: "full" | "incremental" | "unchanged" | "offline" }> {
@@ -119,6 +120,9 @@ export function buildContextPack(projectId: string, ticketText: string, maxChars
   parts.push(`## Project overview\n${truncate(overview || "(not yet onboarded)", 1500)}`);
   const stdFacts = standards.facts.filter((f) => f.status !== "replaced").map((f) => `- ${f.text}${f.status === "unverified" ? " (unverified)" : ""}`);
   parts.push(`## Team standards\n${truncate([standards.narrative, ...stdFacts].filter(Boolean).join("\n"), 1500)}`);
+  // 21 Nov: what earlier work in this repository taught (CI checks, conflicts, flaky tests, contract mismatches…) – verified first
+  const lessons = lessonsBlock(p);
+  if (lessons) parts.push(lessons);
   const prefs = readFirst(path.dirname(paths.globalPrefs()), ["me.md"], 600);
   if (prefs) parts.push(`## User preferences\n${prefs}`);
 
@@ -160,11 +164,12 @@ export function brainSummary(projectId: string): string {
   const docs = readHandbook(p.local.path);
   const map = loadCodeMap(projectId);
   const facts = activeFacts(p.local.path);
-  const unverified = facts.filter((f) => f.status === "unverified").length;
   return [
     `Brain for "${projectId}" (${p.local.path})`,
     `Map: ${map ? `${map.files.length} files, generated ${map.generatedAt}` : "not built"}`,
-    `Handbook: ${docs.filter((d) => d.narrative).length}/5 sections, ${facts.length} active facts (${unverified} unverified)`,
+    // 21 Nov: the lessons file has no summary of its own – it is counted on its own line
+    `Handbook: ${docs.filter((d) => d.file !== "lessons" && d.narrative).length}/5 sections, ${facts.filter((f) => f.file !== "lessons").length} active facts (${facts.filter((f) => f.file !== "lessons" && f.status === "unverified").length} unverified)`,
+    `Lessons from earlier work: ${facts.filter((f) => f.file === "lessons").length} (${facts.filter((f) => f.file === "lessons" && f.status === "verified").length} verified)`,
     `Documents: ${listDocuments(projectId).map((d) => `${d.title}${d.private ? " (private)" : ""}`).join(", ") || "none – add a PRD with \`aiw brain add-doc\`"}`,
     "", truncate(docs[0].narrative, 1200),
   ].join("\n");
