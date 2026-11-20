@@ -151,7 +151,17 @@
       '<div class="stat"><span class="k">Tickets in progress</span><span class="v num">' + t.inProgress + '<small>' + t.waiting + ' waiting</small></span></div>' +
       (t.cost ? '<div class="stat"><span class="k">Cost, 7 days</span><span class="v num">$' + Number(t.cost.usd).toFixed(2) + '<small>' + (t.cost.cacheHit == null ? 'no AI use yet' : t.cost.cacheHit + '% of input from cache') + '</small></span></div>' : '') +
       '<div class="stat"><span class="k">Connections</span><span class="v">' + (cn.toCheck ? '<span class="dot you"></span>' + cn.ok + '/' + cn.total + '<small>' + cn.toCheck + ' to check</small>' : '<span class="dot ok"></span>All good') + '</span></div>' +
+      knowledgeStat(svc.knowledge) +
       '</section>';
+  }
+
+  // 21 Nov: the knowledge page (built here, published as a private claude.ai page from Claude Code)
+  function knowledgeStat(k) {
+    if (!k || !k.built) return '';
+    var link = k.url ? '<a href="' + esc(k.url) + '" target="_blank" rel="noopener">open</a>' : '';
+    var sub = k.upToDate ? 'up to date' + (link ? ' · ' : '') + link
+      : 'changed' + (k.changedSince ? ' since ' + esc(new Date(k.changedSince).toLocaleString()) : '') + ' – publishes with Claude Code' + (link ? ' · ' + link : '');
+    return '<div class="stat"><span class="k">Knowledge page</span><span class="v"><span class="dot ' + (k.upToDate ? 'ok' : 'you') + '"></span>' + (k.upToDate ? 'Published' : 'Changed') + '</span><span class="s">' + sub + '</span></div>';
   }
 
   function needsHtml() {

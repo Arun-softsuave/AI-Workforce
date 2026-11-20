@@ -23,8 +23,18 @@ export function handoffContext(projectId: string, group: string | undefined, dec
 async function main(): Promise<void> {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  const input = JSON.parse(raw || "{}") as { prompt?: string; cwd?: string };
+  const input = JSON.parse(raw || "{}") as { prompt?: string; cwd?: string; session_id?: string };
   if (!input.prompt || input.prompt.trim().startsWith("/")) return;     // slash commands are handled by their own skills
+  // 21 Nov: the knowledge page changed since it was last published – a short reminder, at most once an hour per session
+  try {
+    const fs = await import("node:fs");
+    const { paths } = await import("../core/paths.js");
+    if (fs.existsSync(paths.db())) {
+      const { promptReminder } = await import("../knowledge/pageState.js");
+      const line = promptReminder(input.session_id);
+      if (line) console.log(line);
+    }
+  } catch { /* the page is optional */ }
   const { projectForPath } = await import("../engine/requests.js");
   const { loadSettings, requiredDecisionChannel } = await import("../core/config.js");
   const project = projectForPath(input.cwd ?? process.cwd());

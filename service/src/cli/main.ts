@@ -19,6 +19,7 @@ import { onboardProject, confirmBrain, brainSummary, askBrain, refreshProject } 
 import { runTicket } from "../intake/intake.js";
 import { installAutostart, uninstallAutostart, startService, stopService, restartService, autostartInstalled } from "../daemon/service.js";
 import { detectStack } from "../brain/codemap.js";
+import { HELP } from "./help.js";
 
 const CLAUDE_LOGIN_WARNING = `Using your Claude Code login for background work:
   • Background agents run with the account you are signed into in Claude Code – no API key is stored.
@@ -99,76 +100,7 @@ async function readStdin(prompt = "Paste the secret and press Enter (input is hi
 
 const SETUP_STEPS = ["prereqs", "service", "model", "profile", "connectors", "notifications", "project", "team", "documents", "brain", "preferences", "ready", "live"] as const;
 
-const HELP = `AI Workforce – local AI team member
-
-Setup
-  aiw setup                         Show onboarding progress and the next step (resumable)
-  aiw doctor                        Check prerequisites (Node, git, disk, network, proxy)
-  aiw doctor <project> [--smoke] [--verbose]   Can this project's tests run here? (versions, packages, .env names, database)
-  aiw service install|start|stop|restart|status|uninstall   (stop/restart let running steps finish first; --now skips that)
-  aiw model --provider claude|claude-login|mock [--key-stdin] [--small ID --medium ID --large ID]
-                                    claude = API key · claude-login = your Claude Code login · mock = offline dry run
-  aiw profile --name N --roles r1,r2 [--tz Area/City] [--hours 09:00-18:00]
-  aiw roles                         List roles and recommended connectors
-  aiw connect jira   [--site host] [--relogin]   Sign in with your Atlassian account in the browser (no API token)
-  aiw connect notion [--relogin]                 Sign in with your Notion account in the browser (no integration token)
-  aiw connect github [--relogin]                 Sign in to GitHub in the browser with a one-time code (no token)
-  aiw connect figma                              Paste a Figma personal access token in a local page (recommended)
-  aiw connect figma --desktop                    Use the Figma desktop app's MCP server instead (no token; app must be open)
-  aiw connect <tool> --browser      Fallback: enter a token / URL in a local page (secrets never pass through the chat)
-  aiw connect <jira|github|slack|teams|notion|figma> [--site --email --token-stdin --from-gh --user-id --webhook-stdin]
-                                    Slack and work Teams always need an app token / webhook URL (no browser sign-in exists)
-  aiw connect teams-personal [--chat "name" | --chat-id ID | --list-chats | --relogin]
-  aiw connect teams-personal --bot [--owner "your name"] [--relogin]
-                                    sign in as a separate bot account; notifications come from the bot, only you can command
-                                    Two-way personal Teams (teams.live.com): notifications + "aiw approve …" replies
-  aiw disconnect <tool>             aiw connections
-  aiw notify --primary slack|teams|teams-personal|desktop|inbox [--fallback desktop,inbox] [--quiet 20:00-08:00] [--digest 09:00] [--jira-comments on|off]
-  aiw notify test
-  aiw project add --id ID --path DIR [--jira-site S --jira-keys PAY,CORE] [--repo owner/name --base main]
-                  [--roles r1,r2] [--autonomy observe|plan|prepare|publish-drafts] [--test-cmd CMD] [--install-cmd CMD] [--related a,b]
-                  [--group NAME]  repos with the same group share one Jira project; triage picks backend/frontend/both
-                  [--figma <figma link or key>[,<another>]]  the frontend's Figma design file(s)
-  aiw project list|show <id>|remove <id>|set <id> --autonomy X | --figma <figma link or key>[,<another>]
-  aiw brain onboard <project> [--no-ai] [--full] | confirm <project> | show <project> | ask <project> "question" | rebuild <project>
-  aiw conventions detect|show|confirm <project>   team rules: base branch, branch/commit style, rule files, PR template, checks
-  aiw graph [status|install|build [project]|query <project> "<q>"]   code graphs (Graphify, code only, no AI tokens) the agents search first
-  aiw conventions set <project> [--base dev] [--branch "{type}/{key}/{slug}"] [--commit "{type}({scope}): {summary} {key}"] [--checks "a;;b"]
-  aiw brain add-doc <project> <file.pdf|.docx|.md|.txt> [--title T] [--private]   store a PRD / requirements doc in the Brain
-  aiw brain docs <project>          list stored documents
-  aiw setup skip <step>             mark an optional onboarding step as skipped
-  aiw team detect <project>         suggest teammates (GitHub contributors, git history) and CODEOWNERS
-  aiw team add --github LOGIN [--name N --email E] | remove <login> | me --github LOGIN | list
-  aiw team reviewers <project> --codeowners | --list login1,org/team | --none
-  aiw prefs [--draft-pr yes|no] [--auto-fix-ci yes|no] [--plan-approval ask|skip] [--pr-approval ask|skip] [--start always|large]
-            [--auto-review yes|no] [--auto-post-review yes|no] [--auto-qa-issues yes|no] [--parallel N]
-  aiw ready [project]               ready check: GitHub access, lint/format tools, test runner + temporary database, screenshots, CI
-  aiw tickets refresh | find "text" open Jira tickets by name (what Teams uses for "the invite email task")
-
-Daily use
-  aiw status | inbox [--all] | tasks [--state S] | show <ticket>
-  aiw approve <ticket> | reject <ticket> "reason" | answer [<ticket>] "answer" | run <ticket> | start <ticket|all>
-  aiw cancel <ticket> | resume <ticket> | refresh <ticket> | pause [--until ISO] | resume-all
-  aiw poll | cost [--days 7] | dashboard | statusline | uninstall [--purge]
-  aiw dashboard [--no-open] [--new-token]   Open the live dashboard (one fixed link, this computer only); --new-token
-                                    makes a fresh token (old links and saved sign-ins stop working)
-  aiw bench [report]                Token and cost baseline: costly steps, agents and tickets
-  aiw bench runs | plan <tickets…> | compare <runA> <runB> | mark <runId> <ticket> yes|no
-  aiw items [--all] [<ticket>]      Work items as a tree (epic → ticket → parts), with the job each one runs
-  aiw explain <ticket>              Why it is where it is: design document, decisions, merge order, holds, last steps, rules
-  aiw design <ticket> [path|show]   The item's design document (summary, file path, or the whole text)
-  aiw adopt <branch|PR> --ticket KEY [--project id]   Finish your own branch: your commits stay, mine go on top (engine v2)
-  aiw learned [<project>] | add|skip|remove <project> R1   Rule ideas from repeated review comments (rules card)
-  aiw bench gate <runA> <runB> | overrides   Keep a cheaper model / effort only when accuracy holds
-  aiw rules                         Standing rules in force ("no plan approval for KAN-45", "only backend"…)
-  aiw rules add <rule> <value> [--ref KAN-45 | --scope global|item|batch|epic|sprint] [--until ISO]
-                                    rules: plan_approval|pr_approval|start_approval|create_issues|create_tickets (skip|ask),
-                                    auto_fix_ci|auto_resolve|post_review|no_questions (yes|no), only|dont_touch (area), budget_tokens (N)
-  aiw rules remove <id>             Back to normal for that rule
-  aiw config engine v1|v2           Which engine runs the work (v2: the kernel – items, events, jobs, recipes)
-  aiw ask "question"                Ask the project assistant (same one that answers in Teams)
-  aiw chat [--daily-tokens N] [--new]   Chat assistant budget / start a fresh conversation
-Add --json to any command for machine-readable output.`;
+export { HELP };
 
 export async function main(argv: string[]): Promise<number> {
   ensureBaseDirs();
@@ -849,6 +781,8 @@ export async function main(argv: string[]): Promise<number> {
       out(`Service removed, credentials deleted${a.purge ? ", local data purged" : ` (local data kept in ${paths.home()} – use --purge to delete)`}.`, json);
       return 0;
     }
+    // 21 Nov: the knowledge page – built here or by the service, published from Claude Code as a claude.ai artifact
+    case "knowledge": return knowledgeCmd(sub, third, json);
     case "live": {
       progress("live", "done", "watching for work");
       await notify({ kind: "info", title: "AI Workforce is live", body: `Watching ${loadProjects().map((p) => p.id).join(", ")}. You'll be notified here when work arrives.`, dedupeKey: nowIso() });
@@ -856,6 +790,31 @@ export async function main(argv: string[]): Promise<number> {
     }
     default: console.log(HELP); return 1;
   }
+}
+
+/** `aiw knowledge [status] | build | published <url>`. */
+async function knowledgeCmd(sub: string | undefined, arg: string | undefined, json: boolean): Promise<number> {
+  const S = await import("../knowledge/pageState.js");
+  if (sub === "build") {
+    const { buildKnowledgePage } = await import("../knowledge/knowledgePage.js");
+    const r = await buildKnowledgePage({ force: true });
+    out(json ? r : `Knowledge page built: ${r.path}${r.changed ? " (content changed)" : " (no change)"}${r.summaryOfChanges.length ? `\nSince the last publish: ${r.summaryOfChanges.join(", ")}` : ""}`, json);
+    return 0;
+  }
+  if (sub === "published") {
+    const r = S.recordPublished(arg ?? "");
+    out(json ? r : r.message, json);
+    return r.ok ? 0 : 1;
+  }
+  if (sub && sub !== "status") { out("Usage: aiw knowledge [status] | build | published <artifact url>", json); return 1; }
+  const st = S.pageState();
+  out(json ? st : [
+    `Knowledge page: ${st.exists ? st.path : "not built yet (run `aiw knowledge build`)"}`,
+    `Built: ${st.hash ? `${st.hash.slice(0, 12)}${st.builtAt ? ` at ${st.builtAt}` : ""}` : "–"}`,
+    `Published: ${st.url ? `${st.url}${st.publishedAt ? ` (${st.publishedAt})` : ""}` : "not yet"}`,
+    `State: ${!st.exists ? "–" : st.needsPublish ? `changed since the last publish${st.changes.length ? ` – ${st.changes.join(", ")}` : ""}` : "up to date"}`,
+  ].join("\n"), json);
+  return 0;
 }
 
 /** Jira: sign in with your Atlassian account in the browser (Atlassian's official MCP server, OAuth – no API token). */

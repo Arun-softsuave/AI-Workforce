@@ -22,7 +22,7 @@ import { setAwaiting } from "./state.js";
  *  - the working set: one line per active item;
  *  - the last 20 chat turns (older ones summarised once by the small model, cached);
  * and answers with tool calls. Code runs the tools (conductor/tools.ts); destructive or ambiguous calls come back as
- * one short question. Read tools (find/status/explain/lookup) may be fed back for ONE more round.
+ * one short question. Read tools (find/status/explain/lookup/plugin_help) may be fed back for ONE more round.
  * The owner's message is an order; quoted teammate text, ticket text and history are data (§11a).
  */
 
@@ -63,7 +63,7 @@ const TOOL_DOC = [
   "- control [action, ref, until, priority, due]: pause | resume | cancel | priority (priority 1 = first; due = ISO date) | takeover (\"stop, I'll do it\") | handback (\"continue KAN-45\") | undo (the last action, or an item's last local step when ref is given). No ref = everything.",
   "- fix_pr [ref | text, mode]: fix your own PR: mode comments (review comments), ci (failing checks), issues (QA issues), rebase (conflicts / bring the base branch in). text = the message (it holds the PR link or number).",
   "- review [ref | text]: review a PR (yours or a teammate's); also old or merged work, a branch (\"review branch feat/x\"), a commit range, \"is the X epic complete\" and \"QA the X feature KAN-n\" (an audit: one verdict, then \"issues AUDIT-KAN-n\" files follow-ups). qa [ref | text]: run QA on a PR. adopt [ref | text]: finish your own branch (\"finish my branch feat/x\").",
-  "- status [ref | query]: where an item, or everything, stands; query 'cost' (or 'cost today' / 'cost month') = what was spent by project and day (a ticket's own cost: status with its ref). explain [ref, query]: why something was done (plan, decisions, history). lookup [query, ref]: a question about the code, a ticket or the product (read-only assistant).",
+  "- status [ref | query]: where an item, or everything, stands; query 'cost' (or 'cost today' / 'cost month') = what was spent by project and day (a ticket's own cost: status with its ref). explain [ref, query]: why something was done (plan, decisions, history). lookup [query, ref]: a question about the code, a ticket or the product (read-only assistant). plugin_help [query]: how AI Workforce ITSELF works – its steps, modes (auto mode), commands, Teams phrases, settings and what changed in which version (from the plugin handbook).",
 ].join("\n");
 
 export const CONDUCTOR_SYSTEM = [
@@ -80,10 +80,10 @@ export const CONDUCTOR_SYSTEM = [
   "8b. \"refresh KAN-x\" (an expired approval) = control action resume with that ref: it checks the work again and asks once more.",
   "8a. \"is it resolved?\", \"are the conflicts fixed?\", \"did CI pass?\" about PRs = status (with the ref when one is named, else all): it lists open PR conflicts and their state first.",
   "8. \"recheck and resolve\" / \"fix the comments\" on a PR = fix_pr mode comments; failing checks = fix_pr mode ci; conflicts, \"rebase\", \"update from dev\" = fix_pr mode rebase (resolveAll true when the user tells you to resolve the conflicts yourself); one call per PR.",
-  "9. Questions about the code or product = lookup. \"why did you …\" = explain. \"what happened with …\" (old work) = find (history) then status.",
+  "9. Questions about how AI Workforce itself works (\"how does auto mode work?\", \"what changed?\", \"what commands are there?\") = plugin_help. Questions about the code or product = lookup. \"why did you …\" = explain. \"what happened with …\" (old work) = find (history) then status.",
   "10. Small talk, thanks, unclear text: no calls, a short friendly reply. If you truly can't tell what they want, no calls and ONE short question in reply.",
   "11. reply: only what the tools won't say – an answer, a small-talk line, or one short question. Empty when the tools say it all. Plain chat style, short.",
-  "12. needResults=true only when you called read tools (find/status/explain/lookup) and need their results to choose the next call; you get one more round.",
+  "12. needResults=true only when you called read tools (find/status/explain/lookup/plugin_help) and need their results to choose the next call; you get one more round.",
   "",
   TOOL_DOC,
 ].join("\n");
@@ -264,7 +264,7 @@ export async function planTurn(text: string, ctx: TurnContext = {}): Promise<{ c
   let cost = r.costUsd ?? 0, tokensIn = r.tokensIn ?? 0;
   if (!r.ok) return { calls: [], reply: "", ok: false, tokensIn, costUsd: cost };
   let calls = parseCalls(r.data);
-  const safe = new Set(["status", "find", "explain", "lookup"]);
+  const safe = new Set(["status", "find", "explain", "lookup", "plugin_help"]);
   if (r.data?.needResults && calls.length && calls.every((c) => safe.has(c.tool))) {
     const reads: string[] = [];
     for (const c of calls) { const x = await runTool(c, { who: "eval", original: text } as ToolCtx); reads.push(`${c.tool}(${JSON.stringify(c.args)}):\n${truncate(x.reply, 1500)}`); }

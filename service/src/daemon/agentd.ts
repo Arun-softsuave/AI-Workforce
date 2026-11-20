@@ -50,7 +50,7 @@ async function main(): Promise<void> {
   });
   slack.start().catch(() => {});
 
-  let lastPoll = 0, lastLoop = Date.now(), lastHousekeeping = 0, lastGraph = 0, lastBatch = 0, lastEnvCheck = 0, lastFigma = 0, lastTeam = 0;
+  let lastPoll = 0, lastLoop = Date.now(), lastHousekeeping = 0, lastGraph = 0, lastBatch = 0, lastEnvCheck = 0, lastFigma = 0, lastTeam = 0, lastKnowledge = 0;
   let scopeDigestDay = "";
   // Code graphs (Graphify): installed once in the background, then refreshed when a repository moves – no AI tokens.
   void (async () => {
@@ -120,6 +120,12 @@ async function main(): Promise<void> {
       lastTeam = now;
       void import("../core/team.js").then((T) => runTimed("Team check", () => T.weeklyTeamCheck())).catch((e) => logger.warn("team check failed", { error: e?.message }));
     }
+    // 21 Nov: the plugin handbook and the knowledge page – at start (first loop) and every 10 minutes, rebuilt only when
+    // what they show changed (a cheap fingerprint first). An interactive Claude Code session publishes the page.
+    if (now - lastKnowledge >= 10 * 60_000) {
+      lastKnowledge = now;
+      void import("../knowledge/knowledgePage.js").then((K) => runTimed("Knowledge page", () => K.refreshKnowledge())).catch((e) => logger.warn("knowledge page refresh failed", { error: e?.message }));
+    }
     if (now - lastEnvCheck > 5 * 60_000) {
       lastEnvCheck = now;
       void runTimed("Environment re-check", () => resumeEnvironmentBlocked()).catch((e) => logger.warn("environment re-check failed", { error: e?.message }));
@@ -171,6 +177,7 @@ function registerTimers(s: ReturnType<typeof loadSettings>): void {
     registerTimer("Environment re-check", 5 * 60_000, "Restarts work that waited for the local setup to be fixed");
     registerTimer("Figma watch", s.limits.pollMinutes * 60_000, "Design changes in the Figma frames of active work");
     registerTimer("Team check", "weekly", "Who joined or went quiet on your repositories");
+    registerTimer("Knowledge page", 10 * 60_000, "The plugin handbook and the knowledge page, rebuilt when what they show changed");
     setNextRun("Digest", nextDaily(s.workflow?.checkupTime));
   } catch (e: any) { logger.warn("timer registry failed", { error: e.message }); }
 }

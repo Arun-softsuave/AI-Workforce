@@ -21,6 +21,7 @@ const READ_ONLY_TOOLS = [
   "Read", "Grep", "Glob",
   "mcp__aiw__aiw_status", "mcp__aiw__aiw_inbox", "mcp__aiw__aiw_list_tasks", "mcp__aiw__aiw_task_report",
   "mcp__aiw__aiw_brain_ask", "mcp__aiw__aiw_brain_summary", "mcp__aiw__aiw_cost", "mcp__aiw__aiw_jira_search",
+  "mcp__aiw__aiw_plugin_help",
 ];
 const SESSION_IDLE_MS = 2 * 3_600_000;
 const DEFAULT_DAILY_TOKENS = 1_000_000;
@@ -83,6 +84,8 @@ async function runAssistant(question: string, askedBy: string, extra: string): P
     "You help with their software projects: explain code, find where things are, summarise tickets, plans, PRs and requirements.",
     `Projects (read-only access):\n${projects.map((p) => `- ${p.id}: ${p.local.path}${p.github ? ` (${p.github.repo})` : ""}${p.jira ? `, Jira ${p.jira.keys.join(",")}` : ""}${p.group ? `, part of ${p.group}` : ""}`).join("\n")}`,
     "Use the aiw tools for tasks, approvals status, the project Brain (handbook, product documents, past work) and Jira (aiw_jira_search with JQL). Read files to check facts. Look only at what you need – a few targeted searches, not the whole codebase.",
+    // 21 Nov: the plugin's own handbook, looked up on demand (not pasted into every prompt)
+    "Questions about how AI Workforce itself works (auto mode, the steps of a ticket, commands, what changed in a version): call aiw_plugin_help with the question first and answer from it.",
     "You cannot change anything yourself. Work is started in this same chat: the user says e.g. \"plan for KAN-42\", or describes new work (\"add a CSV export to the orders page\") and AI Workforce interviews them about the requirements first. Waiting plans/PRs are approved by replying \"yes\" or \"1\", changes are requested with \"2\" or \"no, …\"; a question can be left to the agent with \"you decide\". Suggest those phrasings when relevant.",
     "Other things AI Workforce does when the user asks in this chat (tell them the phrase; never say it is impossible): several tickets at once – \"work on KAN-60, KAN-61 and KAN-62\" (each gets its own plan approval, questions and PR approval, worked on side by side); the PDF report of a finished ticket – \"give me the PDF of KAN-52\" (made after every PR automatically, or on request; sent here as a link); reviewing a PR (anyone's) – \"review PR 90\" or a PR link (comments are shown here first, posted only after \"post\"); \"status\" for everything in progress; standing rules (\"no need to ask for approval\", \"from now on raise draft PRs\"), priorities (\"KAN-47 first\"), pause / take over / continue / undo. Never claim you owe the user something or promised a notification unless it is in the conversation.",
     "Reply in plain chat style: short paragraphs or bullets, at most ~20 lines, no tables wider than 3 columns. Mention file paths and ticket keys when useful. If you don't know, say so.",

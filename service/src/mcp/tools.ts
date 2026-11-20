@@ -112,6 +112,10 @@ server.registerTool("aiw_brain_ask", { description: "Search a project's Brain (H
 server.registerTool("aiw_brain_summary", { description: "Summary of what the Brain knows about a project.", inputSchema: { project: z.string() } },
   async ({ project }) => text(brainSummary(project)));
 
+// 21 Nov: how the plugin ITSELF works – the matching sections of the plugin handbook (keyword search, ~6 KB at most)
+server.registerTool("aiw_plugin_help", { description: "How AI Workforce itself works: its steps, auto mode, commands, Teams phrases, settings and what changed per version (from the plugin handbook).", inputSchema: { query: z.string() } },
+  async ({ query }) => { const { pluginHelp } = await import("../knowledge/pluginHandbook.js"); return text(await pluginHelp(query)); });
+
 server.registerTool("aiw_brain_add_doc", {
   description: "Store a product document (PRD, requirements, spec: .pdf .docx .md .txt) in a project's Brain so every task gets the relevant sections. For multi-repo products it is stored for all repositories.",
   inputSchema: { project: z.string(), file: z.string(), title: z.string().optional(), private: z.boolean().optional() },

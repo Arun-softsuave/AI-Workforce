@@ -3,6 +3,7 @@ import { db, getMeta } from "../core/db.js";
 import { loadSettings } from "../core/config.js";
 import { safeJson } from "../core/util.js";
 import { readRuntime, VERSION } from "../core/runtime.js";
+import { pageState } from "../knowledge/pageState.js";
 import { normaliseQuestions, approvalChoices } from "../core/questions.js";
 import { actionsFor } from "./actions.js";
 import { getTask, listTasks, partsOf, stepsFor, type Task, type State } from "../engine/tasks.js";
@@ -689,6 +690,14 @@ function uptimeText(startedAt?: string): string {
   return m < 60 ? `up ${m} m` : `up ${Math.floor(m / 60)} h ${m % 60} m`;
 }
 
+/** The knowledge page's state for the header: built?, published link, changed since when. */
+function knowledgeLine(): { built: boolean; upToDate: boolean; url: string | null; changedSince: string | null; changes: string[] } | null {
+  try {
+    const st = pageState();
+    return { built: st.exists, upToDate: st.exists && !st.needsPublish, url: st.url ?? null, changedSince: st.needsPublish ? st.builtAt ?? null : null, changes: st.changes.slice(0, 4) };
+  } catch { return null; }
+}
+
 /** Everything the page shows at once – also the snapshot the stream sends on connect. */
 export function overview() {
   const rt = readRuntime();
@@ -706,7 +715,9 @@ export function overview() {
     service: { running: true, paused, pausedUntil: paused ? getMeta("paused_until") ?? null : null, version: rt?.version ?? VERSION,
       startedAt: rt?.startedAt ?? null, uptime: uptimeText(rt?.startedAt), mock: s.models.provider === "mock",
       // 21 Nov (Phase D): the auto-mode switch in the header
-      mode: s.workflow.mode === "auto" ? "auto" : "normal" },
+      mode: s.workflow.mode === "auto" ? "auto" : "normal",
+      // 21 Nov: the knowledge page – up to date, or changed since it was last published (Claude Code publishes it)
+      knowledge: knowledgeLine() },
     top: {
       needsYou: needs.length, agentsBusy: working.length, slots: slotPlan(s).slots,
       inProgress: n("RUNNING", "QUEUED", "PUBLISHING", "WAITING_PARTS", "NEEDS_INFO", "AWAITING_APPROVAL", "STALE", "PAUSED", "REJECTED", "FAILED_PUBLISH", "ASKING_LEAD"),
