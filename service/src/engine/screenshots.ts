@@ -456,11 +456,15 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
   } catch (e: any) { logger.warn("screenshots after approval failed", { item: t.id, error: e.message }); }
   const s: Screenshots | undefined = getTask(t.id)?.data.screenshots;
   const ref = t.source_ref ?? t.id;
+  // 21 Nov (lessons): screenshots taken after a failed try prove what that failure taught about this repository
+  if (s?.taken) { try { (await import("../brain/lessons.js")).verifyLessons(p, { source: ref, kinds: ["screenshots"] }); } catch { /* best effort */ } }
   if (s?.taken) { if (getTask(t.id)?.data.blocked?.reason?.match(/^(qa-login|screenshots)$/)) mergeData(t.id, { blocked: null }); if (getTask(t.id)?.data.shotRetries != null) mergeData(t.id, { shotRetries: null }); return undefined; }
   const login = liveLoginProblem(p, s);
   if (login) {
     // 21 Nov: keys are asked for only when a check proves them bad; otherwise the real cause is said and the PR tries
     // again by itself when waiting can solve it (throttling, a sign-in service that did not answer)
+    // 21 Nov (lessons): the classified cause of the failed live sign-in is remembered in this repository's Brain
+    if (s?.signIn?.cause) { try { (await import("../brain/lessons.js")).lessonFromScreenshots(p, { cause: s.signIn.cause, evidence: s.signIn.evidence, source: ref }); } catch { /* best effort */ } }
     const decision = await askForLogin(p, login, ref, s?.signIn);
     if (decision.askedForKeys) {
       mergeData(t.id, { blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });

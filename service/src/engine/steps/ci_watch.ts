@@ -22,6 +22,7 @@ import { getItem } from "../../kernel/items.js";
 import type { Job } from "../../kernel/types.js";
 import type { StepCtx, StepResult } from "../steps.js";
 import { runningJob } from "./common.js";
+import { verifyLessons } from "../../brain/lessons.js";
 
 /** Fix rounds for one PR's CI before the developer is asked to look (same as prFix MAX_CI_ROUNDS / reactions CI_MAX_ROUNDS). */
 export const CI_ROUNDS = 3;
@@ -120,6 +121,8 @@ export const CI_WATCH_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
       await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `ci-green:${w.repo}#${w.num}:${st.sha}`,
         title: `✅ ${ciGreenText(w.num, st.checks.length, w.fixed)}`, body: `${ref} · ${st.headRef} · nothing merged.`, url: st.url });
       audit("service", "fix.ci_green", ctx.task.id, { repo: w.repo, num: w.num, sha: st.sha, round: w.round });
+      // 21 Nov (lessons): CI green after a fix round proves what that round learned (recorded with the PR as source)
+      try { verifyLessons(ctx.project, { source: [`PR ${w.repo}#${w.num}`, ref], kinds: ["ci"] }); } catch { /* best effort */ }
       return { status: "done", note: "CI green" };
     }
     const list = st.failed.map((c) => `${c.name}${c.state === "pending" ? " (still running after 3 h)" : ""}`).join(", ");

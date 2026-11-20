@@ -136,6 +136,7 @@ Setup
   aiw conventions set <project> [--base dev] [--branch "{type}/{key}/{slug}"] [--commit "{type}({scope}): {summary} {key}"] [--checks "a;;b"]
   aiw brain add-doc <project> <file.pdf|.docx|.md|.txt> [--title T] [--private]   store a PRD / requirements doc in the Brain
   aiw brain docs <project>          list stored documents
+  aiw lessons <project> [--all]     What earlier work in the repo taught (CI checks, conflicts, flaky tests…) – verified first
   aiw setup skip <step>             mark an optional onboarding step as skipped
   aiw team detect <project>         suggest teammates (GitHub contributors, git history) and CODEOWNERS
   aiw team add --github LOGIN [--name N --email E] | remove <login> | me --github LOGIN | list
@@ -539,6 +540,20 @@ export async function main(argv: string[]): Promise<number> {
       if (sub === "ask") { out(askBrain(id, a._.slice(3).join(" ")), json); return 0; }
       if (sub === "rebuild") { refreshProject(id); out("Map and index rebuilt.", json); return 0; }
       return 1;
+    }
+
+    // 21 Nov: the lessons the plugin learned in a repository (brain/lessons.ts) – read from the project's Handbook
+    case "lessons": {
+      const p = sub ? getProject(sub) : undefined;
+      if (!p) { out(sub ? `No project ${sub}` : "Usage: aiw lessons <project> [--all]", json); return 1; }
+      const { listLessons } = await import("../brain/lessons.js");
+      const all = listLessons(p, { all: !!a.all });
+      const shown = a.all ? all : all.slice(0, 30);
+      if (json) { out(shown, true); return 0; }
+      if (!all.length) { out(`No lessons yet for ${p.id} – they are added as tickets are worked.`, false); return 0; }
+      out([`Lessons for ${p.id} (${all.length}${a.all ? "" : `, showing ${shown.length} – --all for every one`}):`,
+        ...shown.map((l) => `- [${l.status}] seen ${l.seen}× · last ${l.last} · ${l.kind}\n  ${l.text}${l.evidence ? `\n  evidence: ${l.evidence}` : ""}`)].join("\n"), false);
+      return 0;
     }
 
     // ------------------------------------------------------------ daily use

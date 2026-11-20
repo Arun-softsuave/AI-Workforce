@@ -298,6 +298,8 @@ export async function acceptResultsHere(ctx: StepCtx, wt: string, check: string,
     const { commitWithConvention } = await import("./steps.js");
     commitWithConvention(ctx, wt, `re-record "${check}" expected results (accepted by ${by})`, "chore");
     audit(`user:${by}`, "ci.results_accepted", ctx.task.id, { check, command: cmd, files });
+    // 21 Nov (lessons): this check compares against recorded results and how they are re-recorded – proven (the job passes now)
+    try { (await import("../brain/lessons.js")).lessonFromAcceptedResults(ctx.project, { check, command: cmd, source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* best effort */ }
     return { ok: true, files };
   } catch (e: any) {
     // a clear reason for you, never a crashed step that is retried without your decision

@@ -10,17 +10,20 @@ import { newId } from "../core/util.js";
  *   - Refunds use the Stripe API. <!-- aiw:{"id":"f_1a2b","source":"PR #88","status":"verified","since":"2026-03-02"} -->
  * Facts are never deleted: a replaced fact is struck through and gets an "until" date.
  */
-export const HANDBOOK_FILES = ["overview", "architecture", "standards", "decisions", "glossary"] as const;
+// 21 Nov: "lessons" – what the plugin learned while working in the repository (written automatically by brain/lessons.ts)
+export const HANDBOOK_FILES = ["overview", "architecture", "standards", "decisions", "glossary", "lessons"] as const;
 export type HandbookFile = (typeof HANDBOOK_FILES)[number];
 export type FactStatus = "unverified" | "verified" | "replaced" | "disputed";
 
-export interface Fact { id: string; file: HandbookFile; text: string; source: string; status: FactStatus; since: string; until?: string; replacedBy?: string }
+/** extra: any other keys of the marker (e.g. a lesson's kind, seen count, last seen) – kept as they are on every write. */
+export interface Fact { id: string; file: HandbookFile; text: string; source: string; status: FactStatus; since: string; until?: string; replacedBy?: string; extra?: Record<string, unknown> }
 export interface HandbookDoc { file: HandbookFile; narrative: string; facts: Fact[] }
 
 const TITLES: Record<HandbookFile, string> = {
   overview: "Project overview", architecture: "Architecture", standards: "Coding standards & team rules",
-  decisions: "Decisions log", glossary: "Business glossary",
+  decisions: "Decisions log", glossary: "Business glossary", lessons: "Lessons from earlier work",
 };
+const KNOWN_META = new Set(["id", "source", "status", "since", "until", "replacedBy"]);
 const TAG = /<!--\s*aiw:(\{.*?\})\s*-->/;
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -38,7 +41,8 @@ export function readDoc(repo: string, file: HandbookFile): HandbookDoc {
     let meta: any = {};
     try { meta = JSON.parse(m[1]); } catch { continue; }
     const text = line.replace(TAG, "").replace(/^\s*-\s*/, "").replace(/\s*\*\((unverified|disputed[^)]*)\)\*\s*$/, "").trim().replace(/^~~|~~$/g, "").trim();
-    facts.push({ id: meta.id, file, text, source: meta.source ?? "", status: meta.status ?? "unverified", since: meta.since ?? "", until: meta.until, replacedBy: meta.replacedBy });
+    const extra = Object.fromEntries(Object.entries(meta).filter(([k]) => !KNOWN_META.has(k)));
+    facts.push({ id: meta.id, file, text, source: meta.source ?? "", status: meta.status ?? "unverified", since: meta.since ?? "", until: meta.until, replacedBy: meta.replacedBy, ...(Object.keys(extra).length ? { extra } : {}) });
   }
   return { file, narrative, facts };
 }
@@ -51,6 +55,7 @@ export function writeDoc(repo: string, doc: HandbookDoc): void {
     const meta: any = { id: f.id, source: f.source, status: f.status, since: f.since };
     if (f.until) meta.until = f.until;
     if (f.replacedBy) meta.replacedBy = f.replacedBy;
+    for (const [k, v] of Object.entries(f.extra ?? {})) if (!KNOWN_META.has(k) && v !== undefined) meta[k] = v;
     const text = f.status === "replaced" ? `~~${f.text}~~` : f.text;
     const badge = f.status === "unverified" ? " *(unverified)*" : f.status === "disputed" ? " *(disputed – needs review)*" : "";
     lines.push(`- ${text}${badge} <!-- aiw:${JSON.stringify(meta)} -->`);
