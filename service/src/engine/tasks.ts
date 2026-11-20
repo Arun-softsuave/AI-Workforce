@@ -1,6 +1,7 @@
 import { db, audit, tx } from "../core/db.js";
 import { newId, nowIso, safeJson } from "../core/util.js";
 import { publish } from "../live/bus.js";
+import { wakeWaitersOf, WAKE_STATES } from "./wake.js";
 
 /** Task lifecycle (PRD §7). Every transition is validated and audited. */
 export const STATES = [
@@ -117,6 +118,14 @@ export function createTask(t: { projectId: string; source: string; sourceId?: st
 export class TransitionError extends Error {}
 
 export function transition(id: string, to: State, note?: string, patch: Partial<Pick<Task, "error" | "step_index" | "playbook" | "size">> = {}): Task {
+  const before = getTask(id)?.state;
+  const t = transitionRow(id, to, note, patch);
+  // 21 Nov (B5): work waiting for this item (same files) looks again at once instead of at its next poll
+  if (before !== to && WAKE_STATES.has(to)) wakeWaitersOf(t.id);
+  return t;
+}
+
+function transitionRow(id: string, to: State, note: string | undefined, patch: Partial<Pick<Task, "error" | "step_index" | "playbook" | "size">>): Task {
   return tx(() => {
     const t = getTask(id);
     if (!t) throw new TransitionError(`Task ${id} not found`);

@@ -107,18 +107,61 @@ export function testDbLockKey(env?: Record<string, string>): string | undefined 
  */
 export async function withTestDbLock<T>(key: string | undefined, fn: () => Promise<T>, opts: { waitMs?: number; staleMs?: number; pollMs?: number } = {}): Promise<T> {
   if (!key) return fn();
-  const waitMs = opts.waitMs ?? 60 * 60_000, staleMs = opts.staleMs ?? 45 * 60_000, pollMs = opts.pollMs ?? 2000;
   const { createHash } = await import("node:crypto");
-  const dir = path.join(ensureDir(path.join(paths.home(), "locks")), `testdb-${createHash("sha1").update(key).digest("hex").slice(0, 16)}`);
+  return withDirLock(`testdb-${createHash("sha1").update(key).digest("hex").slice(0, 16)}`, `test database ${key}`, fn, opts);
+}
+
+/** A machine-wide lock (a folder under the plugin home – works across processes); a stale one is taken over. */
+async function withDirLock<T>(name: string, what: string, fn: () => Promise<T>, opts: { waitMs?: number; staleMs?: number; pollMs?: number } = {}): Promise<T> {
+  const waitMs = opts.waitMs ?? 60 * 60_000, staleMs = opts.staleMs ?? 45 * 60_000, pollMs = opts.pollMs ?? 2000;
+  const dir = path.join(ensureDir(path.join(paths.home(), "locks")), name);
   const start = Date.now();
   let held = false;
   while (!held) {
     try { fs.mkdirSync(dir); held = true; break; } catch (e: any) { if (e?.code !== "EEXIST") break; }   // can't lock at all: run unlocked
     try { if (Date.now() - fs.statSync(dir).mtimeMs > staleMs) { fs.rmSync(dir, { recursive: true, force: true }); continue; } } catch { continue; }
-    if (Date.now() - start > waitMs) { logger.warn(`test database ${key} still busy – running anyway`); break; }
+    if (Date.now() - start > waitMs) { logger.warn(`${what} still busy – running anyway`); break; }
     await new Promise((r) => setTimeout(r, pollMs));
   }
   try { return await fn(); } finally { if (held) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+}
+
+/**
+ * B6 (21 Nov): only ONE browser run at a time on this computer – screenshot captures and E2E / browser-test commands.
+ * Each starts a browser and usually the app; two at once on a computer with ~2 GB free memory made both slow and flaky.
+ */
+export function withBrowserLock<T>(fn: () => Promise<T>, opts: { waitMs?: number; staleMs?: number; pollMs?: number } = {}): Promise<T> {
+  return withDirLock("browser", "the browser (another browser run)", fn, { waitMs: 90 * 60_000, staleMs: 60 * 60_000, ...opts });
+}
+
+/** A command that runs a browser (Playwright, Cypress… directly, through a package script, or an "e2e" script). */
+export function isBrowserCommand(wt: string, cmd: string): boolean {
+  const full = resolvedTestCommand(wt, cmd);
+  return BROWSER_RUNNER_CMD.test(full) || /\b(test|run)[:-]e2e\b|\be2e\b/i.test(cmd);
+}
+
+/**
+ * The browser specs a change touched or that are named after a changed file (B3: run them before the whole E2E suite –
+ * a failure there costs minutes, not the whole suite).
+ */
+export function browserSpecsForChange(wt: string, changed: string[], max = 10): string[] {
+  const dirs = browserTestDirs(wt);
+  const isSpec = (f: string) => {
+    const rel = f.replace(/\\/g, "/");
+    if (!/\.[cm]?[jt]sx?$/.test(rel) || !fs.existsSync(path.join(wt, rel))) return false;
+    if (dirs.some((d) => rel.startsWith(`${d}/`))) return /\.(spec|test|e2e)\.[cm]?[jt]sx?$/.test(rel);
+    try { return /\.(spec|test|e2e)\.[cm]?[jt]sx?$/.test(rel) && BROWSER_RUNNER_IMPORT.test(fs.readFileSync(path.join(wt, rel), "utf8").slice(0, 200_000)); } catch { return false; }
+  };
+  const picked = new Set(changed.filter(isSpec));
+  if (dirs.length) {
+    const all = G.git(wt, ["ls-files", "--", ...dirs], { allowFail: true }).split("\n").map((s) => s.trim()).filter(Boolean);
+    for (const f of changed.filter((x) => !picked.has(x))) {
+      const stem = path.basename(f).replace(/\.[^.]+$/, "").replace(/\.(d|module)$/, "").toLowerCase();
+      if (stem.length < 4 || /^(index|main|page|layout|utils?|types|constants?)$/.test(stem)) continue;
+      for (const t of all) if (path.basename(t).toLowerCase().startsWith(`${stem}.`) && isSpec(t)) picked.add(t);
+    }
+  }
+  return [...picked].slice(0, max);
 }
 
 // ------------------------------------------------------------------ the project (from its test profile)

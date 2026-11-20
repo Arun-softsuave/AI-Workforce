@@ -73,6 +73,15 @@ r("POST", /^\/api\/pause$/, (_m, b) => { pauseAll(b.until); return { ok: true };
 r("POST", /^\/api\/resume$/, async () => { resumeAll(); await tick(); return { ok: true }; });
 r("POST", /^\/api\/poll$/, async () => { const res = await pollAll(); await tick(); return res; });
 r("POST", /^\/api\/kick$/, async () => { await tick(); return { ok: true }; });
+// 21 Nov (B1): before a stop / restart – no new job or step starts; answers when no step runs any more (or at the time
+// limit, default 10 minutes). `aiw service stop|restart` calls it first.
+r("POST", /^\/api\/drain$/, async (_m, b) => {
+  const D = await import("../kernel/drain.js");
+  const ms = Number(b.timeoutMs);
+  const res = await D.drain(Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 60 * 60_000) : D.DRAIN_TIMEOUT_MS);
+  audit("service", "service.drain", undefined, res);
+  return { ok: true, ...res };
+});
 // standing rules (directives), why an item is where it is, the item tree (dashboard + CLI over the API)
 r("GET", /^\/api\/rules$/, async () => (await import("./ops.js")).rulesView());
 r("POST", /^\/api\/rules$/, async (_m, b) => (await import("./ops.js")).addRule({ rule: String(b.rule ?? ""), value: b.value, ref: b.ref, scope: b.scope, until: b.until }, "dashboard"));

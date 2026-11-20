@@ -17,7 +17,7 @@ import { markInboxRead, notify } from "../notify/router.js";
 import { desktopToast } from "../notify/channels.js";
 import { onboardProject, confirmBrain, brainSummary, askBrain, refreshProject } from "../brain/brain.js";
 import { runTicket } from "../intake/intake.js";
-import { installAutostart, uninstallAutostart, startService, stopService, autostartInstalled } from "../daemon/service.js";
+import { installAutostart, uninstallAutostart, startService, stopService, restartService, autostartInstalled } from "../daemon/service.js";
 import { detectStack } from "../brain/codemap.js";
 
 const CLAUDE_LOGIN_WARNING = `Using your Claude Code login for background work:
@@ -105,7 +105,7 @@ Setup
   aiw setup                         Show onboarding progress and the next step (resumable)
   aiw doctor                        Check prerequisites (Node, git, disk, network, proxy)
   aiw doctor <project> [--smoke] [--verbose]   Can this project's tests run here? (versions, packages, .env names, database)
-  aiw service install|start|stop|status|uninstall
+  aiw service install|start|stop|restart|status|uninstall   (stop/restart let running steps finish first; --now skips that)
   aiw model --provider claude|claude-login|mock [--key-stdin] [--small ID --medium ID --large ID]
                                     claude = API key · claude-login = your Claude Code login · mock = offline dry run
   aiw profile --name N --roles r1,r2 [--tz Area/City] [--hours 09:00-18:00]
@@ -265,7 +265,9 @@ export async function main(argv: string[]): Promise<number> {
         out({ autostart: f, ...r }, json); return 0;
       }
       if (sub === "start") { out(await startService(), json); return 0; }
-      if (sub === "stop") { out(await stopService(), json); return 0; }
+      // 21 Nov (B1): stop / restart let the running steps finish first (up to 10 min); --now skips that
+      if (sub === "stop") { out(await stopService({ now: !!a.now }), json); return 0; }
+      if (sub === "restart") { out(await restartService({ now: !!a.now }), json); return 0; }
       if (sub === "uninstall") { await stopService(); uninstallAutostart(); out("Service stopped and autostart removed.", json); return 0; }
       const rt = readRuntime();
       const alive = !!rt && pidAlive(rt.pid);

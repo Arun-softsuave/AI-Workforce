@@ -74,13 +74,14 @@ export function uniqueBranch(repoDir: string, wanted: string): string {
 }
 
 /** Isolated workspace per task. The user's own working copy is never touched. */
-export function createWorktree(repoDir: string, projectId: string, taskId: string, branch: string, baseRef: string, linkDirs: string[] = []): string {
+export function createWorktree(repoDir: string, projectId: string, taskId: string, branch: string, baseRef: string, linkDirs: string[] = [], opts: { installPackages?: boolean } = {}): string {
   const wt = path.join(ensureDir(path.join(paths.worktrees(), projectId)), taskId);
   if (fs.existsSync(wt)) removeWorktree(repoDir, wt);
   git(repoDir, ["worktree", "add", "-b", branch, wt, baseRef]);
   // JS packages: the folder's OWN install from its lockfile (19 Nov: a link to the main clone's node_modules made Next.js
   // load itself twice – every page crashed in the E2E tests and screenshots); a link only when installing fails.
-  ensureOwnPackages(wt, repoDir);
+  // 21 Nov (B7): a caller that installs them itself, asynchronously (engine/nodeEnv.ts), passes installPackages: false
+  if (opts.installPackages !== false) ensureOwnPackages(wt, repoDir);
   // Other installed dependencies (e.g. a Python virtualenv) are reused from the main clone through a link.
   for (const d of linkDirs) {
     const src = path.join(repoDir, d), dst = path.join(wt, d);
@@ -290,8 +291,27 @@ export function deleteScreenshotBranch(repoDir: string, repoFullName: string, br
   return true;
 }
 
-/** Async variant for long-running build/test commands inside the worktree. */
-export function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_000, env: Record<string, string> = {}): Promise<{ code: number; output: string }> {
+/**
+ * Async variant for long-running build/test commands inside the worktree.
+ * 21 Nov (B4): `opts.cacheKey` (a label for what the command is, e.g. "ci:Lint") turns on the results cache
+ * (git/cmdCache.ts): a command that already PASSED on exactly this code is not run again – the result says so. Only
+ * passes are stored, never with uncommitted changes. `reuse: false` only stores (the caller checked the cache itself);
+ * `cacheEnv` replaces `env` in the key (e.g. without a temporary database's name, which differs every run).
+ */
+export interface RunOpts { cacheKey?: string; reuse?: boolean; cacheEnv?: Record<string, string>; /** the command text for the key when the real one has a per-run part (a report file name) */ cacheCmd?: string }
+export async function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_000, env: Record<string, string> = {}, opts: RunOpts = {}): Promise<{ code: number; output: string; reused?: boolean }> {
+  if (opts.cacheKey === undefined) return runCommandNow(cmd, cwd, timeoutMs, env);
+  const C = await import("./cmdCache.js");
+  const key = C.commandKey(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env, opts.cacheKey);
+  const at = opts.reuse === false ? undefined : C.cachedPass(key);
+  if (at) return { code: 0, output: C.reusedLine(at), reused: true };
+  const r = await runCommandNow(cmd, cwd, timeoutMs, env);
+  // stored only when the run left the code as it found it (a formatter that rewrote files proved nothing about the old tree)
+  if (r.code === 0 && key && C.commandKey(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env, opts.cacheKey) === key) C.rememberPass(key);
+  return r;
+}
+
+function runCommandNow(cmd: string, cwd: string, timeoutMs: number, env: Record<string, string>): Promise<{ code: number; output: string }> {
   if (!cwd || !fs.existsSync(cwd)) return Promise.resolve({ code: 1, output: `working directory missing (${cwd || "none"})` });
   return new Promise((resolve) => {
     const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
