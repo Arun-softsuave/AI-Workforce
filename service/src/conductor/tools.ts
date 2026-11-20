@@ -23,10 +23,10 @@ import { recordUndo, lastUndo, clearUndo, type ConductorCall } from "./state.js"
  * functions; the model only chooses which tool and with what arguments. Destructive or ambiguous calls come back with
  * one short question (`ask`) instead of acting; the caller stores it and a "yes" (or a number) runs it.
  */
-export const TOOL_NAMES = ["find", "preview_scope", "start", "decide", "set_directive", "prefs", "control", "fix_pr", "review", "qa", "adopt", "status", "explain", "lookup"] as const;
+export const TOOL_NAMES = ["find", "preview_scope", "start", "decide", "set_directive", "prefs", "control", "fix_pr", "review", "qa", "adopt", "status", "explain", "lookup", "plugin_help"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 /** Tools that only read: their results can be fed back to the Conductor for a second round. */
-export const READ_TOOLS = new Set<string>(["find", "preview_scope", "status", "explain", "lookup"]);
+export const READ_TOOLS = new Set<string>(["find", "preview_scope", "status", "explain", "lookup", "plugin_help"]);
 
 export interface ToolArgs {
   ref?: string; refs?: string[]; text?: string; query?: string;
@@ -1033,6 +1033,15 @@ async function toolLookup(args: ToolArgs, ctx: ToolCtx): Promise<ToolResult> {
   return said(await answerQuestion(args.query ?? args.text ?? ctx.original, ctx.who, t ? { task: t } : {}));
 }
 
+/**
+ * 21 Nov: "how does auto mode work?", "what changed?", "what commands are there?" – the matching sections of the plugin
+ * handbook (built from the plugin's own docs, commands and history). Keyword search, at most ~6 KB, no model call.
+ */
+async function toolPluginHelp(args: ToolArgs, ctx: ToolCtx): Promise<ToolResult> {
+  const { pluginHelp } = await import("../knowledge/pluginHandbook.js");
+  return said(await pluginHelp(args.query ?? args.text ?? ctx.original));
+}
+
 // ------------------------------------------------------------------ dispatch
 
 export async function runTool(call: ToolCall, ctx: ToolCtx): Promise<ToolResult> {
@@ -1059,6 +1068,7 @@ export async function runTool(call: ToolCall, ctx: ToolCtx): Promise<ToolResult>
       case "status": r = toolStatus(args); break;
       case "explain": r = await toolExplain(args, ctx); break;
       case "lookup": r = await toolLookup(args, ctx); break;
+      case "plugin_help": r = await toolPluginHelp(args, ctx); break;
       case "clone_repo": r = cloneRepo(args); break;
       default: r = said(`(unknown tool ${String((call as any).tool)})`, false);
     }

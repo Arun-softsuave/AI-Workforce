@@ -29,8 +29,22 @@ try {
     }
     for (const i of items) lines.push(`- ${i.kind}: ${i.title}`);
     if (items.length) lines.push("Mention these to the user briefly at a natural moment. Use /aiw-inbox or the aiw MCP tools for details; never approve without the user's explicit instruction.");
+    // 21 Nov: the knowledge page (built by the service) changed since it was last published – only this interactive
+    // session has the Artifact tool, so it is asked to publish it. Reads meta only; never builds here (10 s limit).
+    try {
+      const { sessionStartLines } = await import("../knowledge/pageState.js");
+      lines.push(...sessionStartLines(await sessionId()));
+    } catch { /* the page is optional */ }
     console.log(lines.join("\n"));
   }
 } catch {
   // Never block a Claude Code session because of the plugin.
+}
+
+/** The session id Claude Code passes on stdin (JSON), so the prompt hook does not repeat the same reminder at once. */
+async function sessionId(): Promise<string | undefined> {
+  if (process.stdin.isTTY) return undefined;
+  const read = (async () => { let raw = ""; for await (const c of process.stdin) raw += c; return raw; })();
+  const raw = await Promise.race([read, new Promise<string>((r) => setTimeout(() => { process.stdin.destroy(); r(""); }, 1_000).unref())]);
+  try { return JSON.parse(raw || "{}").session_id || undefined; } catch { return undefined; }
 }

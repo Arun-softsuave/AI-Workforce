@@ -41,6 +41,11 @@ export async function dailyRefresh(now = Date.now()): Promise<number> {
       audit("service", "ci.rules_changed", p.id, {});
     }
   }
+  // 21 Nov: the plugin handbook and the knowledge page, once a day as well (rebuilt only when their inputs changed)
+  try {
+    const { refreshKnowledge } = await import("../knowledge/knowledgePage.js");
+    await refreshKnowledge();
+  } catch (e: any) { logger.warn("daily knowledge refresh failed", { error: e?.message }); }
   return n;
 }
 
