@@ -464,7 +464,8 @@ test("23: the live app signs in fresh for every run – a saved refresh token is
   assert.match(qs, /const put = \(k: `qa\.\$\{string\}`, v: string\) => \{ if \(keep\) setSecret\(k, v\); \};/, "a throwaway account is never saved");
   assert.match(qs, /made: \{ email, password, totp: totpSecret \}/, "kept in memory for this run's renewals");
   const ls = src("engine/localStack.js");
-  assert.match(ls, /if \(stack\.ownDb\) account = undefined;/);
+  // 21 Nov: a temporary database tries the kept account first; a throwaway one only when that account is refused
+  assert.match(ls, /const makeOne = !!failed && !\/authenticator code\/i\.test\(failed\.reason\) && \(!account \|\| failed\.cause === "account" \|\| \(!!stack\.ownDb && failed\.cause === "unknown"\)\);/);
   assert.match(ls, /createDemoAccount\(frontend, backend, api, \{ keep: !stack\.ownDb \}\)/);
   assert.match(ls, /getSession\(frontend, backend, api, account, \{ fresh: true \}\)/);
   assert.match(ls, /const renew = async \(\) => \{[\s\S]{0,200}getSession\(frontend, backend, api, signIn, \{ fresh: true, totp: totpSecret \}\)/);

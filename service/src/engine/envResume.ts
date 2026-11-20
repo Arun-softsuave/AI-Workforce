@@ -16,6 +16,25 @@ export function environmentBlocked(): Task[] {
   return listTasks({ states: ["PAUSED"] }).filter((t) => waitsForOf(t) === "env");
 }
 
+/**
+ * 21 Nov: work paused with a time to try again (data.blocked.retryAfter – e.g. PR screenshots after the sign-in
+ * service throttled or did not answer) goes back in the queue once that time has passed. Generic: any pause that sets
+ * retryAfter. The blocked record stays (without retryAfter) so the next failure knows how many tries were made; a
+ * two-repository part resumes its lead too (the lead waits at its publish).
+ */
+export function resumeRetryDueTasks(now = Date.now()): string[] {
+  const refs: string[] = [];
+  for (const t of listTasks({ states: ["PAUSED"] })) {
+    const b = t.data?.blocked;
+    if (!b?.retryAfter || Number.isNaN(Date.parse(b.retryAfter)) || Date.parse(b.retryAfter) > now) continue;
+    mergeData(t.id, { blocked: { ...b, retryAfter: null, retriedAt: new Date(now).toISOString() } });
+    if (t.data.leadId) { try { resumeTask(t.data.leadId); } catch { /* already moving */ } }
+    try { resumeTask(t.id); } catch (e: any) { logger.warn("retry-after resume failed", { task: t.id, error: e.message }); continue; }
+    refs.push(t.source_ref ?? t.id);
+  }
+  return refs;
+}
+
 export async function resumeEnvironmentBlockedTasks(
   check: (repo: string, project: any) => Promise<EnvResult> = (repo, project) => checkEnvironment(repo, { project, force: true }),
 ): Promise<number> {

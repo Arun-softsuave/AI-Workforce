@@ -12,6 +12,8 @@ process.env.AIW_BROWSER ??= "no-browser-in-tests";        // the ticket report i
 process.env.AIW_DISABLE_FILE_SHARE = "1";
 process.env.AIW_NO_TOOL_INSTALL = "1";                     // tests never download tools (uv)
 process.env.AIW_NO_DOCKER = "1";                           // tests never start Docker
+process.env.AIW_NO_CLOUD_CHECK = "1";                      // tests never call a cloud's identity check (a fetch is injected where tested)
+process.env.AIW_FAST_RETRY = "1";                          // sign-in retries wait milliseconds, not minutes
 process.env.AIW_PLAYBOOKS = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..", "playbooks");
 
 export const testHome = home;

@@ -12,6 +12,7 @@ import { logger } from "../core/log.js";
 import * as G from "../git/git.js";
 import { detectCiPipeline } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
+import type { SignInCause, KeyCheck } from "./cloudKeys.js";
 
 /**
  * Testing on THIS computer, for ANY project – everything follows the repository's test profile (testProfile.ts:
@@ -554,6 +555,16 @@ export async function suiteEnvironment(project: ProjectConfig, wt: string, tag: 
 
 // ------------------------------------------------------------------ the running backend (QA live checks)
 
+/**
+ * The settings a backend runs with on this computer: its .env, with the secret settings saved with `aiw qa env` or sent
+ * in Teams (e.g. fresh cloud keys) winning. One merge for starting it, its email proof and the cloud-key check (21 Nov).
+ */
+export function backendEnv(project: ProjectConfig, dotenv: Record<string, string> = readDotEnv(project.local.path)): Record<string, string> {
+  let saved: Record<string, string> = {};
+  try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
+  return { ...dotenv, ...saved };
+}
+
 export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean }
 
 /**
@@ -578,9 +589,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   for (const d of links) { const src = path.join(repo, d); if (fs.existsSync(src) && !fs.existsSync(path.join(wt, d))) { try { fs.symlinkSync(src, path.join(wt, d), "junction"); } catch { /* optional */ } } }
   const cleanups: (() => void)[] = [() => { try { G.removeWorktree(repo, wt); } catch { /* best effort */ } }];
   // secret settings for local testing (e.g. fresh cloud credentials), saved with `aiw qa env` – they win over .env
-  let saved: Record<string, string> = {};
-  try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
-  const env: Record<string, string> = { ...dotenv, ...saved };
+  const env: Record<string, string> = backendEnv(project, dotenv);
   if (prof.language === "python") env.PYTHONPATH = wt;
   let dbWhere = "no database";
   let ownDb = false;
@@ -665,7 +674,12 @@ export function backendOf(frontend: ProjectConfig): ProjectConfig | undefined {
 
 // ------------------------------------------------------------------ a frontend with its real local backend
 
-export interface Live { env: Record<string, string>; note: string; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void> }
+export interface Live { env: Record<string, string>; note: string; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void>;
+  /** the last renew's failure (21 Nov: it was only logged) – the screenshots name it */ lastProblem?: LiveFailure }
+/** Why the live local app could not be used: the reason, and for a sign-in failure its classified cause with the backend's own log line. */
+export interface LiveFailure { reason: string; cause?: SignInCause; evidence?: string; /** no backend is paired with this frontend – fake answers are the only way */ noBackend?: boolean }
+/** What askForLogin decided: keys asked for (proved bad), or a short note with the real cause. */
+export interface LoginDecision { askedForKeys: boolean; cause: SignInCause; evidence?: string; keys?: KeyCheck }
 
 /**
  * For a frontend: start its backend locally (the same ticket's backend change when there is one, else the latest base
@@ -680,20 +694,49 @@ export interface Live { env: Record<string, string>; note: string; stop: () => P
  * Ask in Teams for a login to the live local app. `waiting`: the ticket that waits for it (a frontend PR needs its
  * screenshots) – then it is asked again at most once an hour; otherwise at most once a week (the work goes on).
  */
-export async function askForLogin(frontend: ProjectConfig, why: string, waiting?: string): Promise<void> {
-  const k = `qa.login.asked:${frontend.id}`;
-  const last = getMeta(k);
-  if (last && Date.now() - new Date(last).getTime() < (waiting ? 3_600_000 : 7 * 86_400_000)) return;
-  setMeta(k, new Date().toISOString());
-  setMeta("qa.token.asked", frontend.id);
+/**
+ * 21 Nov: keys are asked for ONLY when they are proved bad – the cloud's own identity check says expired / invalid, or
+ * the sign-in's cause (read from the backend's log) is expired / invalid keys. Any other cause (throttling, a reused
+ * authenticator code, the sign-in service down, a refused account) gets a short note with the real cause and its
+ * evidence instead, at most once an hour per frontend, and the work tries again by itself. On 20 Nov the user was asked
+ * for "fresh AWS keys" for every ticket while the keys were fine.
+ */
+export async function askForLogin(frontend: ProjectConfig, why: string, waiting?: string, signIn?: { cause?: SignInCause; evidence?: string }): Promise<LoginDecision> {
   const backend = backendOf(frontend);
+  const { classifySignIn, checkCloudKeys, CAUSE_TEXT } = await import("./cloudKeys.js");
+  const c = signIn?.cause ? { cause: signIn.cause, evidence: signIn.evidence } : classifySignIn({ text: why });
+  let check: KeyCheck | undefined;
+  if (backend) { try { check = await checkCloudKeys(backend); } catch (e: any) { logger.warn("cloud key check failed", { backend: backend.id, error: e.message }); } }
+  const provedBad = check?.state === "expired" || check?.state === "invalid";
+  const needKeys = provedBad || c.cause === "keys_expired" || c.cause === "keys_invalid";
+  const decision: LoginDecision = { askedForKeys: needKeys, cause: c.cause, evidence: c.evidence, keys: check };
   const { notify } = await import("../notify/router.js");
+  const recently = (k: string, ms: number) => { const last = getMeta(k); if (last && Date.now() - new Date(last).getTime() < ms) return true; setMeta(k, new Date().toISOString()); return false; };
+  if (!needKeys) {
+    audit("service", "qa.login.not_keys", undefined, { frontend: frontend.id, cause: c.cause, keys: check?.state });
+    if (recently(`qa.login.noted:${frontend.id}`, 3_600_000)) return decision;
+    await notify({ kind: "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login-note:${frontend.id}:${Date.now()}`,
+      title: `ℹ️ ${waiting ?? frontend.id}: the live sign-in failed – not a key problem, nothing needed from you`,
+      body: [
+        `Cause: ${CAUSE_TEXT[c.cause]}.${c.evidence ? ` Evidence: \`${c.evidence}\`` : ""}`,
+        check ? `Cloud keys: ${check.state} (${check.evidence}).` : "",
+        waiting ? `${waiting} waits for its screenshots and tries again by itself.` : "The work goes on; those checks are marked not tested in the live local app.",
+      ].filter(Boolean).join("\n") }).catch(() => {});
+    return decision;
+  }
+  if (recently(`qa.login.asked:${frontend.id}`, waiting ? 3_600_000 : 7 * 86_400_000)) return decision;
+  setMeta("qa.token.asked", frontend.id);
   // 19 Nov: only the backend's cloud keys are asked for – the plugin makes and keeps its own test account (email,
   // password, MFA). WHICH keys is read from the backend's own .env (AWS, Azure, Google… whatever it uses).
   const keys = backend ? cloudKeyNames(backend) : [];
   const what = keys.length ? (keys.every((k) => k.startsWith("AWS_")) ? "AWS keys" : "cloud keys") : "cloud keys";
+  // the proof: which check said so, and its own words
+  const proof = provedBad
+    ? `Checked: ${check!.check ?? "the cloud's identity check"} says the keys are **${check!.state}** – \`${check!.evidence}\``
+    : `The backend's own log says ${CAUSE_TEXT[c.cause]}${c.evidence ? ` – \`${c.evidence}\`` : ""}${check ? ` (identity check: ${check.state})` : ""}`;
   await notify({ kind: waiting ? "needs_info" : "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login:${frontend.id}:${Date.now()}`, title: waiting ? `🔑 ${waiting}: please send fresh ${what} for the PR screenshots` : `🔑 Please send fresh ${what} for testing ${frontend.id}`,
     body: [
+      proof,
       `To sign in to the real app on this computer I run ${backend?.id ?? "the backend"} locally, and its sign-in needs working ${what}. ${why.length < 300 ? `Right now: ${why}.` : ""}`,
       waiting ? `**${waiting} waits** – its PR goes out with real screenshots, so it continues as soon as you reply.` : "Until then the work continues, and those checks are marked **not tested in the live local app**.",
       keys.length
@@ -701,6 +744,7 @@ export async function askForLogin(frontend: ProjectConfig, why: string, waiting?
         : `**Reply here with the keys the backend needs**, one per line, as \`SET NAME=value\` (the names its .env uses).`,
       "I create and keep my own test account (a qa-demo-…@example.com address that receives no mail, its password and MFA) – nothing else is needed from you. The keys are saved in the Windows credential vault on this computer only; this chat's log keeps just the names.",
     ].join("\n\n") }).catch(() => {});
+  return decision;
 }
 
 /**
@@ -726,9 +770,40 @@ export function liveLoginProblem(frontend: ProjectConfig, shots?: { taken?: bool
   return hit ? hit.replace(/^not tested in the live local app – /, "").replace(/ \(fake API answers were used\)$/, "") : undefined;
 }
 
-export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true): Promise<Live | { reason: string }> {
+/** A failure that is the network, not an answer (a backend that has just started can drop the first requests). */
+const NETWORK_FAILURE = /fetch failed|ECONNRESET|ECONNREFUSED|socket hang up|other side closed|aborted/i;
+
+/**
+ * A sign-in step tried again by its CAUSE (21 Nov – before, only network failures were retried and every other failure
+ * became "send fresh AWS keys"): the network → 3× after 5 s; throttling → after 30 / 60 / 120 s; a reused authenticator
+ * code → once in the next 30 s window. `max` caps each kind (1 for the quick renew before a browser run). Every other
+ * cause comes back at once, classified, with the backend's own log line as evidence.
+ */
+export async function signInByCause<T extends object>(f: () => Promise<T | { reason: string; status?: number; code?: string; sameWindow?: boolean }>, backendLog: () => string, max = 3): Promise<T | (LiveFailure & { status?: number; code?: string })> {
+  const { classifySignIn, retryDelay, sleep } = await import("./cloudKeys.js");
+  const { nextTotpWindowMs } = await import("./qaSession.js");
+  const tries = { network: 0, throttled: 0, totp: 0 };
+  for (;;) {
+    const r = await f();
+    if (!("reason" in r)) return r as T;
+    const fail = r as { reason: string; status?: number; code?: string; sameWindow?: boolean };
+    const c = classifySignIn({ status: fail.status, code: fail.code, text: fail.reason, backendLog: backendLog().slice(-40_000), sameWindowAsLastCode: fail.sameWindow });
+    if (NETWORK_FAILURE.test(fail.reason) && fail.status === undefined && tries.network < max) { tries.network++; await sleep(retryDelay(5_000)); continue; }
+    if (c.cause === "throttled" && tries.throttled < max) { await sleep(retryDelay([30_000, 60_000, 120_000][tries.throttled++] ?? 120_000)); continue; }
+    if (c.cause === "totp_reused" && tries.totp < 1) { tries.totp++; await sleep(retryDelay(Math.min(nextTotpWindowMs() + 500, 31_000))); continue; }
+    return { ...fail, cause: c.cause, evidence: c.evidence };
+  }
+}
+
+/** A sign-in failure in words: what failed, the cause and the backend's own line. */
+export function signInReason(f: LiveFailure): string {
+  const words: Record<string, string> = { throttled: "throttled by the sign-in service", keys_expired: "the cloud keys have expired", keys_invalid: "the cloud keys are missing or not valid", totp_reused: "an authenticator code was used twice", account: "the test account was refused", service_down: "the sign-in service did not answer", unknown: "cause unclear" };
+  return `${f.reason}${f.cause ? ` – cause: ${words[f.cause]}` : ""}${f.evidence ? ` (evidence: "${f.evidence}")` : ""}`;
+}
+
+export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true): Promise<Live | LiveFailure> {
   const backend = backendOf(frontend);
-  if (!backend) return { reason: "no backend repository is paired with this frontend" };
+  if (!backend) return { reason: "no backend repository is paired with this frontend", noBackend: true };
   let account = demoAccount(frontend);
   let sha = partSha;
   if (!sha && ticketKey) {
@@ -748,34 +823,43 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   const api = `${stack.origin}${apiPath}`;
   // a signed-in session: saved → renewed → demo login (+ authenticator code); otherwise ask once and go on without
   const { getSession, createDemoAccount } = await import("./qaSession.js");
-  // a temporary database knows none of the saved accounts: a throwaway account for this run (never saved, so the
-  // shared database's account is kept); otherwise a FRESH sign-in – never a saved refresh token (20 Nov: two runs
-  // reused one, the backend's reuse protection revoked every session of the account → 401 on every call)
-  if (stack.ownDb) account = undefined;
+  // a FRESH sign-in – never a saved refresh token (20 Nov: two runs reused one, the backend's reuse protection revoked
+  // every session of the account → 401 on every call). Every failure is retried by its cause (signInByCause).
+  // 21 Nov: a temporary database ALSO tries the kept account first – many backends keep the users in their identity
+  // provider and add the local row at the first sign-in. On 20 Nov every run on a temporary database signed up a NEW
+  // user in the real identity provider (never removed – no generic delete exists), filling its user pool and most
+  // likely causing the throttling. A throwaway account is made only when the kept one is refused as an account.
   let totpSecret: string | undefined;
-  // a backend that has just started can drop the first requests (20 Nov: "fetch failed" on the sign-up): a network
-  // failure – not an answer – is tried again, up to 3 times
-  const again = async <T,>(f: () => Promise<T | { reason: string }>): Promise<T | { reason: string }> => {
-    let r = await f();
-    for (let i = 0; i < 3 && typeof r === "object" && r !== null && "reason" in r && /fetch failed|ECONNRESET|ECONNREFUSED|socket hang up|other side closed|aborted/i.test(String((r as any).reason)); i++) {
-      await new Promise((ok) => setTimeout(ok, 5_000));
-      r = await f();
+  let signInPath: string;
+  let session: Awaited<ReturnType<typeof getSession>> | LiveFailure;
+  if (stack.ownDb && !account) { session = { reason: "a temporary database and no kept account to try", cause: "account" }; signInPath = "no kept account"; }
+  else { session = await signInByCause(() => getSession(frontend, backend, api, account, { fresh: true }), stack.log); signInPath = stack.ownDb ? "the kept account on a temporary database" : "the kept account"; }
+  const failed = "reason" in session ? session as LiveFailure : undefined;
+  // no account yet, or the account itself was refused: the plugin makes its own test account through the app's real
+  // sign-up (kept for the .env database, a throwaway for a temporary one). Throttling, bad keys, a sign-in service that
+  // is down or a reused code would refuse a new account just the same – no sign-up then.
+  // (an authenticator code that was refused is not the account being unknown – no new account for that either)
+  const makeOne = !!failed && !/authenticator code/i.test(failed.reason) && (!account || failed.cause === "account" || (!!stack.ownDb && failed.cause === "unknown"));
+  if (failed && makeOne) {
+    const made = await signInByCause(() => createDemoAccount(frontend, backend, api, { keep: !stack.ownDb }), stack.log);
+    if ("reason" in made) session = { ...(made as LiveFailure), reason: `${failed.reason}; ${(made as LiveFailure).reason}` };
+    else {
+      session = made;
+      signInPath = stack.ownDb ? "a throwaway account for the temporary database (not saved)" : "a new kept account";
+      if (made.made) { account = { email: made.made.email, password: made.made.password, source: "made for this run" }; totpSecret = made.made.totp; }
+      else account = demoAccount(frontend);
     }
-    return r;
-  };
-  let session = stack.ownDb ? { reason: "a temporary database has no account yet" } as { reason: string } : await again(() => getSession(frontend, backend, api, account, { fresh: true }));
-  // no account yet (or the saved one is refused): the plugin makes its own test account through the app's real sign-up
-  if ("reason" in session && (stack.ownDb || !account || /login failed \(HTTP 401/.test(session.reason))) {
-    const made = await again(() => createDemoAccount(frontend, backend, api, { keep: !stack.ownDb }));
-    session = "reason" in made ? { reason: `${session.reason}; ${made.reason}` } : made;
-    if (!("reason" in made) && made.made) { account = { email: made.made.email, password: made.made.password, source: "made for this run" } as any; totpSecret = made.made.totp; }
-    else account = demoAccount(frontend);
   }
   if ("reason" in session) {
+    // the backend's log is read BEFORE it is stopped (21 Nov: stop() ran first and its real error lines were lost)
+    const f = session as LiveFailure;
+    const reason = `no login for the live local app: ${signInReason(f)}`;
+    logger.info("live sign-in failed", { project: frontend.id, path: signInPath, cause: f.cause });
     await stack.stop();
-    if (ask) await askForLogin(frontend, session.reason);
-    return { reason: `no login for the live local app: ${session.reason}` };
+    if (ask) await askForLogin(frontend, f.reason, undefined, { cause: f.cause, evidence: f.evidence });
+    return { reason, cause: f.cause, evidence: f.evidence };
   }
+  logger.info("live sign-in", { project: frontend.id, path: signInPath });
   const env: Record<string, string> = {
     E2E_API: api, AIW_API: api, AIW_LIVE: "1",
     E2E_ACCESS_TOKEN: session.access, E2E_REFRESH_TOKEN: session.refresh ?? "",
@@ -790,14 +874,23 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   // before each browser run: a new sign-in (a run is shorter than a session lives, so the browser never has to refresh,
   // and no refresh token is ever used twice)
   const signIn = account;
+  // 21 Nov: a failed renew is classified and tried again once by its cause, and kept on live.lastProblem (the
+  // screenshots name it) – it was only logged before
   const renew = async () => {
     if (!signIn) return;
-    const s = await getSession(frontend, backend, api, signIn, { fresh: true, totp: totpSecret });
-    if ("reason" in s) { logger.warn("renewing the live session failed", { project: frontend.id, reason: s.reason }); return; }
+    const s = await signInByCause(() => getSession(frontend, backend, api, signIn, { fresh: true, totp: totpSecret }), stack.log, 1);
+    if ("reason" in s) {
+      const f = s as LiveFailure;
+      live.lastProblem = { reason: `renewing the live sign-in failed: ${signInReason(f)}`, cause: f.cause, evidence: f.evidence };
+      logger.warn("renewing the live session failed", { project: frontend.id, cause: f.cause });
+      return;
+    }
+    live.lastProblem = undefined;
     env.E2E_ACCESS_TOKEN = s.access; env.E2E_REFRESH_TOKEN = s.refresh ?? "";
     try { env.AIW_SESSION_COOKIES = JSON.stringify(await frontendSessionCookies(frontend, api, s)); } catch { /* keep the last */ }
   };
-  return { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop, log: stack.log, renew };
+  const live: Live = { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop, log: stack.log, renew };
+  return live;
 }
 
 /**

@@ -94,6 +94,9 @@ export async function takeQaCredentials(text: string, who: string): Promise<stri
     try { cur = JSON.parse(getSecret(`qa.${target.id}.env`) ?? "{}"); } catch { /* none yet */ }
     setSecret(`qa.${target.id}.env`, JSON.stringify({ ...cur, ...c.env }));
     saved.push(`${Object.keys(c.env).join(", ")} → ${target.id}'s local test settings`);
+    // 21 Nov: when the keys arrived and when they expire (if the message says) – the next key check tests the new ones
+    const { noteKeysReceived } = await import("./cloudKeys.js");
+    noteKeysReceived(target, c.env, text);
   }
   if (c.account) {
     const email = c.account.email ?? getSecret(`qa.${frontend.id}.email`) ?? undefined;
