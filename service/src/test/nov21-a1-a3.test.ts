@@ -240,13 +240,14 @@ test("8: work paused with a time to try again goes back in the queue once that t
   t = transition(t.id, "RUNNING", "test");
   t = transition(t.id, "PAUSED", "Approved – the PR waits only for its screenshots");
   const due = new Date(Date.now() + 15 * 60_000).toISOString();
-  mergeData(t.id, { blocked: { reason: "screenshots", cause: "throttled", retryAfter: due, retries: 0 } });
+  mergeData(t.id, { blocked: { reason: "screenshots", cause: "throttled", retryAfter: due, retries: 0 }, shotRetries: 0 });
   assert.deepEqual(resumeRetryDueTasks(), [], "not yet");
   assert.deepEqual(resumeRetryDueTasks(Date.now() + 16 * 60_000), ["KAN-920"]);
   const after = getTask(t.id)!;
   assert.equal(after.state, "QUEUED");
-  assert.equal(after.data.blocked.retries, 0, "the try count stays for the next failure");
-  assert.equal(after.data.blocked.retryAfter, null);
+  // the resume clears the pause marker (autoResume); the try count is kept beside it so the back-off keeps growing
+  assert.equal(after.data.shotRetries, 0, "the try count stays for the next failure");
+  assert.ok(!after.data.blocked?.retryAfter, "no retry time left behind");
   // the back-off and its end
   const now = Date.parse("2026-11-21T10:00:00Z");
   assert.equal(retryAfterFor("throttled", 0, now), "2026-11-21T10:15:00.000Z");

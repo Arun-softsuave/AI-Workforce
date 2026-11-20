@@ -452,7 +452,7 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
   } catch (e: any) { logger.warn("screenshots after approval failed", { item: t.id, error: e.message }); }
   const s: Screenshots | undefined = getTask(t.id)?.data.screenshots;
   const ref = t.source_ref ?? t.id;
-  if (s?.taken) { if (getTask(t.id)?.data.blocked?.reason?.match(/^(qa-login|screenshots)$/)) mergeData(t.id, { blocked: null }); return undefined; }
+  if (s?.taken) { if (getTask(t.id)?.data.blocked?.reason?.match(/^(qa-login|screenshots)$/)) mergeData(t.id, { blocked: null }); if (getTask(t.id)?.data.shotRetries != null) mergeData(t.id, { shotRetries: null }); return undefined; }
   const login = liveLoginProblem(p, s);
   if (login) {
     // 21 Nov: keys are asked for only when a check proves them bad; otherwise the real cause is said and the PR tries
@@ -464,9 +464,12 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
       return { status: "pause", reason: `Approved – the PR waits only for its screenshots: fresh cloud keys are needed (asked in Teams – ${decision.keys && ["expired", "invalid"].includes(decision.keys.state) ? `checked: ${decision.keys.evidence}` : `the backend's log: ${decision.evidence ?? "–"}`}). Nothing is pushed yet.\n${login}` };
     }
     const { retryAfterFor, CAUSE_TEXT } = await import("./cloudKeys.js");
-    const prev = getTask(t.id)?.data.blocked;
-    const attempt = prev?.reason === "screenshots" && typeof prev.retries === "number" ? prev.retries + 1 : 0;
+    // the try count lives outside data.blocked: a resume clears the pause marker (autoResume), the count must survive
+    // it or every retry would start the back-off again and never end
+    const prevTries = getTask(t.id)?.data.shotRetries;
+    const attempt = typeof prevTries === "number" ? prevTries + 1 : 0;
     const retryAfter = retryAfterFor(decision.cause, attempt);
+    mergeData(t.id, { shotRetries: attempt });
     const why = truncate(`the live sign-in failed – ${CAUSE_TEXT[decision.cause]}${decision.evidence ? ` (evidence: "${decision.evidence}")` : ""}; cloud keys: ${decision.keys ? `${decision.keys.state} – ${decision.keys.evidence}` : "not checked"}`, 600);
     const blocked = { reason: "screenshots", why, cause: decision.cause, at: new Date().toISOString(), ...(retryAfter ? { retryAfter, retries: attempt } : {}) };
     mergeData(t.id, { blocked });
