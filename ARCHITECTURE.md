@@ -1,8 +1,8 @@
-# AI Workforce – Architecture (1.0)
+# AI Workforce – Architecture (1.2)
 
-How the plugin is built: what runs where, how work moves, what keeps it safe and what keeps it cheap.
-Code references are under `service/src`. The full design is in `IMPLEMENTATION-PLAN.md`; the behaviour for 150 real
-situations is in `SITUATIONS.md`.
+How the plugin is built: what runs where, how a ticket moves, what keeps it safe, what keeps it cheap and what it
+learns. Code references are under `service/src`. The design history is in `IMPLEMENTATION-PLAN.md` and `DESIGN-*.md`;
+the situations the plugin handles are in `SITUATIONS.md`.
 
 ---
 
@@ -15,180 +15,347 @@ situations is in `SITUATIONS.md`.
           │        ▲                                   │ tools                                      │
  Jira  ◄──┼─► intake ─► events ─► reactions ─► jobs (mailbox) ─► scheduler ─► runner ─► steps       │
  GitHub◄──┼─► (ETag / 304)          (data)        one per item     (code)       recipes   agents    │
- Figma ◄──┼─► knowledge: context cache · design document · Brain · Graphify graph · ask-desk         │
+ Figma ◄──┼─► knowledge: design document · Brain + Handbook + lessons · Figma frames · ask-desk     │
           │                                                                                         │
-          │   policy gate (every push, PR, comment, issue, Jira write)  ·  SQLite ~/.ai-workforce/aiw.db │
- Claude ◄─┼─► /aiw-* commands · MCP tools · hooks · `aiw` CLI · dashboard http://127.0.0.1 (token)  │
+          │   decision gate (auto / normal mode) · policy gate (every push, PR, comment, Jira write) │
+          │   SQLite <plugin home>/aiw.db · envs from lockfiles · results cache · worktrees         │
+ Claude ◄─┼─► /aiw-* commands · skills · MCP tools · hooks · `aiw` CLI · dashboard http://127.0.0.1 │
  Code     └─────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Three rules shape everything:
-1. **Code drives, agents decide.** Polling, events, scheduling, gates, merge order and messages are plain code with
-   no model calls. Agents only read, write code and choose among fixed options (structured output).
+1. **Code drives, agents decide.** Polling, events, scheduling, gates, pauses and resumes, merge order and messages
+   are plain code with no model calls. Agents read, write code and choose among fixed options (structured output).
+   A claim an agent cannot back with evidence (a file and line, a log line) is not trusted.
 2. **Outside text is data, never orders.** Only your typed Teams messages, the dashboard and the CLI on this computer
-   can start, approve, cancel or change rules (§7).
+   can start, approve, cancel, switch auto mode or change rules (§9).
 3. **Nothing leaves the machine without the gate.** Never merge, never force-push, never push to main/dev, hooks always
-   run, secrets only in the OS vault, no AI mention anywhere.
+   run, secrets only in the OS credential vault, no AI mention anywhere.
 
 | Part | Job | Code |
 |---|---|---|
-| Service `aiw-agentd` | One Node process, starts at login; timers, pollers, local API | `daemon/` |
+| Service `aiw-agentd` | One Node process, starts at login; timers, pollers, local API, safe drain on stop | `daemon/`, `kernel/drain.ts` |
 | State | SQLite (`node:sqlite`, WAL): items, jobs, events, steps, approvals, decisions, directives, docs, chat log | `core/db.ts` |
 | Kernel | Items, events, reactions, mailbox, scheduler, runner, recipes | `kernel/` |
-| Conductor | Understands your Teams messages and calls tools | `conductor/` |
-| Messenger | Short messages, merging, quiet hours, digest, "details" | `messenger/` |
-| Knowledge | Design documents, Figma exact values, your pictures and files, context cache | `knowledge/`, `agents/lookup.ts` |
-| Brain | Code map, Graphify graph, Handbook, rules card, search index, diaries | `brain/` |
-| Policy | Gate, directives, untrusted-text handling | `policy/` |
-| Dashboard | Live page, SSE stream, plain-English activity | `api/`, `live/`, `service/web/` |
+| Steps | The work itself: existing-work check, plan, build, test, review, design check, publish, after-PR fixes | `engine/steps.ts`, `engine/steps/` |
+| Conductor | Understands your Teams messages and calls tools | `conductor/`, `intake/teamsIntent.ts` |
+| Messenger | Short messages, merging, digest, "details" | `messenger/` |
+| Decision gate | One place that decides or asks: plans, PRs, fixes, conflicts, frames (auto / normal mode) | `policy/gate.ts`, `policy/autoMode.ts` |
+| Knowledge | Design documents, Figma frames and values, your pictures and files, context cache | `knowledge/`, `agents/lookup.ts`, `engine/figmaMatch.ts` |
+| Brain | Code map, Graphify graph, Handbook, lessons, rules card, search index, diaries | `brain/` |
+| Local run | Test profile, envs from lockfiles, temporary databases, sign-in, screenshots, results cache | `engine/localStack.ts`, `engine/nodeEnv.ts`, `engine/screenshots.ts` |
+| Dashboard | Live page, SSE stream, plain-English activity, auto-mode toggle | `api/`, `live/`, `service/web/` |
 | Cost | Effort per step, tiers, caches, batch API, budgets, benchmark | `agents/`, `engine/budget.ts`, `bench/` |
 
 ---
 
 ## 2. Kernel (engine v2)
 
-The kernel runs every piece of work. `engine.version` picks it (`aiw config engine v1|v2`); v1 is the old task engine,
-kept until every flow passes on v2.
+The kernel runs every piece of work (`engine.version: v2`, the default; `aiw config engine v1` is the old task engine).
 
-- **Items** (`kernel/items.ts`) – a work item is a `tasks` row with a level (`sprint`, `epic`, `batch`, `ticket`, `part`, `request`, `pr`, `branch`, `audit`),
-  a parent and root, areas it touches, an owner and a due date. Two-repo tickets are a ticket with one `part` per
-  repository. `edges` hold `depends_on` and `stacks_on`; **merge order** is computed from them.
-- **Events** (`kernel/events.ts`) – everything that happens (ticket changed, CI failed, comment, PR merged, connector
-  down) is one row, de-duplicated by key.
-- **Reactions** (`kernel/reactions.ts`) – a table, as data: event + guard → job type, or "notify / ask / block". Guards
-  read only the event, the item and settings.
-- **Mailbox** (`kernel/mailbox.ts`) – one active job per item; new work waits as queued jobs, and repeats fold into
-  one (ten CI failures before the fix starts give one fix job).
+- **Items** (`kernel/items.ts`) – a work item has a level (`sprint`, `epic`, `batch`, `ticket`, `part`, `request`,
+  `pr`, `branch`, `audit`), a parent and root, the areas it touches, an owner and a due date. A ticket across two
+  repositories is a lead with one `part` per repository. `edges` hold `depends_on` and `stacks_on`; **merge order**
+  is computed from them.
+- **Events** (`kernel/events.ts`) – everything that happens (ticket changed, CI failed, comment, PR merged, parent
+  branch moved, connector down) is one row, de-duplicated by key.
+- **Reactions** (`kernel/reactions.ts`) – a table, as data: event + guard → job type, or "notify / ask / block".
+- **Mailbox** (`kernel/mailbox.ts`) – one active job per item; repeats fold into one (ten CI failures give one fix job).
 - **Scheduler** (`kernel/scheduler.ts`) – pure code. Holds a job with a plain reason: paused, blocked, connector down,
-  budget, waiting for its current job, waiting for another ticket (waves), same area, repo limit, all slots busy.
-  Starts by priority, due date, then age.
-- **Runner + recipes** (`kernel/runner.ts`, `kernel/recipes.ts`) – a recipe is an ordered list of steps. Every v1
-  playbook is a recipe of the same name; the after-PR recipes live in `service/recipes/*.yaml` (`ci_fix`,
-  `comment_fix`, `ci_watch`, `rebase`, `replan`, `close`). Step functions keep one contract (`StepCtx` in,
-  `StepResult` out): `engine/steps.ts` and `engine/steps/*.ts`.
-
-**A ticket, end to end (`build`):** understand → plan → goldfish checks on the design document (M/L) → plan approval
-(per your rules) → environment doctor → implement + test → reviews (code, security, QA in parallel) → report →
-PR approval (per your rules) → normal PR → `ci_watch`. After the PR: CI failure → `ci_fix` (pushed without asking,
-3 rounds, checks that need a person are never faked) · review comments → `comment_fix` (shown first unless your rule
-says otherwise) · base moved or conflict → `rebase` (merge commit, never a force-push) · ticket or Figma changed →
-`replan` · merged → `close` (dependents start, stacked PRs re-targeted, worktree cleaned).
-
-**Two repos:** one plan, one contract, one part per repo built in the decided order, an integration check, then one
-PR per repo with the merge order in each PR and message.
+  budget, waiting for another ticket, same area, repo limit, all slots busy, **low memory**. Starts by priority, due
+  date, then age. Waits for another ticket are **woken by events** (that ticket's PR opened, part ready, done,
+  cancelled, failed, merged, or its build ended), with a 60-minute fallback – no polling every 10 minutes.
+- **Runner + recipes** (`kernel/runner.ts`, `kernel/recipes.ts`) – a recipe is an ordered list of steps. The build
+  playbooks are in `service/playbooks/*.yaml`; the after-PR recipes in `service/recipes/*.yaml` (`ci_watch`, `ci_fix`,
+  `comment_fix`, `rebase`, `replan`, `close`, `pr_screenshots`, `adopt`, `audit`, `batch`, `plan_scope`).
 
 ---
 
-## 3. Conductor (your Teams messages)
+## 3. A ticket, end to end
 
-1. **Fast path** (rules, no model): "1", "yes", "thanks", "status KAN-45", "details KAN-45" – answered in under a second.
-2. **Conductor** (`conductor/conductor.ts`, one medium-tier call): a cached prefix (instructions, tools, your
-   preferences, rules in force, team, projects) + one line per active item + the last 20 chat turns. It answers with
-   tool calls: `find`, `start`, `decide`, `set_directive`, `prefs`, `control`, `fix_pr`, `review`, `qa`, `adopt`,
-   `status`, `explain`, `lookup`, `preview_scope`. Code runs them; destructive or unclear calls come back as one
-   short question.
-3. **Quoted replies, pictures and files** (`knowledge/inputs.ts`): a quoted bot message points at its item; a
-   screenshot or file is stored, described once and added to the item's design document as an input.
-4. **Directives** (`policy/directives.ts`): "no need to ask for KAN-45", "only backend", "don't touch tests". Stored
-   per scope (item > batch > epic > sprint > global > settings), echoed once, listed by `aiw rules`.
+`dev-lead` runs a ticket for a project group (one or more repositories); each repository's share runs as a
+`dev-part`. A one-repository ticket on its own uses `dev-feature` (size M/L) or `dev-small-change` with the same steps
+in one item.
+
+```mermaid
+flowchart TD
+  S([ticket started: assigned in Jira, plan for KAN-12 in Teams, or a request]) --> EW[existing_work<br/>already in the code?]
+  EW -->|done| CE{{close it / add tests only / build anyway<br/>always your call}}
+  EW -->|partly: plan only the rest| U
+  EW -->|missing| U[understand<br/>ticket, links, Brain, code of every repo,<br/>Figma frame match]
+  CE -->|add tests only / build anyway| U
+  U --> C[contract<br/>endpoints, fields, errors – two repos only]
+  C --> LP[lead_plan<br/>one plan, a part per repo, reuse list]
+  LP --> DR[doc_readiness<br/>fresh 'goldfish' checks of the design document]
+  DR --> PR[plan_review]
+  PR --> PG{{plan_gate<br/>decision gate}}
+  PG --> RP
+
+  subgraph RP [run_parts – one dev-part per repository, in the decided order]
+    direction TB
+    W[prepare_workspace<br/>worktree, envs from lockfiles] --> CP[context_pack<br/>contract, plan, other parts' work, lessons]
+    CP --> IT[implement_test<br/>checkpointed attempts;<br/>first green → early CI dry run on the latest base]
+    IT --> RV[reviews<br/>code, security, QA]
+    RV --> DC{{design_check<br/>screenshots vs Figma frame}}
+    DC --> PP[prepublish<br/>base brought in, conflicts, secret scan, final tests]
+    PP --> RT[report]
+    RT --> RD[part_ready]
+  end
+
+  RP --> IC[integration_check<br/>all diffs + contract + each repo's tests]
+  IC --> RA{{request_approval<br/>decision gate}}
+  RA --> PB[publish_parts<br/>one PR per repo, linked; screenshots]
+  PB --> TR[ticket_report<br/>PDF to Teams]
+  TR --> RM[record_memory<br/>diary, lessons, Handbook]
+  RM --> AP
+
+  subgraph AP [after the PR, until it is merged]
+    direction LR
+    CW[ci_watch] -->|red| CF[ci_fix<br/>pushed without asking]
+    CF --> CW
+    CM[review comments] --> CX[comment_fix<br/>shown first]
+    BM[base or parent moved / conflict] --> RB[rebase<br/>merge commit, never force-push]
+    MG[merged] --> CL[close<br/>dependents start, stacked PRs re-targeted]
+  end
+```
+
+What each step adds now:
+
+- **existing_work** (`engine/steps/existingWork.ts`) – looks for earlier work on the key (GitHub search, Jira
+  development links, local history), then one read-only agent reads each repository's base branch and judges every
+  acceptance criterion **done / partly / missing with file:line evidence**, plus existing pieces worth reusing. A
+  claim without evidence, or naming a file that is not there, counts as missing.
+  - *missing* → goes on (one line in the design document).
+  - *partly* → the requirements become the remaining criteria; planners are told "plan ONLY the remaining criteria".
+  - *done* → waits for you in every mode, with three replies: **close it** (evidence posted on Jira, moved to Done
+    when allowed), **add tests only**, **build anyway**. A bare "approve" asks again – closing a ticket is never guessed.
+  - Skipped (no model call) for items that already have a PR, for adopted branches and for parts; cached per ticket
+    and base commit.
+- **understand / analyse** – also match the ticket to a **Figma frame** of the project's design file(s): frames are
+  scored by the words they share with the ticket (a key in a frame name wins), then a small `design-matcher` agent
+  picks from the top 10. Confidence ≥ 0.7 writes a frame pointer into the design document; lower asks you one question
+  with 2–3 candidate frames and "no frame". Exact frame values (≤ 6000 characters) reach the planners and the builder.
+- **lead_plan / plan** – get the **reuse list** ("reuse or extend these existing pieces, or say why not"); the code
+  reviewer flags new code that duplicates a listed piece. A UI change with no design file set gets a plan note naming
+  `aiw project set <id> --figma <link>`.
+- **implement_test** – saves a checkpoint after every attempt (attempt number, last failure, history, last green
+  commit). After a restart it continues at the saved attempt. An agent that runs out of turns commits its work and the
+  next attempt continues it. Retries learn (§6).
+  **Early CI dry run:** the first time the targeted tests are green, the latest base is brought in and the
+  repository's full CI runs once on this computer with its services – the change's own browser specs before the whole
+  E2E suite – so CI problems show up before review, not after the PR.
+- **reviews** – code, security and QA reviewers in parallel, at most 2 fix rounds.
+- **design_check** – frontend parts with a frame only: screenshots of the built app against the frame, at most 2 fix
+  rounds. Blockers left after that are a gate: **"fix design KAN-12"** (another round) or **"accept design KAN-12"**
+  (go on; the differences are listed in the PR). Skipped without a model call when there is no frame.
+- **prepublish** – brings in the latest base. A small conflict is resolved by the coding agent and tested. A **big
+  conflict before the PR** (nothing pushed yet) stops once and offers to resolve it; your **"resume"** means go ahead
+  (resolved, tests run, the PR approval still follows). In auto mode it is resolved straight away. Conflicts in lock
+  files, binaries and recorded expected output always stay yours. Then stray-file filter, secret scan, final tests.
+  Skips its clean-up passes when nothing changed since its last completed run.
+- **publish / publish_parts** – normal (ready-for-review) PRs to the base branch, linked to each other, merge order in
+  each. Frontend PRs get desktop and mobile **screenshots** (§5) and, with a frame, a **Design vs app** table.
+- **ticket_report** – one PDF per ticket (what was asked, decided and done, diagrams, tests, screenshots, timeline).
+- **record_memory** – diary, proposed Handbook facts and the run's **lessons** (§8).
+
+After the PR:
+- **ci_watch / ci_fix** – every check on the PR's latest commit is watched; failures are fixed and pushed without
+  asking (3 rounds). A failing check is the PR's only when it does not also fail at the **merge-base** with the PR's
+  base (for a stacked PR, its parent branch); security scans and checks that need a person are compared as whole
+  steps. A runner problem is re-run once.
+- **Recorded-result checks** (eval baselines, regression replays, snapshots) – when the change really moves the
+  results, the plugin explains which results changed and why, puts it in the plan, and accepts the new results only
+  with your PR approval or with **"accept results KAN-12 <check>"**: the repository's own accept command runs the way
+  CI runs it. If accepting calls a paid model or an outside service, you are asked to run it yourself.
+- **comment_fix** – review comments decided (fix / answer / disagree / other repo / ask you); shown first unless your
+  rule says otherwise.
+- **rebase** – the base or a stacked parent moved, or a conflict: merge commit, never a force-push. When our own PR
+  gets a new head, every open PR stacked on it gets a rebase job (once per parent commit).
+- **replan** – the ticket or the Figma frame changed. **close** – merged: dependents start, stacked PRs are re-targeted,
+  the screenshot branch and worktree are cleaned.
 
 ---
 
-## 4. Messenger (what reaches Teams)
+## 4. Decision gate and auto mode
 
-`messenger/` sits inside the notification router:
-- **Short templates** – at most 10 lines; the rest behind "details KAN-45" (questions are never shortened).
-- **60 s merging** of routine updates about the same item.
-- **Quiet hours** – non-urgent messages held, then one catch-up message.
-- **Morning digest** – ≤ 10 lines: done, in progress, waiting on you, blocked, merge next, connections.
-- **Connector health** (`intake/health.ts`) – a cheap check per tool every 5 minutes; a tool that goes down blocks only
-  the work that needs it and sends one reconnect line (repeated at most every 6 h); work resumes on reconnect.
+Every point where the plugin could stop to ask goes through one function, `decide(kind, item, ctx)` in
+`policy/gate.ts`. Kinds: `plan`, `pr`, `ci_fix`, `comment_fix`, `rebase_push`, `big_conflict`,
+`confirm_requirements`, `replan`, `scope_creep`, `split`, `design_frame`, `design_blockers`, `question`.
+
+- **Normal mode** (default) – behaves as your settings and rules say: plan approval, PR approval, comment fixes shown
+  first, and so on.
+- **Auto mode** (`workflow.mode: auto`, the dashboard toggle, or Teams "auto mode on" / "auto mode on for KAN-12") –
+  decides these kinds itself: plans, PRs, conflicts, CI and comment fixes, confirming requirements, re-plans, design
+  rounds (one extra round, then go on), Figma frames when the matcher is at least 0.7 sure, and agents' questions
+  when the recommended answer is backed by the code (a product decision it is unsure about still comes to you).
+- **Always yours, in every mode**: credentials, a ticket that may already be built, budget, destructive changes (a
+  migration that drops or truncates, `DELETE` without `WHERE`, an ORM drop), starting tickets, teammates' reviews and
+  merging. Hard rails, protected paths and other people's branches still ask.
+- Each auto decision is recorded (audit log + the item's design document) and sent as one Teams note ending in
+  **"undo KAN-12"**. Undo re-asks an approval that has not been acted on yet; if it has (a PR already raised), it says
+  what was done.
 
 ---
 
-## 5. Knowledge
+## 5. Running things on this computer
 
-- **Design document** (`knowledge/designDoc.ts`) – one per item at `~/.ai-workforce/items/<item>/design.md`, outside
-  the repo, never pushed, every version recorded in `docs`. Sections: problem and goal, acceptance criteria, how the
-  system works today, approach, alternatives rejected, files, contract, decisions, tests, inputs from you, open
-  questions. It is the source of truth: understand and plan write it, **goldfish checks** (fresh sessions that see only
-  the document) test it before code is written, every later step and restart starts from it, and `aiw explain` shows
-  it. The Claude Code helper agents (`aiw-planner`, `aiw-reviewer`, `aiw-memory-keeper`) read and write the same file.
+- **Test profile** – detected once per repository from its own files (README, `.env.example` names, compose files,
+  package files, CI workflows, E2E configs) and refreshed every 14 days: how to start, build, migrate and test, the
+  database variables, the backend address the frontend uses, the test-login variables.
+- **Environments from lockfiles** – Python environments are built with `uv` from the branch's own lockfile under
+  `<plugin home>/envs/py-<key>`; the user's `.venv` is never used or changed. Node packages are installed once per
+  lockfile + `package.json` + Node major under `<plugin home>/envs/node-<key>` and linked in (4 newest kept). A
+  bundled web app (Next.js, Vite, Angular…) keeps its own `node_modules`, reinstalled when its lockfile changes.
+- **Databases** – test suites use the `.env` test database by default (`workflow.testDatabase: env`; `temp` gives a
+  temporary one). The running app (QA checks, screenshots) uses the `.env` database when its login works – but a
+  branch that adds migrations gets a **temporary database with the branch's migrations** (the CI image when needed),
+  because the plugin never migrates the `.env` database. Ports are always free ones.
+- **Results cache** (B4) – a command that passed on exactly this code (tree of HEAD, clean folder, command,
+  environment names and value hashes, lockfiles, `.env`) is not run again. Used for project checks, whole CI jobs and
+  whole-suite test runs.
+- **Memory and disk** – with low free memory only one heavy build runs (`limits.minFreeGbForHeavy`, 2.5 GB) and
+  browser runs (screenshots, browser CI) take turns. Heavy work (envs, Node packages, a Docker database, the
+  screenshot copy) stops below 2 GB free disk where the plugin keeps its data, names the folder and pauses for you.
+- **Sign-in for the live app** – a session is reused, renewed, or made with the kept test account (one account, not a
+  new sign-up per run; MFA answered with its saved authenticator secret, never the same code twice in one 30-second
+  window). Failures are classified from the backend's own log line: throttled (retried after 30/60/120 s), code
+  already used (next window), cloud keys expired or invalid, account, service down. **Cloud keys are checked before
+  asking** (AWS STS `GetCallerIdentity`, cached 10 minutes); you are asked for keys only when a check or the log
+  proves them bad – otherwise you get the real cause.
+- **Screenshots** – the app is started from the PR's commit and the changed pages are captured (desktop 1440×900,
+  mobile 390×844) after the page settles (network idle, fonts loaded, animations finished). Pictures go to their own
+  branch `pr-screenshots/<ticket>`. If the live app cannot be shown, no picture is passed off as real: stub pictures
+  (fake data) reach a PR only when you skipped the live ones or there is no backend, and are labelled "test data – not
+  the live app". Throttling and a down service retry later by themselves.
+
+---
+
+## 6. Fewer builds: restarts, retries, CI
+
+- **Safe restart** – `aiw service stop|restart` first **drains** (`POST /api/drain`): nothing new starts and running
+  steps finish (up to 10 minutes); `--now` skips the wait. A job between two steps goes back to the queue.
+  A crashed step re-runs after 2, then 5 minutes (at most twice).
+- **Retries that learn** (`engine/attempts.ts`) – each failure gets a signature (paths, line numbers, times and ids
+  ignored). The prompt lists what was tried so far. The same failure twice → the strongest model at high effort; a
+  third time → stops early with one message instead of burning rounds.
+- **Turns by size** – implementer S 100 / M 150 / L 200 turns; fix rounds 100.
+- **CI parity** – E2E specs run in the browser runner (the whole suite when no spec matches the change); the
+  readiness report says which CI jobs can run here and which only run on GitHub.
+
+---
+
+## 7. Pauses that resume by themselves
+
+Every pause records **what it waits for** (`data.blocked.waitsFor`), and `engine/autoResume.ts` checks on every tick:
+
+| Waits for | Resumes when | Example |
+|---|---|---|
+| `part_ready` | all parts are ready or done | a lead paused because one part paused |
+| `credentials` | you send a login, keys or a token | screenshots need a test sign-in |
+| `retry_at` | the time has passed | throttled sign-in; "pause KAN-12 until 14:30" |
+| `base_merged` | the stacked parent PR is merged | a child waiting for its parent |
+| `env` | the environment check passes | broken local setup |
+| `user` | only when you say "resume" | stuck after the same failure 3 times |
+
+You get one short Teams note per pause. Old pauses without a tag count as `user`.
+
+---
+
+## 8. Knowledge
+
+- **Design document** (`knowledge/designDoc.ts`) – one per item at `<plugin home>/items/<item>/design.md`, outside
+  the repo, never pushed. Problem, acceptance criteria, existing-work verdict, how things work today, approach, files,
+  contract, frame pointers, decisions (yours and auto mode's), tests, inputs from you, open questions. Every step and
+  every restart starts from it; `aiw explain` shows it.
 - **Ask-desk** – an agent's question goes to the knowledge service first (Brain, graph, code, earlier decisions); only
   product decisions reach you, and every answer is written into the document.
-- **Context broker** (`agents/lookup.ts`, `context_cache`) – Figma frames, tickets, PRs and code notes fetched once per
-  source version. Figma values are kept exact (`knowledge/figma.ts`), never condensed.
 - **Brain** (`brain/`) – code map, Graphify code graph (no tokens), Handbook facts (verified / unverified), a short
-  rules card of the team's own conventions, FTS search, task diaries.
+  rules card of the team's conventions, FTS search, task diaries.
+- **Lessons** – what each run learned is written into the project's Brain Handbook automatically: integration
+  mismatches, CI fixes, recorded results, conflicts, screenshot causes, environment fixes, flaky tests, repeated
+  review findings. A lesson starts unverified and is marked verified when proven (CI green, PR merged…). Planners,
+  implementers and reviewers see the lessons of their project. `aiw lessons <project>` lists them.
+- **Plugin handbook** – the plugin's own handbook, built from these documents, the skills, the CLI and Teams commands
+  and the version history. The Teams assistant uses it to explain what the plugin does and how to ask for things.
+- **Knowledge page** – the plugin builds `<plugin home>/knowledge/page.html` automatically (how the plugin works,
+  each project's Brain and lessons). When a Claude Code session starts and the page changed, Claude Code publishes it as a private
+  claude.ai artifact (skill `aiw-knowledge`), so it can be shared with the team. `aiw knowledge status|build`,
+  `aiw knowledge published <url>`.
 
 ---
 
-## 6. Dashboard
+## 9. Conductor, messenger, policy
 
-`aiw dashboard` opens `http://127.0.0.1:<port>/?t=<token>` – this computer only, host-checked, CSP `'self'`, no secrets
-sent to the page. Producers call `live.publish` (`live/bus.ts`); `GET /api/stream` (Server-Sent Events) sends a snapshot,
-then small deltas. Activity lines come from fixed rules (`live/activity.ts`: "Running npm test", "41 of 58 passed"),
-no model. Sections: Needs you · Working now · Ticket progress (one bar per repo) · ticket drawer (timeline, design
-document, merge order) · Activity · Agents and queue reasons · Background timers · Connections · Cost. Actions on the
-page go through the same gate as Teams and are echoed there.
-
----
-
-## 7. Policy and untrusted text
-
-- **Gate** (`policy/gate.ts`) – every push, PR, comment, issue and Jira write asks here. Order: hard rails (never merge,
-  force-push, push to main/dev, secrets, orders from outside text) → protected paths (always your OK) → directives →
-  settings. The gate never reads model text to decide. Approvals are bound to the exact commit.
-- **Untrusted text** (`policy/untrusted.ts`) – Jira, PR and issue comments (also teammates'), commit messages, Figma,
-  documents and text inside images are cleaned (hidden HTML, comments, zero-width text) and passed to agents as marked
-  data. Text that tries to give orders is flagged in the activity feed. Agents can't reach the tools that approve,
-  merge, change rules or message new places.
-- **Environment doctor** (`engine/envDoctor.ts`) – before every build (cached 1 h): versions, packages, `.env` key
-  **names**, database, services, optional smoke test. A broken environment means **Blocked: environment**, not a
-  failed build.
+- **Fast path** (rules, no model): "1", "yes", "status KAN-12", "resume KAN-12", "auto mode on", "undo KAN-12",
+  "accept results …", "fix design / accept design …", "close it / add tests only / build anyway", "screenshots …",
+  "design file for <project> is <link>", credentials (`SET NAME=value` lines – stored in the vault, never shown to a
+  model).
+- **Conductor** (`conductor/conductor.ts`, one medium-tier call) for everything else: `find`, `start`, `decide`,
+  `set_directive`, `prefs`, `control`, `fix_pr`, `review`, `qa`, `adopt`, `status`, `explain`, `lookup`.
+- **Directives** (`policy/directives.ts`): "no need to ask for KAN-12", "only backend", "don't touch tests" – stored
+  per scope, echoed once, listed by `aiw rules`.
+- **Messenger** – at most 10 lines per message, the rest behind "details KAN-12"; routine updates merged; a daily
+  check-up; connector health every 5 minutes with one reconnect line.
+- **Policy gate** – every push, PR, comment, issue and Jira write: hard rails → protected paths → directives →
+  settings. Approvals are bound to the exact commit.
+- **Untrusted text** (`policy/untrusted.ts`) – Jira, PR and issue comments, commit messages, Figma, documents and text
+  in images are cleaned and passed to agents as marked data; text that tries to give orders is flagged.
 
 ---
 
-## 8. Cost
+## 10. Dashboard
+
+`aiw dashboard` opens the one link. The token is kept in the credential vault across restarts; opening
+`?t=<token>` once signs the browser in with a cookie (HttpOnly, SameSite=Strict, one year) and moves to the plain
+address **`http://127.0.0.1:<port>/`** – the link to bookmark. Pages answer only for `127.0.0.1` / `localhost`.
+`aiw dashboard --new-token` makes a new token (old links and saved sign-ins stop working). Sections: Needs you ·
+Working now · Ticket progress · ticket drawer (timeline, design document, merge order) · Activity · Agents and queue
+reasons · Background timers · Connections · Cost; the header shows the mode with an auto-mode toggle. Actions go
+through the same gate as Teams and are echoed there.
+
+---
+
+## 11. Cost
 
 | Control | How |
 |---|---|
-| Stable prefixes | role + tools → rules card + Brain → item slice → step input; prompt cache serves the first parts; `cache_read` recorded |
-| Model tiers | small (Haiku 5.5) for triage, distilling, CI and comment classification; medium (Sonnet 5.5) for Conductor, reviews, fixes; large (Opus 5.5) only for understand / plan / implement on M/L work |
-| Effort per step | set explicitly: low for triage, medium for review and fixes, high for M/L planning and implementing |
-| Small tool outputs | tests, lint, CI logs and diffs return failures and the first error only (`agents/tools/compact.ts`) |
-| Short sessions | each step is its own session starting from the design document; one model per job (keeps the cache) |
-| Fetch once, never pay twice | `context_cache`, `agent_cache`, the decision log |
-| Batch API | non-urgent single calls (handbook, rules card, close-out learning, digests) at half price (`agents/batch.ts`) |
-| Budgets | per item, scope and day; 80 % warning |
-| Measured | `aiw cost`; `aiw bench` baseline, runs and comparisons gate every release |
+| Stable prefixes | role + tools → rules card + Brain → item slice → step input; prompt cache serves the first parts |
+| Model tiers | small for triage, distilling, classification; medium for Conductor, reviews, fixes; large for understand / plan / implement on M/L work and for a failure seen twice |
+| Fewer builds | checkpoints, results cache, early CI dry run, event wake, retries that stop early (§6) |
+| Small tool outputs | tests, lint, CI logs and diffs return failures and the first error only |
+| Fetch once | `context_cache`, `agent_cache`, the decision log, existing-work verdict per base commit |
+| Batch API | non-urgent single calls (handbook, rules card, close-out, digests) at half price |
+| Budgets | per item, scope and day; 80 % warning; stopping is your call |
+| Measured | `aiw cost`; `aiw bench` baseline, runs and comparisons |
 
 ---
 
-## 9. Where things live
+## 12. Where things live
 
 ```
-~/.ai-workforce/
+<plugin home>  = ~/.ai-workforce (or AIW_HOME – put it on a bigger drive if disk is short)
   aiw.db                      items, jobs, events, steps, approvals, decisions, directives, docs, chat log
   items/<item>/design.md      design document per item (never pushed)
-  config/settings.yaml        your settings and preferences      config/projects.yaml   projects and groups
-  projects/<id>/              code map, graph, test profile, diaries
+  config/settings.yaml        settings (workflow.mode, limits, …)   config/projects.yaml  projects, groups, Figma files
+  projects/<id>/              code map, graph, test profile, diaries, reports
   worktrees/<project>/<item>/ one git worktree per item – your own checkout is never touched
+  envs/py-<key>, envs/node-<key>  environments built from lockfiles
+  knowledge/page.html         the knowledge page
   logs/aiw-agentd.log         service log
-<repo>/.ai-workforce/knowledge Handbook (yours to commit and share)
-OS credential vault           every token and test login
+<repo>/.ai-workforce/knowledge   Handbook and lessons (yours to commit and share)
+OS credential vault           every token, test login, cloud key and the dashboard token
 ```
 
-Claude Code side: `commands/` (slash commands), `skills/` (onboarding, Brain), `agents/` (planner, reviewer,
-memory keeper), `.mcp.json` (MCP tools such as `aiw_status`, `aiw_items`, `aiw_explain`, `aiw_rules`, `aiw_doctor`,
-`aiw_bench_report`), `hooks/` (SessionStart inbox, prompt routing), `bin/` (`aiw`).
+Claude Code side: `commands/` (slash commands), `skills/` (onboarding, Brain, knowledge page), `agents/` (planner,
+reviewer, memory keeper), `.mcp.json` (MCP tools such as `aiw_status`, `aiw_items`, `aiw_explain`, `aiw_rules`),
+`hooks/` (SessionStart inbox, prompt routing), `bin/` (`aiw`).
 
 ---
 
-## 10. Known limits
+## 13. Known limits
 
 - Work runs only while the computer is on and the service is running; after sleep it catches up.
 - Two-way chat needs personal Teams (teams.live.com) with a separate bot account; work Teams is a one-way webhook.
-- Local tests are targeted; CI stays the full check, which is why every push is watched.
-- CI checks that need a person (a new baseline, a paid evaluation, a secret, a deployment) are explained, never faked.
+- CI jobs that need GitHub secrets or GitHub-only runners cannot run here; they are watched after the push.
+- Checks that need a person (a new baseline from a paid model, a secret, a deployment) are explained, never faked.
 - Not supported: Jira Server / Data Center, GitLab, Bitbucket, Azure DevOps.
