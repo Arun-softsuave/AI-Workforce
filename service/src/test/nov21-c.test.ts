@@ -179,6 +179,32 @@ test("C1: \"close it\" posts the evidence on the Jira ticket, moves it to Done a
   } finally { clients.jira = realJira; }
 });
 
+test("C1: a bare \"approve\" never closes the ticket – it asks once more which of the three you meant", async () => {
+  const posted: string[] = [];
+  const realJira = clients.jira;
+  clients.jira = () => ({ addComment: async (key: string) => { posted.push(key); }, moveTo: async () => { posted.push("moved"); return { moved: true, status: "Done" }; } }) as any;
+  try {
+    const t = await waitingExisting();
+    const first = latestApproval(t.id)!;
+    // the dashboard's / Teams' plain Approve (no choice given)
+    const { decideAndApply } = await import("../engine/engine.js");
+    const res = await decideAndApply(t.source_ref!, "approved", "owner", "dashboard");
+    assert.ok(res.ok, res.message);
+    assert.doesNotMatch(res.message, /Closing/);
+    assert.match(res.message, /pick 1, 2 or 3/);
+    assert.equal(latestApproval(t.id)!.state, "approved");
+    const runner = new MockRunner();
+    const r = await STEPS.existing_work(ctxFor(getTask(t.id)!, runner));
+    assert.equal(r.status, "await_approval");
+    const again = latestApproval(t.id)!;
+    assert.notEqual(again.id, first.id);
+    assert.equal(again.state, "pending");
+    assert.equal(again.action, "confirm_existing");
+    assert.deepEqual(posted, [], "nothing posted or moved in Jira");
+    assert.equal(runner.calls.length, 0);
+  } finally { clients.jira = realJira; }
+});
+
 test("C1: \"add tests only\" continues with tests that prove the existing behaviour; \"build anyway\" continues as usual", async () => {
   const a = await waitingExisting();
   assert.match(await handleChatMessage(`add tests only ${a.source_ref}`, "owner"), /only tests/);

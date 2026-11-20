@@ -512,7 +512,9 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
     push_rebase: `✅ Pushing the updated branch for ${r} (a normal push, nothing forced) – I'll tell you when CI has run.`,
     post_jira_comment: `✅ Posting it to Jira for ${r}.`,
     confirm_existing: /^existing: tests/.test(reason ?? "") ? `✅ ${r}: only tests that prove the existing behaviour – planning them now.`
-      : /^existing: build/.test(reason ?? "") ? `✅ Building ${r} anyway – planning it now.` : `✅ Closing ${r} – the evidence goes on the Jira ticket; nothing is built.`,
+      : /^existing: build/.test(reason ?? "") ? `✅ Building ${r} anyway – planning it now.`
+      : /^existing: close/.test(reason ?? "") ? `✅ Closing ${r} – the evidence goes on the Jira ticket; nothing is built.`
+      : `${r}: "approve" could mean close it or build it – I'll ask you to pick 1, 2 or 3.`,
   };
   const rejectedText: Record<string, string> = {
     implement_plan: `✏️ Got it – re-planning ${r} with your feedback. The new plan comes here.`,

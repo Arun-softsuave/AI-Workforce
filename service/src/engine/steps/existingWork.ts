@@ -233,7 +233,16 @@ export async function existingWork(ctx: StepCtx): Promise<StepResult> {
     const A = await import("../../approvals/approvals.js");
     const a = A.getApproval(prior.approvalId);
     if (a?.state === "pending") return { status: "await_approval", approvalId: a.id };
-    if (a && a.state !== "pending") return applyChoice(ctx, prior, choiceOf(a));
+    if (a && a.state !== "pending") {
+      const choice = choiceOf(a);
+      if (choice) return applyChoice(ctx, prior, choice);
+      const again = A.requestApproval(t.id, "confirm_existing", {});
+      ctx.save({ existingWork: { ...prior, approvalId: again.id } });
+      const ref = t.source_ref ?? t.id;
+      await notify({ kind: "approval_needed", taskId: t.id, taskRef: ref, approvalId: again.id, approvalAction: "confirm_existing", dedupeKey: again.id,
+        title: `🔁 ${ref} – which one?`, body: `"Approve" could mean close it or build it, so I'm asking: reply **1** close it (nothing is built), **2** add tests only, or **3** build anyway.` });
+      return { status: "await_approval", approvalId: again.id };
+    }
   }
   if (prior?.choice) return prior.choice === "close" ? { status: "done", note: "closed – already built" } : { status: "ok", note: `already checked (you chose ${CHOICE_TEXT[prior.choice as Choice]})` };
 
@@ -333,10 +342,12 @@ export function parseExistingChoice(text: string): Choice | undefined {
  * The choice an approval carries: "existing: close|tests|build" (from the replies above); a plain approve is choice 1
  * (close it, as numbered in the message); a "change something" is build anyway, with your words as feedback.
  */
-export function choiceOf(a: { state: string; reason: string | null }): Choice {
+export function choiceOf(a: { state: string; reason: string | null }): Choice | undefined {
   const m = new RegExp(`^${CHOICE_PREFIX}(close|tests|build)`).exec(a.reason ?? "");
   if (m) return m[1] as Choice;
-  return a.state === "approved" ? "close" : "build";
+  // 21 Nov: a bare "approve" could mean "close it" or "go ahead and build" – closing a Jira ticket is never guessed, so
+  // it is asked once more; a "change something" is build anyway, with your words as feedback
+  return a.state === "approved" ? undefined : "build";
 }
 
 async function applyChoice(ctx: StepCtx, ew: Record<string, any>, choice: Choice): Promise<StepResult> {
