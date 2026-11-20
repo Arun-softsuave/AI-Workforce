@@ -339,6 +339,12 @@
     $('#pausedBar').hidden = !d.service.paused;
     $('#pauseBtn span').textContent = d.service.paused ? 'Resume new work' : 'Pause new work';
     $('#pauseBtnM').textContent = d.service.paused ? 'Resume' : 'Pause';
+    // 21 Nov (Phase D): the auto-mode switch
+    var auto = d.service.mode === 'auto';
+    $('#modeBtn span').textContent = auto ? 'Auto mode: on' : 'Auto mode: off';
+    $('#modeBtn').setAttribute('aria-pressed', auto ? 'true' : 'false');
+    $('#modeBtnM').textContent = auto ? 'Auto: on' : 'Auto: off';
+    $('#modeBadge').hidden = !auto;
     var V = $('#view'), y = window.scrollY;
     if (S.view === 'overview') {
       V.innerHTML = '<div class="col">' + strip() +
@@ -496,6 +502,15 @@
   $('#pauseBtn').addEventListener('click', togglePause);
   $('#pauseBtnM').addEventListener('click', togglePause);
   $('#resumeBtn').addEventListener('click', togglePause);
+
+  // 21 Nov (Phase D): auto mode on / off – told in Teams too
+  function toggleMode() {
+    var auto = S.data && S.data.service.mode === 'auto';
+    if (!auto && !window.confirm('Turn on auto mode? I will decide plans, PRs, conflicts and fixes myself. I still ask you for credentials, already-built tickets, budget and anything destructive; Start stays yours and I never merge.')) return;
+    api('POST', '/api/mode', { mode: auto ? 'normal' : 'auto' }).then(function (r) { toast((r && r.message) || (auto ? 'Auto mode off.' : 'Auto mode on.')); scheduleRefresh(100); }).catch(function (e) { toast(e.message); });
+  }
+  $('#modeBtn').addEventListener('click', toggleMode);
+  $('#modeBtnM').addEventListener('click', toggleMode);
 
   function applyTheme(t) { if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t); else document.documentElement.removeAttribute('data-theme'); }
   function switchTheme() {

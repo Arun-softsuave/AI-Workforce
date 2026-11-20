@@ -18,13 +18,14 @@ import { truncate } from "../../core/util.js";
 import { clients } from "../../connectors/registry.js";
 import * as G from "../../git/git.js";
 import { attributionHits, attributionInDiff } from "../../core/attribution.js";
-import { requestApproval, getApproval, decide, verifyBinding } from "../../approvals/approvals.js";
+import { requestApproval, getApproval, verifyBinding } from "../../approvals/approvals.js";
 import { notify } from "../../notify/router.js";
 import { untrusted } from "../../agents/runner.js";
 import type { ProjectConfig } from "../../core/config.js";
 import { commitMessageFor } from "../../brain/conventions.js";
 import type { StepCtx, StepResult } from "../steps.js";
 import { runningJob, jobEvents, prOf, jobFolderId, refOf } from "./common.js";
+import { decide as decideGate } from "../../policy/gate.js";
 
 /** How the team brings the base branch into a PR: "merge" (a merge commit, the safe default) or "rebase". */
 export function teamUpdateStyle(project: Pick<ProjectConfig, "conventions">): "merge" | "rebase" {
@@ -66,7 +67,10 @@ export function mergeMessages(project: Pick<ProjectConfig, "conventions">, task:
 
 /** Your explicit order on this job: "resolve the conflicts yourself" (payload.resolveAll). */
 function resolveAllOrdered(ctx: StepCtx): boolean {
-  return jobEvents(runningJob(ctx.task.id)).some((e) => e.type === "user_command" && e.payload.command === "rebase" && e.payload.resolveAll === true);
+  if (jobEvents(runningJob(ctx.task.id)).some((e) => e.type === "user_command" && e.payload.command === "rebase" && e.payload.resolveAll === true)) return true;
+  // 21 Nov (Phase D): auto mode resolves bigger conflicts too (lock files, binaries and recorded output stay yours;
+  // the tests run before anything is pushed). Recorded when the push is decided (rebase_publish).
+  return decideGate("big_conflict", ctx.task, { settings: ctx.settings, project: ctx.project }).proceed;
 }
 
 /** Remember on the ticket whether its PR still conflicts (for "is it resolved?" and the "no conflicts now" line). */
@@ -280,12 +284,24 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       if (prev?.state !== "approved") {
         const ap = requestApproval(ctx.task.id, "push_rebase", { repo: r.repo, branch: r.branch, baseSha: r.headSha, headSha: G.headSha(wt), diffHash: G.diffHash(wt, r.headSha) });
         ctx.save({ rebaseApprovalId: ap.id });
-        await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ref, approvalId: ap.id, approvalAction: "push_rebase", dedupeKey: ap.id,
-          title: `🔀 PR #${r.num}: merged ${r.base} in and resolved ${r.resolved.length} conflicted file${r.resolved.length === 1 ? "" : "s"} – push?`, body: `${r.resolved.map((n: string) => `- ${n}`).join("\n")}\n\n${ctx.project.local.testCommand ? "The tests passed here." : "No test command is set for this project, so no tests ran here – please look at the change."} Reply 1 to push (a normal push, never forced), or 2 to drop it.`, url: r.url });
-        return { status: "await_approval", approvalId: ap.id };
+        // 21 Nov (Phase D): auto mode pushes the resolved merge itself (a normal push, never forced) – unless the branch
+        // is someone else's; the approval row shows "policy:auto_mode"
+        const auto = decideGate(r.big ? "big_conflict" : "rebase_push", ctx.task, { settings: ctx.settings, project: ctx.project, owner: (ctx.task as any).owner ?? undefined });
+        if (auto.auto && auto.proceed) {
+          const { approveByPolicy } = await import("../../approvals/approvals.js");
+          const { recordAutoDecision } = await import("../../policy/autoMode.js");
+          approveByPolicy(ap.id, "auto_mode");
+          await recordAutoDecision(ctx.task, r.big ? "big_conflict" : "rebase_push", auto.why, { approvalId: ap.id, action: "push_rebase",
+            what: `resolved ${r.resolved.length} conflicted file${r.resolved.length === 1 ? "" : "s"} with ${r.base} and pushing PR #${r.num}` });
+        } else {
+          await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ref, approvalId: ap.id, approvalAction: "push_rebase", dedupeKey: ap.id,
+            title: `🔀 PR #${r.num}: merged ${r.base} in and resolved ${r.resolved.length} conflicted file${r.resolved.length === 1 ? "" : "s"} – push?`, body: `${r.resolved.map((n: string) => `- ${n}`).join("\n")}\n\n${ctx.project.local.testCommand ? "The tests passed here." : "No test command is set for this project, so no tests ran here – please look at the change."} Reply 1 to push (a normal push, never forced), or 2 to drop it.`, url: r.url });
+          return { status: "await_approval", approvalId: ap.id };
+        }
+      } else {
+        const bind = verifyBinding(prev, wt);
+        if (!bind.ok) return { status: "pause", reason: `STALE: ${bind.reason}` };
       }
-      const bind = verifyBinding(prev, wt);
-      if (!bind.ok) return { status: "pause", reason: `STALE: ${bind.reason}` };
     }
     const log = G.git(wt, ["log", "--format=%B", `${r.headSha}..HEAD`], { allowFail: true });
     if (attributionHits(log).length) return { status: "fail", reason: "Hard rule: a commit message mentions Claude/AI" };

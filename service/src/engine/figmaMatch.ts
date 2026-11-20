@@ -142,6 +142,17 @@ export async function findDesignFrames(ctx: StepCtx, projects: ProjectConfig[], 
     if ("pointer" in choice) { await savePointers(ctx, [choice.pointer], `matched by name (${choice.why || "confident"})`); return undefined; }
   } else choice = chooseFrame([], undefined);
   if ("pointer" in choice) return undefined;
+  // 21 Nov (Phase D): auto mode never asks which frame – below the threshold it goes on without one and the PR says so
+  // (a pick at or above 0.7 was already taken by chooseFrame in both modes)
+  if (uiChange) {
+    const { isAutoMode } = await import("../policy/gate.js");
+    if (isAutoMode(t, { settings: ctx.settings, project: ctx.project })) {
+      ctx.save({ frameQuestion: null, designFrameChoice: { how: "auto-none", at: new Date().toISOString() } });
+      const { recordAutoDecision } = await import("../policy/autoMode.js");
+      await recordAutoDecision(t, "design_frame", "no frame matched surely (below 0.7), so I did not guess", { what: "went on without a Figma frame (the PR says so)" });
+      return undefined;
+    }
+  }
   // not asked (not a UI change for a lead, or no question rounds left): remembered, so a re-run makes no new call
   if (!uiChange || clarifyRoundsLeft(t, ctx.settings) <= 0) { ctx.save({ designFrameChoice: { how: "not asked", at: new Date().toISOString() } }); return undefined; }
   ctx.save({ frameQuestion: { askedAt: new Date().toISOString(), candidates: choice.candidates } });

@@ -21,7 +21,8 @@ import { figmaNodeFromText } from "../connectors/figmaDesktop.js";
 import { isConnected } from "../connectors/registry.js";
 import { getSecret } from "../core/secrets.js";
 import { requestApproval, latestApproval, verifyBinding, decide, approveByPolicy, pendingChanges, markChangesApplied } from "../approvals/approvals.js";
-import { needsApproval, canCreatePr, protectedHits as policyProtectedHits } from "../policy/gate.js";
+import { needsApproval, canCreatePr, protectedHits as policyProtectedHits, decide as decideGate, isAutoMode } from "../policy/gate.js";
+import { recordAutoDecision } from "../policy/autoMode.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { reportDigest } from "./personCheck.js";
 import { checkBudget } from "./budget.js";
@@ -1080,6 +1081,8 @@ export function noDesignNote(t: Task): string | undefined {
   const lead = t.data.leadId ? getTask(t.data.leadId) : undefined;
   if (itemFramePointers(t).length || (lead && itemFramePointers(lead).length)) return undefined;
   const base = "🎨 No design was given for this – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
+  // 21 Nov (Phase D): auto mode did not guess a frame it was unsure about
+  if ((t.data.designFrameChoice ?? lead?.data.designFrameChoice)?.how === "auto-none") return "🎨 No frame in the design file matched surely, so auto mode did not guess one – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
   if ((t.data.designFrameChoice ?? lead?.data.designFrameChoice)?.how === "none") return "🎨 No frame in the design file fits this (you said so) – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
   // no design file for this project: say how to set it once, so the next tickets are checked against Figma
   if (isConnected("figma") && !(p.figma?.fileKeys ?? []).length) return `${base} To compare with Figma next time, set the project's design file once: \`aiw project set ${p.id} --figma <figma link>\`.`;
@@ -1378,6 +1381,14 @@ async function requestLeadApproval(ctx: StepCtx): Promise<StepResult> {
       approveByPolicy(ap.id, g.rule ?? "pr_approval");
       return { status: "ok", note: g.by === "directive" ? "PR approval skipped by your rule" : g.by === "settings" ? "PR approval skipped by your settings" : g.reason };
     }
+    // 21 Nov (Phase D): auto mode raises every repository's PR itself – protected paths and destructive migrations still ask
+    const diff = parts.map((p) => (p.worktree && p.data.baseSha ? G.diffAgainst(p.worktree, p.data.baseSha) : "")).join("\n");
+    const auto = decideGate("pr", ctx.task, { settings: ctx.settings, project: ctx.project, rail: g, diff });
+    if (auto.auto && auto.proceed) {
+      approveByPolicy(ap.id, "auto_mode");
+      await recordAutoDecision(ctx.task, "pr", auto.why, { approvalId: ap.id, action: "create_pr", what: `raising the PR${parts.length > 1 ? "s" : ""}` });
+      return { status: "ok", note: "PRs approved by auto mode" };
+    }
   }
   const ref = ctx.task.source_ref ?? ctx.task.id;
   await notify({
@@ -1623,6 +1634,19 @@ export const STEPS: Record<string, StepFn> = {
     // D5: a directive ("no need to ask for approval") or your settings decide whether the plan waits for you
     const need = needsApproval("plan", ctx.task, { settings: ctx.settings, project: ctx.project });
     const large = ctx.task.size === "L" && !!ctx.task.data.gateLargePlans;
+    // 21 Nov (Phase D): auto mode decides the plan (the large-plan gate too); the approval row shows "policy:auto_mode"
+    const auto = need.ask || large ? decideGate("plan", ctx.task, { settings: ctx.settings, project: ctx.project }) : undefined;
+    if (auto?.auto && auto.proceed) {
+      const a = latestApproval(ctx.task.id, "implement_plan");
+      if (!(a?.action === "implement_plan" && a.state === "approved" && a.requested_at >= (ctx.task.data.planAt ?? ""))) {
+        const ap = requestApproval(ctx.task.id, "implement_plan", {});
+        approveByPolicy(ap.id, "auto_mode");
+        await recordAutoDecision(ctx.task, "plan", auto.why, { approvalId: ap.id, action: "implement_plan", what: "went ahead with the plan" });
+      }
+      await notify({ kind: "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `plan-info:${ctx.task.data.planAt ?? ""}`,
+        title: `📋 ${ctx.task.source_ref} – plan (auto mode, starting now)`, body: planMessage(ctx.task), url: ctx.task.data.ticket?.url });
+      return { status: "ok", note: "plan approved by auto mode" };
+    }
     if (!need.ask && !large) {
       // "autonomy" mode on a project that doesn't gate plans: nothing to tell
       if (need.by === "settings" && ctx.settings.workflow.planApproval === "autonomy") return { status: "ok", note: "not required" };
@@ -2017,6 +2041,7 @@ export const STEPS: Record<string, StepFn> = {
       checksLine,
       d.unresolvedIssues?.length ? `**Unresolved review findings:**\n${d.unresolvedIssues.map((x: any) => `- [${x.reviewer}/${x.severity}] ${x.file}: ${x.description}`).join("\n")}` : "",
       d.prepublishWarnings?.length ? `**Warnings:** ${d.prepublishWarnings.join("; ")}` : "",
+      d.designFrameChoice?.how === "auto-none" ? "**Design:** no Figma frame matched this ticket surely – auto mode did not guess one; the UI follows the existing screens' patterns." : "",
       (d.plan?.outsideWork ?? []).length ? `**Outside this repository (for a person):**\n${d.plan.outsideWork.map((x: string) => `- ${x}`).join("\n")}` : "",
       (d.targets ?? []).length > 1 ? `**Multi-repo change:** ${d.targets.join(" + ")} (Jira ${jiraKey(ctx.task)})` : "",
       dependencyFiles(d.changedFiles ?? []).length ? `**Dependencies:** ${(() => { const added = addedDependencies(reportDiffRaw(ctx)); return added.length ? `added ${added.join(", ")}` : "changed"; })()} (${dependencyFiles(d.changedFiles ?? []).join(", ")})` : "",
@@ -2050,6 +2075,7 @@ export const STEPS: Record<string, StepFn> = {
       ? { repo: ctx.project.github?.repo, branch: ctx.task.branch ?? undefined, baseSha: d.baseSha, headSha: G.headSha(wt), diffHash: G.diffHash(wt, d.baseSha) }
       : {};
     const ap = requestApproval(ctx.task.id, action, binding);
+    let autoAsk = "";
     if (action === "create_pr") {
       // F2 + rails: a directive or your settings may skip the PR approval; protected paths always ask; rails refuse
       const files = wt && d.baseSha ? G.changedFiles(wt, d.baseSha) : (d.changedFiles ?? []);
@@ -2060,6 +2086,14 @@ export const STEPS: Record<string, StepFn> = {
         approveByPolicy(ap.id, g.rule ?? "pr_approval");
         return { status: "ok", note: g.by === "directive" ? "PR approval skipped by your rule" : g.by === "settings" ? "PR approval skipped by your settings" : g.reason };
       }
+      // 21 Nov (Phase D): auto mode raises the PR itself – protected paths and destructive migrations still ask
+      const auto = decideGate("pr", ctx.task, { settings: ctx.settings, project: ctx.project, rail: g, diff: wt && d.baseSha ? G.diffAgainst(wt, d.baseSha) : undefined });
+      if (auto.auto && auto.proceed) {
+        approveByPolicy(ap.id, "auto_mode");
+        await recordAutoDecision(ctx.task, "pr", auto.why, { approvalId: ap.id, action: "create_pr", what: "raising the PR", sha: binding.headSha });
+        return { status: "ok", note: "PR approved by auto mode" };
+      }
+      if (isAutoMode(ctx.task, { settings: ctx.settings, project: ctx.project })) autoAsk = `🤖 Auto mode asks you because ${auto.why}.`;
     }
     const facts: [string, string][] = [];
     if (d.diffStat) facts.push(["Changes", `${d.diffStat.files} files, +${d.diffStat.added}/-${d.diffStat.removed}`]);
@@ -2070,7 +2104,7 @@ export const STEPS: Record<string, StepFn> = {
     const what = ctx.task.data.reapprove ? `${ctx.task.data.reapprove} – please look again` : action === "create_pr" ? "Built and tested – raise the PR?" : action === "post_jira_comment" ? "Ready – post to Jira?" : "Approval needed";
     if (ctx.task.data.reapprove) ctx.save({ reapprove: null });
     const body = action === "create_pr"
-      ? resultMessage(getTask(ctx.task.id) ?? ctx.task)
+      ? `${autoAsk ? `${autoAsk}\n\n` : ""}${resultMessage(getTask(ctx.task.id) ?? ctx.task)}`
       : `${d.artefact?.summary ?? ctx.task.title ?? ""}${d.artefact?.markdown ? `\n\n${truncate(d.artefact.markdown, 3000)}` : ""}`;
     await notify({
       kind: "approval_needed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, approvalId: ap.id, approvalAction: action, dedupeKey: ap.id,
@@ -2489,6 +2523,15 @@ export const STEPS: Record<string, StepFn> = {
     const a = latestApproval(ctx.task.id, "confirm_requirements");
     if (a?.action === "confirm_requirements" && a.state === "approved") return { status: "ok", note: "requirements confirmed" };
     const ap = requestApproval(ctx.task.id, "confirm_requirements", {});
+    // 21 Nov (Phase D): auto mode takes the summarised requirements and goes on (the summary is still sent)
+    const auto = decideGate("confirm_requirements", ctx.task, { settings: ctx.settings, project: ctx.project });
+    if (auto.auto && auto.proceed) {
+      approveByPolicy(ap.id, "auto_mode");
+      await recordAutoDecision(ctx.task, "confirm_requirements", auto.why, { approvalId: ap.id, action: "confirm_requirements" });
+      await notify({ kind: "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `req-info:${ap.id}`,
+        title: `📝 ${ctx.task.source_ref}: requirements (auto mode, going on)`, body: requirementsMarkdown(ctx.task.data.requirementsDraft ?? {}, "•") });
+      return { status: "ok", note: "requirements confirmed by auto mode" };
+    }
     await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, approvalId: ap.id, approvalAction: "confirm_requirements", dedupeKey: ap.id,
       title: `📝 ${ctx.task.source_ref}: is this what you want?`, body: requirementsMarkdown(ctx.task.data.requirementsDraft ?? {}, "•") });
     return { status: "await_approval", approvalId: ap.id };

@@ -282,14 +282,16 @@ export const AGENTS: Record<string, AgentDef> = {
       "- answer: no code change is needed, only an explanation (a question, or it is already handled) → reply = the answer, pointing at the code.",
       "- disagree: the change would be wrong (against the ticket, the PRD, the contract or the code's design) → reply = a polite, specific reason.",
       "- other_repo: the fix belongs in another repository of this product → otherRepo = its id, instruction = what must change there.",
-      "- needs_decision: only when it is a product decision that neither the ticket, its comments nor the PRD settles → question + 2-3 options, recommended first.",
+      "- needs_decision: only when it is a product decision that neither the ticket, its comments nor the PRD settles → question + 2-3 options, recommended first, and confidence (0 to 1) that the recommended option is right.",
       "- skip: not actionable (thanks, emoji, already resolved by a later commit).",
       "A FAILING CI CHECK item has the failing step, its command and the end of its log. Find the real root cause in the code (a failing test, lint, types, a changed output the check compares against, a missing migration or fixture…). Usually action = fix with an exact instruction and reply = \"\" (nobody to reply to). If the log shows the check failed for reasons outside the code (expired secret, runner/network outage, quota), use answer and explain in reason – that is not fixed by a code change. If it also fails on the base branch, say so in reason, but still fix it when the fix belongs in this PR. Never weaken or delete a test or check just to make it pass unless the PR's change intentionally changed that behaviour – then update the expectation and say why.",
       "Read the code before deciding. Replies are short (1-3 sentences), polite and concrete. Never mention AI, Claude or any tool.",
     ].join("\n"),
     schema: obj({
       summary: str,
-      items: { type: "array", items: obj({ n: { type: "integer" }, action: { type: "string", enum: ["fix", "answer", "disagree", "other_repo", "needs_decision", "skip"] }, reason: str, instruction: str, reply: str, otherRepo: str, question: str, options: strArr }) },
+      // 21 Nov (Phase D): confidence (0..1) in the recommended option of a needs_decision – auto mode takes it at 0.5 or more
+      items: { type: "array", items: obj({ n: { type: "integer" }, action: { type: "string", enum: ["fix", "answer", "disagree", "other_repo", "needs_decision", "skip"] }, reason: str, instruction: str, reply: str, otherRepo: str, question: str, options: strArr, confidence: { type: "number" } },
+        ["n", "action", "reason", "instruction", "reply", "otherRepo", "question", "options"]) },
     }),
     tools: ["Read", "Grep", "Glob"],
   },

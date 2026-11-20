@@ -63,6 +63,10 @@ export interface Settings {
     stopForBudget: boolean;
     /** QA runs on the PR after review fixes are pushed (default true). */
     qaAfterFix?: boolean;
+    /** 21 Nov (Phase D): "normal" (default) – plans, PRs, conflict pushes and fixes wait for you as configured. "auto" –
+     *  the plugin decides those itself (policy/gate.ts decide()) and only stops for what needs you: credentials,
+     *  already-built tickets, budget and destructive changes. Start stays yours; nothing is ever merged. */
+    mode?: "auto" | "normal";
     /** PDF report after every PR (default true). */
     ticketReport?: boolean;
   };
@@ -125,7 +129,7 @@ export const DEFAULT_SETTINGS: Settings = {
     askBeforeStart: ["L"], implementLoops: 3, reviewRounds: 2, maxDiffLines: 1500, minFreeGbForHeavy: 2.5,
   },
   notifications: { primary: "desktop", fallback: ["inbox"], quietHours: "off", digestTime: "09:00", jiraComments: false, exclusive: true },
-  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always" },
+  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always", mode: "normal" },
   service: { port: 47821 },
   pr: { draft: false, autoFixCi: true, autoReview: false, autoPostReview: false, autoQaIssues: false },
   team: { members: [] },

@@ -26,6 +26,7 @@ const RULE_ALIASES: Record<string, string> = {
   only: "only", only_area: "only", scope: "only",
   dont_touch: "dont_touch", "don't_touch": "dont_touch", exclude: "dont_touch",
   budget: "budget_tokens", budget_tokens: "budget_tokens",
+  auto_mode: "auto_mode", auto: "auto_mode", autopilot: "auto_mode", "auto mode": "auto_mode",
 };
 
 export function ruleName(rule: string): string | undefined {

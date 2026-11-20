@@ -57,6 +57,8 @@ export const RULES = {
   only: { kind: "text", phrase: (v) => `only ${v}` },
   dont_touch: { kind: "text", phrase: (v) => `don't touch ${v}` },
   budget_tokens: { kind: "number", phrase: (v) => `token budget ${fmtTokens(Number(v))}` },
+  // 21 Nov (Phase D): auto mode – global from settings.workflow.mode, or per ticket ("auto mode on for KAN-60")
+  auto_mode: { kind: "bool", phrase: boolPhrase("auto mode – I decide plans, PRs, conflicts and fixes myself", "normal mode – I ask as configured"), fromSettings: (s) => s.workflow.mode === "auto" },
 } satisfies Record<string, RuleSpec>;
 
 export type RuleName = keyof typeof RULES;

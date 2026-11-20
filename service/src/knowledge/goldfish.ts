@@ -388,6 +388,8 @@ export interface GoldfishEnv {
   save: (state: GoldfishState, extra?: Record<string, any>) => void;
   /** The "no questions" directive: product questions are assumed (recommended option) instead of asked. */
   noQuestions?: boolean;
+  /** 21 Nov (Phase D, auto mode): under noQuestions, a product question with a low-confidence (or no) answer still asks */
+  askProductLow?: boolean;
   d?: DatabaseSync;
 }
 
@@ -449,7 +451,7 @@ export async function runGoldfish(profile: GoldfishProfile, env: GoldfishEnv): P
           if (a.confidence !== "high") assumptions.add(`${q.question} → ${a.answer}`);
           continue;
         }
-        if (env.noQuestions) {
+        if (env.noQuestions && !(env.askProductLow && isProduct && (!a || a.confidence === "low"))) {
           const pick = a?.answer || q.options[0];
           if (pick) {
             answerIntoDoc(env.itemId, { question: q.question, answer: `${pick} (assumed)`, section: q.section, by: "assumed – no questions rule" }, d);

@@ -146,7 +146,7 @@ function commitFix(ctx: StepCtx, wt: string): boolean {
   return !!G.commitAll(wt, msg, ctx.settings.profile.name || "Developer");
 }
 
-function finish(ctx: StepCtx, r: Omit<DesignCheckResult, "at">): StepResult {
+async function finish(ctx: StepCtx, r: Omit<DesignCheckResult, "at">, autoAccept?: string): Promise<StepResult> {
   const result: DesignCheckResult = { ...r, at: new Date().toISOString() };
   const patch: Record<string, any> = { designCheck: result };
   if (r.ran) {
@@ -160,9 +160,21 @@ function finish(ctx: StepCtx, r: Omit<DesignCheckResult, "at">): StepResult {
   const blockers = r.ran ? r.differences.filter((d) => d.severity === "blocker") : [];
   if (blockers.length) patch.designGate = { at: new Date().toISOString(), blockers: blockers.map((d) => `${d.area}: expected ${d.expected || "as in the design"}, the app shows ${d.actual || "something else"}`) };
   else patch.designGate = null;
+  // 21 Nov (Phase D): auto mode ran one extra fix round; what is left is accepted and listed in the PR – no pause
+  const autoAccepted = blockers.length && autoAccept ? patch.designGate.blockers as string[] : undefined;
+  if (autoAccepted) {
+    const head = ctx.task.worktree ? G.git(ctx.task.worktree, ["rev-parse", "HEAD"], { allowFail: true }) : "";
+    patch.designAccepted = { by: "auto mode", at: new Date().toISOString(), head: head || null, blockers: autoAccepted };
+    patch.designGate = null;
+  }
   ctx.save(patch);
   audit("service", "design.check", ctx.task.id, { ran: r.ran, skipped: r.skipped, differences: r.differences.length, rounds: r.rounds, pass: r.pass, blockers: blockers.length });
   if (!r.ran) return { status: "ok", note: `design check skipped – ${r.skipped}` };
+  if (autoAccepted) {
+    const { recordAutoDecision } = await import("../../policy/autoMode.js");
+    await recordAutoDecision(ctx.task, "design_blockers", autoAccept!, { what: `went on with ${autoAccepted.length} design difference${autoAccepted.length === 1 ? "" : "s"} after ${r.rounds} fix rounds (listed in the PR)`, sha: patch.designAccepted.head ?? "" });
+    return { status: "ok", note: `auto mode: ${autoAccepted.length} design difference(s) accepted after ${r.rounds} fix rounds – listed in the PR` };
+  }
   if (blockers.length) return designPause(ctx, patch.designGate.blockers);
   if (r.pass) return { status: "ok", note: r.differences.length ? `matches the design (${r.differences.length} minor difference(s))` : "matches the design" };
   return { status: "ok", note: `${blocking(r.differences).length} design difference(s) remain – flagged for the human approver` };
@@ -234,7 +246,11 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
   let diffs: DesignDifference[] = [];
   let rounds = 0;
   let checked = false;
-  for (let round = 0; round <= MAX_DESIGN_ROUNDS; round++) {
+  // 21 Nov (Phase D): auto mode gets one extra fix round, then goes on with what is left (no pause)
+  const { decide } = await import("../../policy/gate.js");
+  const auto = decide("design_blockers", ctx.task, { settings: ctx.settings, project: ctx.project });
+  const maxRounds = MAX_DESIGN_ROUNDS + (auto.auto && auto.proceed ? 1 : 0);
+  for (let round = 0; round <= maxRounds; round++) {
     let shots: ShotFile[] = [];
     let taken: Screenshots | undefined;
     try { taken = await capture(ctx); shots = shotFiles(taken); } catch (e: any) { problems.push(`screenshots: ${truncate(String(e?.message ?? e), 160)}`); }
@@ -250,7 +266,7 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
       { cwd: path.dirname(shots[0].file), dirs, tools: ["Read"], allow: ["Read"], maxTurns: 8 });
     diffs = normaliseDifferences(r.data?.differences);
     checked = true;
-    if (!blocking(diffs).length || round === MAX_DESIGN_ROUNDS) break;
+    if (!blocking(diffs).length || round === maxRounds) break;
     // a fix round: the blocking differences go to the implementer as review findings, with the exact values
     const findings = toFindings(blocking(diffs));
     await ctx.agent("implementer", [
@@ -261,7 +277,7 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
     rounds++;
     if (!commitFix(ctx, wt)) { problems.push("the fix changed nothing"); break; }
   }
-  return finish(ctx, { ran: true, frames, differences: diffs, rounds, pass: !blocking(diffs).length, problems });
+  return finish(ctx, { ran: true, frames, differences: diffs, rounds, pass: !blocking(diffs).length, problems }, auto.auto && auto.proceed ? auto.why : undefined);
 }
 
 export const DESIGN_CHECK_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {

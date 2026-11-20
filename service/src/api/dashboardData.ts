@@ -704,7 +704,9 @@ export function overview() {
   return {
     at: new Date().toISOString(),
     service: { running: true, paused, pausedUntil: paused ? getMeta("paused_until") ?? null : null, version: rt?.version ?? VERSION,
-      startedAt: rt?.startedAt ?? null, uptime: uptimeText(rt?.startedAt), mock: s.models.provider === "mock" },
+      startedAt: rt?.startedAt ?? null, uptime: uptimeText(rt?.startedAt), mock: s.models.provider === "mock",
+      // 21 Nov (Phase D): the auto-mode switch in the header
+      mode: s.workflow.mode === "auto" ? "auto" : "normal" },
     top: {
       needsYou: needs.length, agentsBusy: working.length, slots: slotPlan(s).slots,
       inProgress: n("RUNNING", "QUEUED", "PUBLISHING", "WAITING_PARTS", "NEEDS_INFO", "AWAITING_APPROVAL", "STALE", "PAUSED", "REJECTED", "FAILED_PUBLISH", "ASKING_LEAD"),

@@ -227,3 +227,154 @@ export function canCreateTicket(item: ItemRef, f: ActionFacts = {}, ctx: GateCtx
 
 /** Merging is never allowed – here so callers have one place to ask. */
 export function canMerge(): GateResult { return checkRails("merge")!; }
+
+// ---------------------------------------------------------------------------------------------
+// 21 Nov (Phase D): auto mode – one decision function for every "wait for you?" point
+
+/**
+ * What a step asks before it waits for you.
+ *  - decided by the plugin in auto mode: plan, pr, ci_fix, comment_fix, rebase_push, big_conflict, confirm_requirements,
+ *    replan, scope_creep, split, design_frame (only with confidence >= 0.7), design_blockers, question;
+ *  - ALWAYS yours (both modes): credentials, confirm_existing, budget, destructive, start, review_post, merge.
+ */
+export type DecideKind =
+  | "plan" | "pr" | "ci_fix" | "comment_fix" | "rebase_push" | "big_conflict" | "confirm_requirements" | "replan"
+  | "scope_creep" | "split" | "design_frame" | "design_blockers" | "question"
+  | "credentials" | "confirm_existing" | "budget" | "destructive" | "start" | "review_post" | "merge";
+
+export interface Decision {
+  /** true: go on without waiting for you */
+  proceed: boolean;
+  /** short plain reason (safe for Teams) */
+  why: string;
+  /** true when auto mode made this decision (record it: policy/autoMode.ts recordAutoDecision) */
+  auto: boolean;
+}
+
+export interface DecideCtx extends GateCtx {
+  /** the canPush / canCreatePr result for this action: a deny, a protected path or someone else's branch always wins */
+  rail?: GateResult;
+  /** the change (unified diff) about to go out: a destructive migration always asks */
+  diff?: string;
+  /** whose branch it is ("me" or a teammate's login) */
+  owner?: string | null;
+  /** the matcher's confidence (design_frame) or the answer's confidence (question), 0..1 */
+  confidence?: number;
+  /** a question: "product" decisions with low confidence stay with you */
+  questionKind?: "fact" | "product";
+}
+
+/** Kinds auto mode never decides (Phase D, agreed with the user). */
+const ALWAYS_ASK: Partial<Record<DecideKind, string>> = {
+  credentials: "it needs your login or access",
+  confirm_existing: "the ticket may already be built – that is always your call",
+  budget: "the budget is used up – that is always your call",
+  destructive: "the change deletes data – that is always your call",
+  start: "starting a ticket stays yours",
+  review_post: "comments on a teammate's PR follow your review setting",
+  merge: "I never merge",
+};
+
+/** Why auto mode went ahead, per kind (the end of the Teams note "… because <why>"). */
+const AUTO_WHY: Partial<Record<DecideKind, string>> = {
+  plan: "the plan was reviewed and fits the ticket",
+  pr: "it is built, tested and reviewed",
+  ci_fix: "the CI fix passed the checks here",
+  comment_fix: "the review fixes passed the checks here",
+  rebase_push: "the merge with the base passed the tests here (normal push, nothing forced)",
+  big_conflict: "the resolution is checked by the tests before anything is pushed",
+  confirm_requirements: "the requirements summary covers the request",
+  replan: "the ticket changed and the work should follow it",
+  scope_creep: "the request is small enough to do in this PR",
+  split: "the plan does not propose stacked PRs",
+  design_frame: "the matcher was sure about the frame",
+  design_blockers: "one more fix round ran; the remaining differences are listed in the PR",
+  question: "the recommended answer is backed by the code and the project knowledge",
+};
+
+/** True when auto mode is on for this item (an item / epic / sprint / global directive, else settings.workflow.mode). */
+export function isAutoMode(item?: ItemRef, ctx: GateCtx = {}): boolean {
+  try {
+    const f = itemFacts(item);
+    return effective(f.id ?? null, "auto_mode", { settings: ctx.settings ?? loadSettings(), project: ctx.project }).value === true;
+  } catch { return false; }
+}
+
+/** Files whose change is a database migration or schema (where a dropped table is lost data). */
+const MIGRATION_PATH = /(^|\/)(migrations?|migrate|alembic|liquibase|flyway|changelogs?|db|database|schema)(\/|$)|\.sql$|migration/i;
+const DESTRUCTIVE_SQL = [
+  /\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE|VIEW)\b/i,
+  /\bALTER\s+TABLE\s+\S+\s+DROP\b/i,
+  /\bTRUNCATE\s+(TABLE\s+)?["'`[\w]/i,
+];
+/** ORM operations that drop tables / columns (Rails, Laravel, Knex, Alembic, Django, EF, TypeORM, Sequelize). */
+const DESTRUCTIVE_ORM = /\b(drop_table|drop_column|remove_column|dropTable|dropColumn|dropIfExists|DropTable|DropColumn|RemoveField|DeleteModel|removeColumn|dropSchema)\s*\(/;
+
+/**
+ * A change that deletes data: lines ADDED in migration / schema / SQL files that drop or truncate a table or column,
+ * a DELETE FROM without WHERE, or an ORM drop operation. One short line per hit ("db/migrate/x.rb: drop_table(…)").
+ */
+export function destructiveChanges(diff: string | undefined | null): string[] {
+  const hits: string[] = [];
+  let file = "";
+  let added: string[] = [];
+  const flush = () => {
+    if (file && MIGRATION_PATH.test(file) && added.length) {
+      const text = added.join("\n");
+      for (const re of DESTRUCTIVE_SQL) { const m = re.exec(text); if (m) hits.push(`${file}: ${m[0].trim()}`); }
+      for (const stmt of text.split(";")) {                       // DELETE FROM without WHERE in the same statement
+        const m = /\bDELETE\s+FROM\s+["'`[\w.\]]+/i.exec(stmt);
+        if (m && !/\bWHERE\b/i.test(stmt.slice(m.index))) hits.push(`${file}: ${m[0].trim()} (no WHERE)`);
+      }
+      const o = DESTRUCTIVE_ORM.exec(text);
+      if (o) hits.push(`${file}: ${o[1]}(…)`);
+    }
+    added = [];
+  };
+  for (const line of String(diff ?? "").split(/\r?\n/)) {
+    const d = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (d) { flush(); file = d[2]; continue; }
+    const plus = /^\+\+\+ (?:b\/)?(.+)$/.exec(line);
+    if (plus) { if (plus[1] !== "/dev/null") file = plus[1]; continue; }
+    if (line.startsWith("+")) added.push(line.slice(1));
+  }
+  flush();
+  return [...new Set(hits)];
+}
+
+/**
+ * The one decision point (Phase D). Normal mode returns today's behaviour (the rail result, or needsApproval for plan,
+ * pr, ci_fix, comment_fix, start, review_post; "ask" for the rest – callers keep their older rules beside it).
+ * Auto mode decides every kind it may decide; the always-yours kinds, hard rails, protected paths, someone else's
+ * branch and destructive changes still ask.
+ */
+export function decide(kind: DecideKind, item: ItemRef, ctx: DecideCtx = {}): Decision {
+  const ask = (why: string): Decision => ({ proceed: false, why, auto: false });
+  if (kind === "merge") return ask(ALWAYS_ASK.merge!);
+  if (ctx.rail?.verdict === "deny") return ask(ctx.rail.reason);
+  const viaSettings = (k: ApprovalKind): Decision => { const n = needsApproval(k, item, ctx); return { proceed: !n.ask, why: n.reason, auto: false }; };
+  if (!isAutoMode(item, ctx)) {
+    if (ctx.rail) return { proceed: ctx.rail.verdict === "allow", why: ctx.rail.reason, auto: false };
+    const k = ({ plan: "plan", pr: "pr", ci_fix: "ci_fix", comment_fix: "comment_fix", start: "start", review_post: "review_post" } as Partial<Record<DecideKind, ApprovalKind>>)[kind];
+    return k ? viaSettings(k) : ask("normal mode – I ask you");
+  }
+  // starting and teammates' reviews: unchanged from your settings (auto mode does not touch them)
+  if (kind === "start" || kind === "review_post") return viaSettings(kind);
+  if (ALWAYS_ASK[kind]) return ask(ALWAYS_ASK[kind]!);
+  // hard rails and the always-yours facts come first, in auto mode too
+  if (ctx.rail?.verdict === "ask" && (ctx.rail.by === "protected" || ctx.rail.by === "owner")) return ask(ctx.rail.reason);
+  if (!isMine(ctx.owner)) return ask(`it is ${ctx.owner}'s branch`);
+  const bad = destructiveChanges(ctx.diff);
+  if (bad.length) return ask(`${ALWAYS_ASK.destructive} (${bad.slice(0, 2).join("; ")})`);
+  // your own rule or setting already allows it: nothing for auto mode to decide (or record)
+  if (ctx.rail?.verdict === "allow" && ctx.rail.by !== "default") return { proceed: true, why: ctx.rail.reason, auto: false };
+  // you took this decision back once on this item ("undo KAN-x"): it is yours from now on
+  try {
+    const f = itemFacts(item);
+    const row = f.id ? db().prepare("SELECT json_extract(data,'$.autoUndone') AS u FROM tasks WHERE id=?").get(f.id) as { u: string | null } | undefined : undefined;
+    if (row?.u && JSON.parse(row.u)?.[kind]) return ask("you took this decision back earlier, so I ask you");
+  } catch { /* no item */ }
+  if (kind === "design_frame" && !(Number(ctx.confidence ?? 0) >= 0.7)) return ask("the matcher was not sure enough (below 0.7)");
+  if (kind === "question" && ctx.questionKind === "product" && Number(ctx.confidence ?? 0) < 0.5) return ask("a product decision I am not sure about");
+  return { proceed: true, why: AUTO_WHY[kind] ?? "auto mode", auto: true };
+}

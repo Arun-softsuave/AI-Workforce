@@ -451,11 +451,28 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     const r = await ctx.agent("comment-resolver", prompt, { cwd: ctx.task.worktree!, dirs: others.map((o) => o.local.path).filter((p) => fs.existsSync(p)), tools: ["Read", "Grep", "Glob"], maxTurns: 30 });
     // G19: a request outside the ticket is done only when your rules allow it; otherwise it is asked, then answered with a new-ticket suggestion
     const directives = d.directives ?? {};
-    const outsideOk = !!(directives.scope_creep === "do" || directives.no_questions);
-    const decisions = (r.data.items ?? []).filter((x: any) => items.some((i) => i.n === x.n)).map((x: any) => {
+    // 21 Nov (Phase D): auto mode decides an outside-the-ticket request like "scope_creep: do" (and records it)
+    const { decide: decideGate } = await import("../policy/gate.js");
+    const { recordAutoDecision } = await import("../policy/autoMode.js");
+    const creep = decideGate("scope_creep", ctx.task, { settings: ctx.settings, project: ctx.project });
+    const outsideOk = !!(directives.scope_creep === "do" || directives.no_questions || (creep.auto && creep.proceed));
+    const autoNotes: string[] = [];
+    let decisions = (r.data.items ?? []).filter((x: any) => items.some((i) => i.n === x.n)).map((x: any) => {
       if (x.action !== "needs_decision" || !OUTSIDE_TICKET.test(x.question ?? "")) return x;
+      if (outsideOk && creep.auto && !(directives.scope_creep === "do" || directives.no_questions)) autoNotes.push(`comment ${x.n}: did the extra request in this PR`);
       return outsideOk ? { ...x, action: "fix", scope: "outside", instruction: x.instruction || x.question.replace(OUTSIDE_TICKET, "").replace(/^[\s:–-]+/, ""), reply: x.reply || "Done in this PR." } : { ...x, scope: "outside" };
     });
+    // 21 Nov (Phase D): auto mode takes the resolver's recommended option for a decision – except a product decision it
+    // is not sure about (confidence below 0.5), which still comes to you
+    decisions = decisions.map((x: any) => {
+      if (x.action !== "needs_decision" || x.scope === "outside" || !x.question) return x;
+      const q = decideGate("question", ctx.task, { settings: ctx.settings, project: ctx.project, questionKind: "product", confidence: typeof x.confidence === "number" ? x.confidence : 0 });
+      if (!(q.auto && q.proceed)) return x;
+      const pick = (x.options ?? [])[0] ?? "the safest choice";
+      autoNotes.push(`comment ${x.n}: "${truncate(x.question, 80)}" → ${truncate(pick, 80)}`);
+      return { ...x, action: "fix", decidedBy: "auto_mode", instruction: `${x.instruction || x.question} – use the recommended option: ${pick}`, reply: x.reply || "Changed as discussed." };
+    });
+    if (autoNotes.length) await recordAutoDecision(ctx.task, "comment_fix", "the comment resolver recommended it and it was sure enough", { what: `decided ${autoNotes.length} review point${autoNotes.length === 1 ? "" : "s"} (${truncate(autoNotes.join("; "), 200)})`, sha: String(pr.headSha ?? pr.number) });
     const ask = decisions.filter((x: any) => x.action === "needs_decision" && x.question);
     if (ask.length && clarifyRoundsLeft(ctx.task, ctx.settings) > 0) {
       ctx.save({ fixPlan: { summary: r.data.summary, items: [...decisions, ...autoDone] } });
@@ -576,6 +593,20 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     if (byPolicy && !needsYou) {
       decide(ap.id, "approved", d.fix?.mode === "ci" ? "policy:auto-fix-ci" : "policy:no-approvals", "policy");
       return { status: "ok", note: d.fix?.mode === "ci" ? "CI fix pushed without asking (your preference)" : "pushed without asking (no approvals)" };
+    }
+    // 21 Nov (Phase D): auto mode pushes the checked fixes itself (the decisions left open were already asked in
+    // fix_plan) – protected paths, someone else's branch and destructive migrations still ask
+    if (!needsYou) {
+      const { decide: decideGate } = await import("../policy/gate.js");
+      const kind = d.fix?.mode === "ci" ? "ci_fix" : "comment_fix";
+      const auto = decideGate(kind, ctx.task, { settings: ctx.settings, project: ctx.project, rail: g, diff: d.baseSha ? G.diffAgainst(wt, d.baseSha) : undefined });
+      if (auto.auto && auto.proceed) {
+        const { approveByPolicy } = await import("../approvals/approvals.js");
+        const { recordAutoDecision } = await import("../policy/autoMode.js");
+        approveByPolicy(ap.id, "auto_mode");
+        await recordAutoDecision(ctx.task, kind, auto.why, { approvalId: ap.id, action: "push_fixes", what: kind === "ci_fix" ? `pushing the CI fix to PR #${pr.number}` : `pushing the review fixes to PR #${pr.number}` });
+        return { status: "ok", note: "fixes approved by auto mode" };
+      }
     }
     await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, approvalId: ap.id, approvalAction: "push_fixes", dedupeKey: ap.id,
       title: `🛠️ Fixes for PR #${pr.number} ready – ${ctx.project.id}`, body: fixPreview(jobScoped(ctx.task) ? ctx.task : getTask(ctx.task.id)!), url: pr.url });

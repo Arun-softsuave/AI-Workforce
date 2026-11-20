@@ -67,7 +67,14 @@ export const REPLAN_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     const ref = refOf(ctx.task);
     const pr = prOf(ctx.task, ctx.project);
     const request = `${ch.title}: ${ch.lines.join("; ")}`;
-    if (ctx.task.data.directives?.no_approvals || ctx.task.data.directives?.auto_adapt) {
+    // 21 Nov (Phase D): auto mode adapts too (recorded, with "undo KAN-x" in Teams)
+    const { decide } = await import("../../policy/gate.js");
+    const auto = decide("replan", ctx.task, { settings: ctx.settings, project: ctx.project });
+    if (ctx.task.data.directives?.no_approvals || ctx.task.data.directives?.auto_adapt || (auto.auto && auto.proceed)) {
+      if (auto.auto && !(ctx.task.data.directives?.no_approvals || ctx.task.data.directives?.auto_adapt)) {
+        const { recordAutoDecision } = await import("../../policy/autoMode.js");
+        await recordAutoDecision(ctx.task, "replan", auto.why, { what: `adapting${pr ? ` PR #${pr.num}` : " the work"} to the change (${ch.title})`, sha: `${ch.title}:${ch.lines.join("|").length}` });
+      }
       if (ch.kind === "ticket" && ctx.task.data.pendingTicket) mergeData(ctx.task.id, { ticket: ctx.task.data.pendingTicket, pendingTicket: null });
       emit({ type: "user_command", idemKey: `adapt:${ctx.task.id}:${Date.now()}`, itemId: ctx.task.id, payload: { command: "adapt", requests: [request], ours: true, by: "directive" } });
       await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `adapt:${ctx.task.id}:${ch.title}`, title: `🔄 ${ch.title} – adapting${pr ? ` PR #${pr.num}` : ""}`, body: ch.lines.map((l) => `- ${l}`).join("\n"), url: pr?.url });

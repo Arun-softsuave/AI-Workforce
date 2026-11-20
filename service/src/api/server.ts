@@ -69,8 +69,19 @@ r("POST", /^\/api\/message$/, async (_m, b) => (await import("./actions.js")).da
 r("POST", /^\/api\/answer$/, (_m, b) => answerTask(b.ref, String(b.answer ?? ""), b.by ?? approver(), b.channel ?? "dashboard"));
 r("GET", /^\/api\/inbox$/, (_m, _b, u) => inboxView(u.searchParams.get("all") === "1"));
 r("POST", /^\/api\/inbox\/read$/, (_m, b) => { markInboxRead(b.task); return { ok: true }; });
-r("POST", /^\/api\/pause$/, (_m, b) => { pauseAll(b.until); return { ok: true }; });
-r("POST", /^\/api\/resume$/, async () => { resumeAll(); await tick(); return { ok: true }; });
+// 21 Nov (Phase D): pause / resume from the dashboard are told in Teams too (the chat stays the full story)
+r("POST", /^\/api\/pause$/, async (_m, b) => { pauseAll(b.until); await echoService("⏸️ From the dashboard: new work paused", "Running tasks finish their current step, then wait. Say \"resume\" to go on."); return { ok: true }; });
+r("POST", /^\/api\/resume$/, async () => { resumeAll(); await tick(); await echoService("▶️ From the dashboard: new work resumed", "New work starts again."); return { ok: true }; });
+// 21 Nov (Phase D): the auto-mode switch (dashboard header) – same code as "auto mode on/off" in Teams, echoed there
+r("POST", /^\/api\/mode$/, async (_m, b) => {
+  const mode = String(b.mode ?? "").toLowerCase();
+  if (mode !== "auto" && mode !== "normal") throw new HttpErr(400, "mode must be auto or normal");
+  const { setAutoMode } = await import("../policy/autoMode.js");
+  const res = setAutoMode(mode, { ref: b.ref ? String(b.ref) : undefined, who: String(b.by ?? approver()), channel: "dashboard", owner: true });
+  if (res.ok) await echoService(`${mode === "auto" ? "🤖" : "👤"} From the dashboard: auto mode ${mode === "auto" ? "on" : "off"}${b.ref ? ` for ${String(b.ref)}` : ""}`, res.reply);
+  await tick();
+  return { ok: res.ok, mode, message: res.reply };
+});
 r("POST", /^\/api\/poll$/, async () => { const res = await pollAll(); await tick(); return res; });
 r("POST", /^\/api\/kick$/, async () => { await tick(); return { ok: true }; });
 // 21 Nov (B1): before a stop / restart – no new job or step starts; answers when no step runs any more (or at the time
@@ -113,6 +124,11 @@ r("GET", /^\/api\/projects\/([^/]+)\/env$/, async (m, _b, u) => {
 for (const [m, re, h] of dashboardRoutes) r(m, re, h);
 
 class HttpErr extends Error { constructor(public status: number, msg: string) { super(msg); } }
+
+/** One short Teams line about a service-wide change made on the dashboard. Never throws. */
+async function echoService(title: string, body: string): Promise<void> {
+  try { const { notify } = await import("../notify/router.js"); await notify({ kind: "info", dedupeKey: `dash-svc:${Date.now()}`, title, body }); } catch { /* the change already happened */ }
+}
 
 export function startApiServer(port: number, token: string): Promise<{ server: http.Server; port: number }> {
   const server = http.createServer(async (req, res) => {

@@ -3,6 +3,7 @@ import { safeJson, sha256, truncate } from "../core/util.js";
 import { getRunner, type Runner } from "../agents/runner.js";
 import { wrapUntrusted } from "../policy/untrusted.js";
 import { effective } from "../policy/directives.js";
+import { decide } from "../policy/gate.js";
 import { resolveReply, type Question } from "../core/questions.js";
 import { searchBrain, queryTerms } from "../brain/index.js";
 import { readRulesCard } from "../brain/rulesCard.js";
@@ -256,8 +257,13 @@ export async function ask(question: string, ctx: AskCtx = {}, deps: AskDeps = {}
   // low or a product decision
   const recommended = a.recommended || a.options[0] || a.answer;
   const noQuestions = ctx.itemId ? effective(ctx.itemId, "no_questions").value === true : false;
-  if (noQuestions && recommended) {
+  // 21 Nov (Phase D): auto mode answers like no_questions, EXCEPT a product decision with low confidence (the entries
+  // carry kind + confidence, no impact – so "product and low" is the still-ask class)
+  const autoTakes = !noQuestions && !!ctx.itemId && !!recommended
+    && decide("question", ctx.itemId, { questionKind: a.kind, confidence: a.confidence === "high" ? 0.9 : a.confidence === "medium" ? 0.6 : 0.2 }).auto;
+  if ((noQuestions || autoTakes) && recommended) {
     const decision = recordFor(ctx.itemId, "item", { question: q, answer: recommended, source: "assumed", confidence: "medium", evidence });
+    if (autoTakes) { const { recordAutoDecision } = await import("../policy/autoMode.js"); await recordAutoDecision(ctx.itemId!, "question", "it is the recommended answer and not a product decision I am unsure about", { what: `answered "${truncate(q, 80)}" with "${truncate(recommended, 80)}"`, sha: qk, quiet: true }); }
     return { question: q, answer: recommended, confidence: "medium", kind: a.kind, evidence, via: "assumed", route: "assumption", tokens, decision };
   }
   const queued = ctx.itemId ? queueQuestion(ctx.itemId, { question: q, options: a.options.length ? a.options : ctx.options ?? [], recommended: recommended || undefined, why: a.answer || undefined, evidence }) : undefined;

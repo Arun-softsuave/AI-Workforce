@@ -16,6 +16,7 @@
     <nav class="nav" id="nav"></nav>
     <div class="side-foot">
       <button class="ghost" id="pauseBtn" type="button"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg><span>Pause new work</span></button>
+      <button class="ghost" id="modeBtn" type="button" aria-pressed="false" title="Auto mode: I decide plans, PRs, conflicts and fixes myself; credentials, already-built tickets, budget and destructive changes still come to you"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg><span>Auto mode: off</span></button>
       <button class="ghost" id="themeBtn" type="button"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></svg><span>Switch theme</span></button>
     </div>
   </aside>
@@ -28,6 +29,8 @@
         <span class="badge" id="mockBadge" hidden>Test model</span>
         <span class="sp"></span>
         <span class="clock" id="clock" aria-live="polite"></span>
+        <span class="badge" id="modeBadge" hidden>Auto mode</span>
+        <button class="btn sm mobile-only" id="modeBtnM" type="button">Auto: off</button>
         <button class="btn sm mobile-only" id="pauseBtnM" type="button">Pause</button>
         <button class="btn sm mobile-only" id="themeBtnM" type="button" aria-label="Switch theme">Theme</button>
         <button class="btn" id="tourBtn" type="button"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.01"/></svg>How to use</button>

@@ -25,6 +25,7 @@ import { clearActivity } from "../live/activity.js";
 import { kernelTick, recoverJobs, itemRunning, stopItemJobs, jobForApproval, resumeJob } from "../kernel/runner.js";
 import { isDraining, registerRunningCounter } from "../kernel/drain.js";
 import { needsApproval } from "../policy/gate.js";
+import { modeLine } from "../policy/autoMode.js";
 import { describeInForce } from "../policy/directives.js";
 import { isBlockedByConnector, unavailableConnectors } from "../intake/healthGate.js";
 import { getRecipe } from "../kernel/recipes.js";
@@ -202,9 +203,11 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
     return t;
   }
   t = transition(t.id, "QUEUED", "ready");
-  const planNote = getPlaybook(pb).steps.some((s) => s.name === "plan_gate") && needsApproval("plan", { id: t.id, project_id: t.project_id, size, owner: "me" }, { settings, project }).ask ? " I'll send you the plan here for approval before writing any code." : "";
+  // 21 Nov (Phase D): in auto mode the plan is not waited for – the message says the mode instead
+  const autoLine = modeLine(t);
+  const planNote = !autoLine && getPlaybook(pb).steps.some((s) => s.name === "plan_gate") && needsApproval("plan", { id: t.id, project_id: t.project_id, size, owner: "me" }, { settings, project }).ask ? " I'll send you the plan here for approval before writing any code." : "";
   const rules = describeInForce(t);
-  await notify({ kind: "picked_up", taskId: t.id, taskRef: ref, title: `👍 ${ref} picked up`, body: `${t.title}\nSize ${size}, playbook: ${getPlaybook(pb).title}${others}.${planNote}${rules ? `\nRules in force: ${rules}` : ""}`, url: t.data.ticket?.url });
+  await notify({ kind: "picked_up", taskId: t.id, taskRef: ref, title: `👍 ${ref} picked up`, body: `${t.title}\nSize ${size}, playbook: ${getPlaybook(pb).title}${others}.${planNote}${autoLine ? `\n${autoLine}` : ""}${rules ? `\nRules in force: ${rules}` : ""}`, url: t.data.ticket?.url });
   return t;
 }
 

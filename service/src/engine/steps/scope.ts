@@ -24,7 +24,7 @@ import { epicChildrenFor, sprintIssuesOf, type JiraClient } from "../../connecto
 import { PRIORITY_RANK, type WorkItem } from "../../connectors/types.js";
 import { notify } from "../../notify/router.js";
 import { requestApproval, latestApproval } from "../../approvals/approvals.js";
-import { needsApproval } from "../../policy/gate.js";
+import { needsApproval, decide } from "../../policy/gate.js";
 import { wrapUntrusted } from "../../policy/untrusted.js";
 import { AGENTS, type AgentDef } from "../../agents/catalog.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
@@ -947,6 +947,16 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     if (a?.action === "implement_plan" && a.state === "approved" && a.requested_at >= sc.plan.at) return { status: "ok", note: "scope approved" };
     if (a?.action === "implement_plan" && a.state === "pending" && a.requested_at >= sc.plan.at) return { status: "await_approval", approvalId: a.id };
     const ap = requestApproval(ctx.task.id, "implement_plan", {});
+    // 21 Nov (Phase D): auto mode approves the scope's plan itself (each ticket still waits for its own Start rules)
+    const auto = decide("plan", ctx.task, { settings: ctx.settings, project: ctx.project });
+    if (auto.auto && auto.proceed) {
+      const { approveByPolicy } = await import("../../approvals/approvals.js");
+      const { recordAutoDecision } = await import("../../policy/autoMode.js");
+      approveByPolicy(ap.id, "auto_mode");
+      await recordAutoDecision(ctx.task, "plan", auto.why, { approvalId: ap.id, action: "implement_plan", what: `went ahead with the plan for ${sc.title}` });
+      await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `scope-plan:${ctx.task.id}:${sc.plan.at}`, title: `📋 ${sc.title} – plan (auto mode, starting now)`, body: scopeMessage(sc) });
+      return { status: "ok", note: "scope plan approved by auto mode" };
+    }
     await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ref, approvalId: ap.id, approvalAction: "implement_plan", dedupeKey: ap.id,
       title: `📋 Plan for ${sc.title} – ${sc.issues.length} tickets`, body: scopeMessage(sc), url: sc.epic?.url });
     return { status: "await_approval", approvalId: ap.id };

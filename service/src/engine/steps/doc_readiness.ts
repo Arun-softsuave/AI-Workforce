@@ -27,10 +27,24 @@ function rootsOf(ctx: StepCtx): { id?: string; path: string }[] {
 
 async function noQuestions(ctx: StepCtx): Promise<boolean> {
   if (ctx.task.data.directives?.no_questions) return true;
+  // 21 Nov (Phase D): auto mode assumes the recommended answer too (a product question it is not sure about still
+  // comes to you – goldfish's askProductLow)
+  try { const { isAutoMode } = await import("../../policy/gate.js"); if (isAutoMode(ctx.task, { settings: ctx.settings, project: ctx.project })) return true; } catch { /* normal */ }
   try {
     const { effective } = await import("../../policy/directives.js");
     const e = effective(ctx.task.id, "no_questions" as any, { settings: ctx.settings, project: ctx.project });
     return e.value === true || e.value === "yes";
+  } catch { return false; }
+}
+
+/** Auto mode without the no_questions rule: low-confidence product questions still go to you. */
+async function autoOnly(ctx: StepCtx): Promise<boolean> {
+  if (ctx.task.data.directives?.no_questions) return false;
+  try {
+    const { effective } = await import("../../policy/directives.js");
+    if (effective(ctx.task.id, "no_questions" as any, { settings: ctx.settings, project: ctx.project }).value === true) return false;
+    const { isAutoMode } = await import("../../policy/gate.js");
+    return isAutoMode(ctx.task, { settings: ctx.settings, project: ctx.project });
   } catch { return false; }
 }
 
@@ -49,6 +63,7 @@ export const DOC_READINESS_STEPS: Record<string, (ctx: StepCtx) => Promise<StepR
       call: (agent, prompt) => ctx.agent(agent, prompt, { tools: [], maxTurns: 2 }),
       save: (state: GoldfishState, extra = {}) => { ctx.save({ goldfish: state, ...extra }); },
       noQuestions: await noQuestions(ctx),
+      askProductLow: await autoOnly(ctx),
     });
     if (out.status === "ask") return { status: "need_info", questions: out.questions, context: "Checking the design document before building" };
     return { status: "ok", note: out.note };

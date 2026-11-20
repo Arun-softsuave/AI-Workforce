@@ -532,6 +532,10 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const { designGateReply } = await import("../engine/steps/design_check.js");
     return designGateReply(m[1].toLowerCase() as "fix" | "accept", m[2], who);
   } }
+  // 21 Nov (Phase D): "auto mode on" / "auto mode off" / "turn on auto mode" / "auto mode on for KAN-60" / "auto mode status"
+  { const { autoModeMessage } = await import("../policy/autoMode.js"); const r = autoModeMessage(text, who, "teams"); if (r) return r; }
+  // 21 Nov (Phase D): "undo KAN-60" – take back the item's latest auto decision (anything else: the usual undo)
+  { const { UNDO_MSG, undoAutoDecision } = await import("../policy/autoMode.js"); const m = UNDO_MSG.exec(text); if (m) { const r = await undoAutoDecision(m[1], who); if (r) return r; } }
   // 21 Nov (C2): "design file for web-app is https://www.figma.com/design/…" – the project's Figma file
   { const m = /^\s*(?:the\s+)?(?:design|figma)\s+file\s+(?:for|of)\s+(?:project\s+)?([\w.-]+)\s+is\s+(\S+)\s*$/i.exec(text); if (m) {
     const { designFileReply } = await import("../connectors/figmaFiles.js");

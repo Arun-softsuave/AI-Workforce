@@ -472,6 +472,9 @@ const PREFS: Record<string, { path: string[]; kind: "bool" | "enum" | "text" | "
   "pr.autoQaIssues": { path: ["pr", "autoQaIssues"], kind: "bool", text: (v) => v ? "create QA issues without asking" : "show QA issues before creating them" },
   "workflow.planApproval": { path: ["workflow", "planApproval"], kind: "enum", values: ["always", "autonomy", "skip"], text: (v) => v === "skip" ? "no plan approval" : v === "always" ? "ask me to approve every plan" : "ask for plan approval per project" },
   "workflow.prApproval": { path: ["workflow", "prApproval"], kind: "enum", values: ["ask", "skip"], text: (v) => v === "skip" ? "raise PRs without asking" : "ask before raising a PR" },
+  // 21 Nov (Phase D): auto mode – the plugin decides plans, PRs, conflicts and fixes; credentials, already-built
+  // tickets, budget and destructive changes still come to you
+  "workflow.mode": { path: ["workflow", "mode"], kind: "enum", values: ["auto", "normal"], text: (v) => v === "auto" ? "auto mode – I decide plans, PRs, conflicts and fixes myself; credentials, already-built tickets, budget and destructive changes still come to you; Start stays yours" : "normal mode – plans, PRs, conflict pushes and fixes wait for you as your settings say" },
   "workflow.qaAfterFix": { path: ["workflow", "qaAfterFix"], kind: "bool", text: (v) => v ? "run QA after review fixes" : "no QA after review fixes" },
   "workflow.ticketReport": { path: ["workflow", "ticketReport"], kind: "bool", text: (v) => v ? "make a PDF report after each PR" : "no PDF report after each PR" },
   "workflow.stopForBudget": { path: ["workflow", "stopForBudget"], kind: "bool", text: (v) => v ? "pause work when a budget is used up" : "only report budgets, never stop" },
@@ -482,7 +485,7 @@ const PREFS: Record<string, { path: string[]; kind: "bool" | "enum" | "text" | "
 };
 const PREF_ALIASES: Record<string, string> = { draft: "pr.draft", draft_pr: "pr.draft", draft_prs: "pr.draft", quiet_hours: "notifications.quietHours", digest: "notifications.digestTime", working_hours: "profile.workingHours",
   plan_approval: "workflow.planApproval", pr_approval: "workflow.prApproval", auto_fix_ci: "pr.autoFixCi", auto_review: "pr.autoReview", report: "workflow.ticketReport",
-  slots: "limits.maxParallel", jira_status: "jira.moveOnMerge", move_on_merge: "jira.moveOnMerge", jira_move: "jira.moveOnMerge", max_parallel: "limits.maxParallel", parallel: "limits.maxParallel", agents: "limits.maxParallel" };
+  slots: "limits.maxParallel", mode: "workflow.mode", auto_mode: "workflow.mode", auto: "workflow.mode", autopilot: "workflow.mode", jira_status: "jira.moveOnMerge", move_on_merge: "jira.moveOnMerge", jira_move: "jira.moveOnMerge", max_parallel: "limits.maxParallel", parallel: "limits.maxParallel", agents: "limits.maxParallel" };
 
 function boolOf(v: unknown): boolean | undefined {
   const s = String(v ?? "").trim().toLowerCase();
@@ -500,6 +503,8 @@ export function toolPrefs(args: ToolArgs, ctx: ToolCtx): ToolResult {
   if (!spec || !k) return said(`I can't change "${truncate(key, 40)}" from the chat. I can change: slots ("use 4 slots"), draft PRs, CI auto-fix, review posting, QA issues, plan/PR approval, quiet hours, digest time, working hours, the team.`, false);
   let value: any = args.value;
   if (spec.kind === "bool") { value = boolOf(args.value); if (value === undefined) return said(`Should ${spec.text(true)} be on or off?`, false); }
+  // "auto mode on/off" through the prefs tool: on/true → auto, off/false → normal
+  if (k === "workflow.mode") { const b = boolOf(value); if (b !== undefined) value = b ? "auto" : "normal"; else if (/^auto/i.test(String(value))) value = "auto"; }
   if (spec.kind === "enum" && !spec.values!.includes(String(value))) return said(`${k} can be ${spec.values!.join(", ")}.`, false);
   if (spec.kind === "number") {
     value = Number(String(value ?? "").replace(/[^\d]/g, ""));
