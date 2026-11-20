@@ -519,8 +519,11 @@ async function sourceConflictQuestions(ctx: StepCtx, claims: unknown): Promise<{
  * or binary files) is resolved by the coding agent and committed in the team's message style. Returns true when the
  * base is in, else a short reason (the merge is undone).
  */
+/** The reason text for a conflict too big to resolve without an OK (prepublish turns it into the offer). */
+const BIG_CONFLICT = "bigger than I resolve without your OK";
+
 async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, baseBranch: string): Promise<true | string> {
-  const { conflictStats, isSimpleConflict } = await import("./steps/rebase.js");
+  const { conflictStats, isSimpleConflict, mustStayWithYou } = await import("./steps/rebase.js");
   const msg = commitMessageFor(ctx.project.conventions, jiraKey(ctx.task) || "", "chore", `merge ${baseBranch} into ${ctx.task.branch ?? "the branch"}`, []);
   let error = "";
   try { G.git(wt, ["merge", "--no-ff", "-m", msg, baseRef]); return true; } catch (e: any) { error = String(e?.message ?? e); }
@@ -528,17 +531,30 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   const abort = (why: string) => { G.git(wt, ["merge", "--abort"], { allowFail: true }); return why; };
   if (!names.length) return abort(/hook|Failed/i.test(error) ? "the git hook refused the merge commit" : "git refused the merge");
   const files = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary */ } return { path: p, ...conflictStats(t) }; });
-  if (!isSimpleConflict(files)) return abort(`${names.length} file${names.length === 1 ? "" : "s"} conflict – too big to resolve without you`);
+  const simple = isSimpleConflict(files);
+  if (!simple) {
+    // 21 Nov: a bigger conflict before the PR (nothing is pushed yet) is resolved too when you said go ahead – "resume"
+    // after it stopped here – or in auto mode; the tests run on the result and the PR approval comes after. Lock files,
+    // binaries and recorded expected output stay yours. (KAN-56: its stacked base moved, and "resume" stopped again.)
+    // your OK is the "resume" after prepublish stopped and offered it (baseConflictAsked is set only there – the early CI
+    // run, which just skips the rebase, never counts as asking you)
+    const goAhead = ctx.task.data.baseConflictAsked === true;
+    const auto = goAhead ? undefined : decideGate("big_conflict", ctx.task, { settings: ctx.settings, project: ctx.project });
+    if (!goAhead && !auto?.proceed) return abort(`${names.length} file${names.length === 1 ? "" : "s"} conflict – ${BIG_CONFLICT}`);
+    const yours = names.map((n) => ({ n, why: mustStayWithYou(n) })).filter((x) => x.why);
+    if (yours.length) return abort(`these conflicted files must be resolved by you: ${yours.map((x) => `${x.n} (${x.why})`).join("; ")}`);
+    if (auto?.auto) await recordAutoDecision(ctx.task, "big_conflict", auto.why, { what: `resolving ${names.length} conflicted file${names.length === 1 ? "" : "s"} with the latest ${baseBranch} (before the PR – nothing pushed)` });
+  }
   await ctx.agent("implementer", [
     `Merging the latest ${baseBranch} into this work hit conflicts. Resolve ONLY the conflicts in the files below: keep the intent of both sides (this work AND what landed on ${baseBranch}), remove every conflict marker, change nothing else, do not commit.`,
     files.map((f) => `### ${f.path}\n${untrusted(`conflict:${f.path}`, truncate(fs.readFileSync(path.join(wt, f.path), "utf8"), 8000))}`).join("\n\n"),
-  ].join("\n\n"), { cwd: wt, tools: ["Read", "Edit", "Grep", "Glob"], maxTurns: 20 });
+  ].join("\n\n"), { cwd: wt, tools: ["Read", "Edit", "Grep", "Glob"], maxTurns: simple ? 20 : 60 });
   const left = files.filter((f) => { try { return /^(<<<<<<<|>>>>>>>)( |$)/m.test(fs.readFileSync(path.join(wt, f.path), "utf8")); } catch { return true; } });
   if (left.length) return abort("some conflicts could not be resolved safely");
   if (attributionInDiff(G.git(wt, ["diff", "HEAD", "--", ...names], { allowFail: true })).length) return abort("the resolution mentioned AI authorship");
   try { G.git(wt, ["add", "-A"]); G.git(wt, ["commit", "--quiet", "-m", msg]); } catch { return abort("the git hook refused the merge commit"); }
   audit("service", "prepublish.conflict_resolved", ctx.task.id, { files: names });
-  ctx.save({ baseConflictResolved: names });
+  ctx.save({ baseConflictResolved: names, baseConflictAsked: null });
   return true;
 }
 
@@ -1909,7 +1925,14 @@ export const STEPS: Record<string, StepFn> = {
     const wt = ctx.task.worktree!;
     // the latest base in (a small conflict resolved by the coding agent – shared with the early CI run, B3)
     const based = await bringInLatestBase(ctx, wt);
-    if (!based.ok) return { status: "pause", reason: `Conflicts with the latest ${based.baseBranch}${based.why ? ` (${based.why})` : ""}. Resolve in ${wt} and say "resume ${ctx.task.source_ref}".` };
+    if (!based.ok) {
+      const big = based.why.includes(BIG_CONFLICT);
+      if (big) ctx.save({ baseConflictAsked: true });   // your "resume" now means: go ahead and resolve it
+      const offer = big
+        ? `Say "resume ${ctx.task.source_ref}" and I'll resolve it myself and run the tests – nothing is pushed before your PR approval. Or resolve it yourself in ${wt} first, then say "resume ${ctx.task.source_ref}".`
+        : `Resolve in ${wt} and say "resume ${ctx.task.source_ref}".`;
+      return { status: "pause", reason: `Conflicts with the latest ${based.baseBranch}${based.why ? ` (${based.why})` : ""}. ${offer}`, waitsFor: "user" };
+    }
     // 21 Nov (B1): a re-run after a restart on the same code and the same base does not redo the clean-up passes below
     const prep = ctx.task.data.prepublishPrep;
     const reuse = !based.moved && !!prep && prep.head === G.headSha(wt) && prep.base === ctx.task.data.baseSha;

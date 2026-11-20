@@ -194,3 +194,50 @@ test("E8: before the PR, a small conflict with the moved base is resolved by the
   assert.deepEqual(ctx.task.data.baseConflictResolved, ["src/limit.ts"]);
   assert.equal(sh(repo, "status", "--porcelain"), "", "committed");
 });
+
+test("E8b (21 Nov): a BIG conflict before the PR stops once and offers; your \"resume\" then means go ahead – resolved, nothing asked again", async () => {
+  const { repo, origin } = makeRepo("e8b");
+  upsertProject(normaliseProject({ id: "e8b", local: { path: repo }, github: { repo: "acme/e8b", baseBranch: "main" }, roles: ["backend-developer"] } as any));
+  // six changes far enough apart to stay six conflict blocks (more than the 4 a small conflict may have)
+  const lines = (v: string) => Array.from({ length: 6 }, (_, i) => `export const L${i} = ${v};\n${Array.from({ length: 8 }, (__, k) => `// keep ${i}.${k}\n`).join("")}`).join("");
+  fs.writeFileSync(path.join(repo, "src", "limits.ts"), lines("1"));
+  sh(repo, "add", "-A"); sh(repo, "commit", "-q", "-m", "limits"); sh(repo, "push", "-q", "origin", "HEAD:main");
+  const base = sh(repo, "rev-parse", "HEAD");
+  sh(repo, "checkout", "-q", "-b", "feat/KAN-801");
+  fs.writeFileSync(path.join(repo, "src", "limits.ts"), lines("5"));
+  sh(repo, "commit", "-q", "-am", "raise the limits");
+  const other = fs.mkdtempSync(path.join(path.dirname(repo), "e8b-other-"));
+  sh(path.dirname(other), "clone", "-q", origin, path.basename(other));
+  fs.writeFileSync(path.join(other, "src", "limits.ts"), lines("2"));
+  sh(other, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "-am", "main change"); sh(other, "push", "-q", "origin", "HEAD:main");
+  let calls = 0;
+  const runner: Runner = { async run(r: any) {
+    if (r.agent === "implementer") { calls++; fs.writeFileSync(path.join(r.cwd, "src", "limits.ts"), lines("5")); }
+    return { ok: true, text: "{}", data: {}, tokensIn: 1, tokensOut: 1, costUsd: 0, model: "m" } as any;
+  } };
+  const t = task({ project: "e8b", ref: "KAN-801", data: { baseSha: base, testsUnavailable: { reason: "test" } } });
+  const ctx = ctxOf({ ...getTask(t.id)!, worktree: repo, branch: "feat/KAN-801", data: { ...getTask(t.id)!.data, baseSha: base, testsUnavailable: { reason: "test" } } } as any, runner);
+  // 1st: too big to resolve without an OK (normal mode) → it stops, offers, and nothing was changed
+  const first = await STEPS.prepublish(ctx);
+  assert.equal(first.status, "pause", JSON.stringify(first));
+  assert.match((first as any).reason, /Say "resume KAN-801" and I'll resolve it myself and run the tests – nothing is pushed before your PR approval/);
+  assert.equal(calls, 0);
+  assert.equal(sh(repo, "status", "--porcelain"), "", "the merge was undone");
+  assert.equal(ctx.task.data.baseConflictAsked, true);
+  // 2nd (after "resume"): resolved by the coding agent and committed
+  const second = await STEPS.prepublish(ctx);
+  assert.equal(second.status, "ok", JSON.stringify(second));
+  assert.equal(calls, 1);
+  assert.deepEqual(ctx.task.data.baseConflictResolved, ["src/limits.ts"]);
+  assert.equal(ctx.task.data.baseConflictAsked, null, "the OK is used once");
+  assert.equal(sh(repo, "status", "--porcelain"), "", "committed");
+
+  // auto mode: the same big conflict is resolved on the first try – no stop
+  sh(repo, "reset", "-q", "--hard", "HEAD~1");
+  const autoSettings = { ...S(), workflow: { ...S().workflow, mode: "auto" } } as any;
+  const actx = ctxOf({ ...ctx.task, data: { ...ctx.task.data, baseSha: base, baseConflictResolved: null, baseConflictAsked: null, prepublishPrep: null } } as any, runner, autoSettings);
+  const r = await STEPS.prepublish(actx);
+  assert.equal(r.status, "ok", JSON.stringify(r));
+  assert.equal(calls, 2);
+  assert.deepEqual(actx.task.data.baseConflictResolved, ["src/limits.ts"]);
+});
