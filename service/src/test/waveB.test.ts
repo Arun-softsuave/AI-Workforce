@@ -147,7 +147,7 @@ test("C7: 'adapt KAN-x' – before the PR it re-plans from the new ticket text; 
   assert.match(await adaptTicket(b.source_ref!, "Sneha"), /Re-planning .* with the changed ticket/);
   assert.equal(getTask(b.id)!.state, "QUEUED");
   assert.equal(getTask(b.id)!.data.ticket.description, "new text\nsend an email");
-  assert.equal(getTask(b.id)!.step_index, 1, "back to reading the ticket and code (context_pack)");
+  assert.equal(getTask(b.id)!.step_index, 2, "back to reading the ticket and code (context_pack, after existing_work)");
   const a = item({ state: "PR_OPEN", data: { pr: { number: 9 }, pendingTicket: { title: "y", description: "b" }, ticket: { title: "y", description: "a" } } });
   assert.match(await adaptTicket(a.source_ref!, "Sneha"), /Adapting .*'s PR to the changed ticket/);
   const ev = db().prepare("SELECT payload FROM events WHERE type='user_command' AND item_id=? ORDER BY received_at DESC LIMIT 1").get(a.id) as any;

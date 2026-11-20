@@ -526,6 +526,18 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
   // baseline) has the right new results; the repository's own accept command then runs as CI runs it (never on the
   // plugin's own initiative)
   { const m = /^\s*accept\s+(?:the\s+)?(?:new\s+)?(?:results?|baselines?)\s+(?:for\s+|of\s+)?(\S+)\s*(.*?)\s*$/i.exec(text); if (m) return acceptResultsReply(m[1], m[2], who, text); }
+  // 21 Nov (C2): "fix design KAN-54" (another fix round) / "accept design KAN-54" (go on, listed in the PR) – the reply
+  // to a design check that still found blockers
+  { const m = /^\s*(fix|accept)\s+(?:the\s+)?design\s+(?:for\s+)?([A-Za-z][\w-]*-\d+(?:@[\w.-]+)?)\s*[.!]*\s*$/i.exec(text); if (m) {
+    const { designGateReply } = await import("../engine/steps/design_check.js");
+    return designGateReply(m[1].toLowerCase() as "fix" | "accept", m[2], who);
+  } }
+  // 21 Nov (C2): "design file for web-app is https://www.figma.com/design/…" – the project's Figma file
+  { const m = /^\s*(?:the\s+)?(?:design|figma)\s+file\s+(?:for|of)\s+(?:project\s+)?([\w.-]+)\s+is\s+(\S+)\s*$/i.exec(text); if (m) {
+    const { designFileReply } = await import("../connectors/figmaFiles.js");
+    audit(`user:${who}`, "teams.design_file", undefined, { project: m[1] });
+    return designFileReply(m[1], m[2], who);
+  } }
   // M3 / C10: a pasted secret never reaches a rule, an answer, the Conductor or a model – one safe reply, nothing kept
   if (pastedSecret(text)) {
     audit(`user:${who}`, "teams.secret_blocked", undefined, {});
@@ -553,6 +565,16 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
   }
   // a quoted bot message sets the item exactly (W1a) – it beats the focus for this message and the next short replies
   if (ctx.quotedItem) setFocus(ctx.quotedItem);
+  // 21 Nov (C1): "close it KAN-5" / "add tests only" / "build anyway" (or 1 / 2 / 3) – the reply to "already built?"
+  { const K = "([A-Za-z][\\w-]*-\\d+(?:@[\\w.-]+)?)";
+    const m = new RegExp(`^\\s*(?:${K}\\s+)?(close it|close the ticket|add tests only|add tests|tests only|build anyway|build it anyway|[123])\\s*(?:${K})?\\s*[.!]*\\s*$`, "i").exec(text);
+    if (m) {
+      const E = await import("../engine/steps/existingWork.js");
+      const choice = E.parseExistingChoice(m[2]);
+      const ref = m[1] ?? m[3];
+      const r = choice ? await E.existingWorkReply(choice, ref, who, { numbered: /^\d$/.test(m[2]), focus: ctx.quotedItem ?? getFocus() ?? undefined }) : undefined;
+      if (r) { audit(`user:${who}`, "teams.existing_work", ref, { choice }); return r; }
+    } }
   // "1" / "yes" for something you already decided on the dashboard: say so, never act twice
   try {
     const { alreadyDecided } = await import("../api/actions.js");

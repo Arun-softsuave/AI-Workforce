@@ -40,6 +40,7 @@ import { writePlan, writeUnderstanding, writeContract, docBlock } from "./steps/
 import { readDoc as readDesignDoc } from "../knowledge/designDoc.js";
 const docVersion = (id: string) => { try { return readDesignDoc(id)?.version ?? 0; } catch { return 0; } };
 import { writeCodeNote } from "../knowledge/codeNote.js";
+import { itemFramePointers } from "../knowledge/figma.js";
 
 /** tokensIn = freshIn + cacheRead + cacheWrite (the split is also written to the running step row call by call). */
 export interface Usage { tokensIn: number; tokensOut: number; cost: number; agents: string[]; model?: string; freshIn?: number; cacheRead?: number; cacheWrite?: number; effort?: string }
@@ -973,7 +974,27 @@ export function noDesignNote(t: Task): string | undefined {
   if (!p || !isFrontendProject(p)) return undefined;
   const text = `${t.data.ticket?.description ?? ""} ${t.data.ticket?.title ?? ""} ${(t.data.ticket?.comments ?? []).map((c: any) => c.body).join(" ")}`;
   if (/figma\.com\//i.test(text) || t.data.figma || t.data.designFrames?.length) return undefined;
-  return "🎨 No design was given for this – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
+  // 21 Nov: a frame found in the project's design file (or chosen by you) is a design too
+  const lead = t.data.leadId ? getTask(t.data.leadId) : undefined;
+  if (itemFramePointers(t).length || (lead && itemFramePointers(lead).length)) return undefined;
+  const base = "🎨 No design was given for this – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
+  if ((t.data.designFrameChoice ?? lead?.data.designFrameChoice)?.how === "none") return "🎨 No frame in the design file fits this (you said so) – I follow the existing screens' patterns and put desktop and mobile screenshots in the PR.";
+  // no design file for this project: say how to set it once, so the next tickets are checked against Figma
+  if (isConnected("figma") && !(p.figma?.fileKeys ?? []).length) return `${base} To compare with Figma next time, set the project's design file once: \`aiw project set ${p.id} --figma <figma link>\`.`;
+  return base;
+}
+
+/** 21 Nov (C1): what the existing-work check found already in the code, and the pieces the plan should reuse. */
+function existingNotes(t: Task): string[] {
+  const out: string[] = [];
+  const ew = t.data.existingWork;
+  const found = (ew?.criteria ?? []).filter((c: any) => c.status !== "missing");
+  if (ew && ew.verdict !== "missing" && found.length) {
+    const head = ew.choice === "tests" ? "🔁 Already in the code – only tests are added (your choice)" : ew.choice === "build" ? "🔁 Already in the code – built anyway (your choice)" : "🔁 Already in the code (not planned again)";
+    out.push(section(head, bullets(found.map((c: any) => `${c.status === "partly" ? "(partly) " : ""}${c.criterion}${c.evidence?.[0] ? ` – \`${c.evidence[0].file}:${c.evidence[0].line}\`` : ""}`), 10)));
+  }
+  if ((t.data.reuse ?? []).length) out.push(section("♻️ Existing code to reuse", bullets((t.data.reuse as any[]).map((s) => `${s.name} (\`${s.file}\`)`), 6)));
+  return out;
 }
 
 export function planDetails(t: Task): string {
@@ -982,6 +1003,7 @@ export function planDetails(t: Task): string {
   const sections: string[] = [];
   if (p.summary) sections.push(String(p.summary));
   if (t.data.requirements?.acceptanceCriteria?.length) sections.push(section("✅ Done when", bullets(t.data.requirements.acceptanceCriteria)));
+  sections.push(...existingNotes(t));
   if (p.steps?.length) sections.push(section("🛠️ Steps", numbered(p.steps)));
   if (p.files?.length) sections.push(section("📄 Files", bullets(p.files, 25)));
   if (p.tests?.length) sections.push(section("🧪 Tests", bullets(p.tests)));
@@ -1015,6 +1037,7 @@ function leadPlanMessage(t: Task): string {
   sections.push(section("📦 Repositories", `${order}${u.targetsReason ? `\nWhy: ${u.targetsReason}` : ""}${targets.length > 1 && u.orderReason ? `\nOrder: ${u.orderReason}` : ""}`));
   if (t.data.requirements?.acceptanceCriteria?.length) sections.push(section("✅ Done when", bullets(t.data.requirements.acceptanceCriteria)));
   if (u.existing?.length) sections.push(section("📚 Already exists", bullets(u.existing, 10)));
+  sections.push(...existingNotes(t));
   const delegated = (t.data.clarifications ?? []).some((c: any) => c.delegated);
   if (u.decisions?.length) sections.push(section(`🧭 Decided by the agent${delegated ? " (you left these to me)" : ""}`, bullets(u.decisions)));
   if (t.data.contract) sections.push(section("🔗 Contract between the repositories", contractText(t.data.contract, "•")));
@@ -1093,7 +1116,11 @@ export async function linkedDocsText(t: Task, project: ProjectConfig): Promise<s
     text += `\n\n## Linked Notion pages\n${pages.join("\n\n")}`;
   }
   const figmaKey = figmaKeyFromText(ticketText(t));
-  if (figmaKey && isConnected("figma")) {
+  // 21 Nov (C2): the frames chosen for this ticket (or its lead) – their values go to the planners and the builder
+  const frameValues = isConnected("figma") ? await (await import("./figmaMatch.js")).frameValuesText(t).catch(() => "") : "";
+  if (frameValues) {
+    text += frameValues;
+  } else if (figmaKey && isConnected("figma")) {
     try {
       text += `\n\n## Linked Figma design\n${untrusted(`figma:${figmaKey}`, truncate(await figmaFileSummary(figmaKey, figmaNodeFromText(ticketText(t))), 8000))}`;
     } catch (e: any) {
@@ -1402,6 +1429,8 @@ export const STEPS: Record<string, StepFn> = {
     const targets: string[] = ctx.task.data.targets ?? [];
     if (targets.length > 1) text += `\n\nScope: change this repository (${ctx.project.id}) only. Other repositories in this change: ${targets.filter((x) => x !== ctx.project.id).join(", ")}.`;
     text += await linkedDocsText(ctx.task, ctx.project);
+    // 21 Nov (C1): what the existing-work check found (the lead's, for a part) – plan only the rest, reuse what is there
+    { const E = await import("./steps/existingWork.js"); text += E.existingWorkBlock(ctx.task) + E.reuseBlock(ctx.task); }
     ctx.save({ contextPack: text, contextFiles: pack.files });
     return { status: "ok", note: `${pack.text.length} chars, ${pack.files.length} files, ${pack.hits} memory hits` };
   },
@@ -1409,11 +1438,18 @@ export const STEPS: Record<string, StepFn> = {
   async analyse(ctx) {
     // The explorer finds the relevant code once (code graph first); the analyst works from its findings, so it answers
     // from the code instead of asking the user – and later steps reuse the same findings.
+    // 21 Nov (C2): which Figma frame is this ticket's screen – found (and its values added) before anything is planned
+    { const F = await import("./figmaMatch.js");
+      const had = itemFramePointers(ctx.task).length;
+      const ask = await F.findDesignFrames(ctx, [ctx.project]);
+      if (ask) return ask;
+      if (!had && itemFramePointers(ctx.task).length) { const v = await F.frameValuesText(ctx.task).catch(() => ""); if (v && !(ctx.task.data.contextPack ?? "").includes(v)) ctx.save({ contextPack: `${ctx.task.data.contextPack ?? ""}${v}` }); } }
     const findings = await exploreOnce(ctx, [ctx.project], "");
     const r = await ctx.agent("analyst", `${ticketBlock(ctx.task)}\n\n## Code Explorer findings (from the code itself)\n${findingsText(findings)}\n\n## Project context\n${ctx.task.data.contextPack ?? ""}${feedbackBlock(ctx.task)}\n\nWork from the findings; read code only to confirm a specific point. Do not modify anything.`,
       { cwd: ctx.task.worktree ?? ctx.project.local.path, tools: ["Read", "Grep", "Glob"], maxTurns: 10 });
-    ctx.save({ requirements: r.data });
-    docWrite(() => writeUnderstanding(ctx.task, { requirements: r.data, findings }));
+    // 21 Nov (C1): partly built → only the remaining criteria; "add tests only" → tests that prove what exists
+    ctx.save({ requirements: (await import("./steps/existingWork.js")).scopedRequirements(ctx.task, r.data) });
+    docWrite(() => writeUnderstanding(ctx.task, { requirements: ctx.task.data.requirements, findings }));
     noteCode(ctx.task, findings, { [ctx.project.id]: ctx.task.worktree ?? ctx.project.local.path });
     // C5: the ticket, PRD and Figma disagree – one question per topic, the recommended source first (askDesk rules)
     const conflictQs = await sourceConflictQuestions(ctx, r.data.sourceClaims);
@@ -1427,8 +1463,10 @@ export const STEPS: Record<string, StepFn> = {
     const prior = ctx.task.data.planIssues?.length ? `\n## Issues found in the previous plan (fix them)\n${json(ctx.task.data.planIssues)}` : "";
     const assumptions = ctx.task.data.assumptions?.length ? `\n\n## Unanswered questions – choose a sensible assumption for each and list it under risks\n${ctx.task.data.assumptions.map((q: string) => `- ${q}`).join("\n")}` : "";
     const areaRules = scopePrompt(scopeRules(ctx.task.id));
+    // 21 Nov (C1): existing pieces to reuse (the context pack carries them too when it was built after the check)
+    const reuse = (ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task);
     const r = await ctx.agent("planner",
-      `${areaRules ? `${areaRules}\n\n` : ""}${ticketBlock(ctx.task)}\n\n## Requirements\n${json(ctx.task.data.requirements ?? {})}${ctx.task.data.findings ? `\n\n## Code Explorer findings (files, symbols and lines to build on)\n${findingsText(ctx.task.data.findings)}` : ""}\n\n## Project context\n${ctx.task.data.contextPack ?? ""}${feedbackBlock(ctx.task)}${prior}${assumptions}\n\n${scopeNoteBlock(ctx.task)}${ctx.task.data.planIssues?.length ? `\n\n${designDocFor(ctx.task, "plan")}` : ""}\n\nPlan from the findings; read files only to confirm a location they leave open. Do not modify anything.`,
+      `${areaRules ? `${areaRules}\n\n` : ""}${ticketBlock(ctx.task)}\n\n## Requirements\n${json(ctx.task.data.requirements ?? {})}${ctx.task.data.findings ? `\n\n## Code Explorer findings (files, symbols and lines to build on)\n${findingsText(ctx.task.data.findings)}` : ""}\n\n## Project context\n${ctx.task.data.contextPack ?? ""}${reuse}${feedbackBlock(ctx.task)}${prior}${assumptions}\n\n${scopeNoteBlock(ctx.task)}${ctx.task.data.planIssues?.length ? `\n\n${designDocFor(ctx.task, "plan")}` : ""}\n\nPlan from the findings; read files only to confirm a location they leave open. Do not modify anything.`,
       { cwd: ctx.task.worktree ?? ctx.project.local.path, tools: ["Read", "Grep", "Glob"], maxTurns: 40, tier: ctx.params.tier });
     // finishing a developer's branch (W16): the plan covers only the rest, and the plan (and so the document, which is
     // re-synced from it by later checks) keeps what was left to do
@@ -1593,7 +1631,8 @@ export const STEPS: Record<string, StepFn> = {
     const wt = ctx.task.worktree!;
     const kinds: string[] = ctx.params.reviewers ?? ["code", "security", "qa"];
     const focus: Record<string, string> = {
-      code: "Focus: correctness, readability, adherence to project standards, unnecessary complexity.",
+      // 21 Nov (C1): the existing pieces found before planning are in the design document's Decisions
+      code: "Focus: correctness, readability, adherence to project standards, unnecessary complexity. New code that duplicates an existing helper, component or endpoint listed in the design document (\"Existing code to reuse\") is a finding (major) – it should reuse or extend it.",
       security: "Focus: input validation, authz, injection, secrets, unsafe data handling, money/PII handling.",
       qa: "Focus: are all acceptance criteria implemented and tested? Missing edge cases?",
       combined: "Check correctness, security and whether the ticket is fully implemented and tested.",
@@ -1964,6 +2003,8 @@ export const STEPS: Record<string, StepFn> = {
   /** Understand the ticket completely: ticket, links, Brain and the code of every repository → repositories + build order. */
   async understand(ctx) {
     const members = groupMembers(ctx.project);
+    // 21 Nov (C2): the ticket's Figma frame, found before the code is read (a question here costs no lead call)
+    { const ask = await (await import("./figmaMatch.js")).findDesignFrames(ctx, members, { lead: true }); if (ask) return ask; }
     const f = repoFolders(members);
     const brain = members.map((m) => `### ${m.id}\n${truncate(buildContextPack(m.id, ticketText(ctx.task)).text, 2500)}`).join("\n\n");
     const docs = ctx.task.data.linkedDocs ?? await linkedDocsText(ctx.task, ctx.project);
@@ -1990,10 +2031,12 @@ export const STEPS: Record<string, StepFn> = {
     if (left.length && left.length < targets.length) targets = targets.filter((id) => !left.includes(id));
     if (left.length) ctx.save({ scopeSkipped: left.map((id) => ({ repo: id, why: `you said only ${rules.only}` })) });
     const order = targets.length > 1 && r.data.order === "parallel" ? "parallel" : "sequential";
+    // 21 Nov (C1): partly built → only the remaining criteria are planned; existing pieces are reused
+    const E = await import("./steps/existingWork.js");
     ctx.save({
       understanding: r.data, targets, order, group: ids,
-      requirements: { requirements: r.data.requirements ?? [], acceptanceCriteria: r.data.acceptanceCriteria ?? [], openQuestions: [] },
-      contextPack: `${brain}${docs}`,
+      requirements: E.scopedRequirements(ctx.task, { requirements: r.data.requirements ?? [], acceptanceCriteria: r.data.acceptanceCriteria ?? [], openQuestions: [] }),
+      contextPack: [`${E.existingWorkBlock(ctx.task)}${E.reuseBlock(ctx.task)}`.trim(), `${brain}${docs}`].filter(Boolean).join("\n\n"),
     });
     docWrite(() => writeUnderstanding(ctx.task, { understanding: r.data, findings }));
     noteCode(ctx.task, findings, Object.fromEntries(members.map((m) => [m.id, m.local.path])));
@@ -2034,7 +2077,7 @@ export const STEPS: Record<string, StepFn> = {
       ctx.task.data.contract ? `## Contract (every part must follow it)\n${contractText(ctx.task.data.contract)}` : "",
       `## Code Explorer findings (files, symbols and lines to build on)\n${findingsText(ctx.task.data.findings)}`,
       `## Repositories\n${f.list}\nTargets in build order: ${targets.join(", ")}`,
-      `## Project context\n${truncate(ctx.task.data.contextPack ?? "", 6_000)}${feedbackBlock(ctx.task)}${prior}${assumptions}`,
+      `## Project context\n${truncate(ctx.task.data.contextPack ?? "", 6_000)}${(ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task)}${feedbackBlock(ctx.task)}${prior}${assumptions}`,
       "Plan from the findings (exact files and symbols). Read code only to confirm a location they leave open. Do not modify anything.",
     ].filter(Boolean).join("\n\n"), { cwd: f.cwd, dirs: f.dirs, tools: ["Read", "Grep", "Glob"], maxTurns: 40 });
     const parts = targets.map((repo) => {

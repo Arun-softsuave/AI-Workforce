@@ -48,7 +48,7 @@ const TONE: Record<string, Tone> = {
 const STEP_STAGE: Record<string, StageKey> = {
   prepare_workspace: "plan", context_pack: "plan", analyse: "plan", plan: "plan", plan_review: "plan", plan_gate: "plan",
   requirements_interview: "plan", requirements_confirm: "plan", requirements_handoff: "plan",
-  understand: "plan", contract: "plan", lead_plan: "plan",
+  understand: "plan", contract: "plan", lead_plan: "plan", existing_work: "plan",
   fix_prepare: "plan", fix_plan: "plan", qa_prepare: "plan", qa_plan: "plan", fetch_pr: "plan",
   implement_test: "build", run_parts: "build", fix_apply: "build", qa_run: "build",
   reviews: "review", propose_memory: "review", prepublish: "review", report: "review", request_approval: "review",
@@ -69,7 +69,7 @@ const STEP_TEXT: Record<string, string> = {
   fix_apply: "Made the fixes", fix_review: "Checked the fixes", fix_gate: "Fixes shown to you", fix_publish: "Pushed the fixes",
   qa_prepare: "Got the PR ready to test", qa_plan: "Wrote the test plan", qa_run: "Ran the tests", qa_triage: "Sorted the findings",
   qa_gate: "QA result shown to you", qa_publish: "Posted the QA result", fetch_pr: "Read the PR", review_pr: "Reviewed the PR",
-  review_gate: "Review shown to you", post_review: "Posted the review",
+  review_gate: "Review shown to you", post_review: "Posted the review", existing_work: "Checked what is already built",
 };
 
 /** The agent that usually does a step (steps.agent is only filled when the step ends). */

@@ -122,6 +122,22 @@ async function checkScreenshots(p: ProjectConfig): Promise<ReadyItem[]> {
   return items;
 }
 
+/**
+ * 21 Nov (C2): a frontend without a Figma design file while Figma is connected – tickets without a Figma link never
+ * found their design and the design check was skipped. One warning with the command that fixes it.
+ */
+export async function checkDesign(p: ProjectConfig): Promise<ReadyItem[]> {
+  if (!isConnected("figma")) return [];
+  const { isFrontendProject } = await import("./steps.js");
+  const { webApp } = await import("./screenshots.js");
+  let web = false;
+  try { web = !!webApp(p); } catch { /* not readable: by role and name only */ }
+  if (!isFrontendProject(p) && !web) return [];
+  const keys = p.figma?.fileKeys ?? [];
+  return keys.length ? [{ area: "Design", state: "ok", detail: `Figma design file${keys.length > 1 ? "s" : ""}: ${keys.join(", ")} – tickets find their frame there and the design check compares the app with it.` }]
+    : [{ area: "Design", state: "warn", detail: "Figma is connected but this frontend has no design file, so tickets without a Figma link are built without the design and the design check is skipped.", fix: `aiw project set ${p.id} --figma <figma file link>` }];
+}
+
 async function checkGithub(p: ProjectConfig): Promise<ReadyItem[]> {
   const gh = clients.github();
   if (!p.github?.repo) return [{ area: "GitHub", state: "fail", detail: "No GitHub repository set for this project.", fix: `Re-add the project with: aiw project add --id ${p.id} --repo owner/name ...` }];
@@ -158,7 +174,7 @@ export async function readyCheck(projectId: string): Promise<ReadyReport> {
   const items: ReadyItem[] = [];
   if (!fs.existsSync(p.local.path)) items.push({ area: "Repository", state: "fail", detail: `Folder not found: ${p.local.path}`, fix: `Re-add the project with: aiw project add --id ${p.id} --path <clone> ...` });
   else {
-    for (const part of [() => checkLearning(p), () => checkGithub(p), () => checkTools(p), () => checkTests(p), () => checkScreenshots(p)]) {
+    for (const part of [() => checkLearning(p), () => checkGithub(p), () => checkTools(p), () => checkTests(p), () => checkScreenshots(p), () => checkDesign(p)]) {
       try { items.push(...(await part())); } catch (e: any) { items.push({ area: "Check", state: "warn", detail: `A check could not run: ${truncate(e.message, 200)}` }); }
     }
   }

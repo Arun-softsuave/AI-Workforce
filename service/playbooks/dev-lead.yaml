@@ -3,6 +3,7 @@ title: Developer – ticket across several repositories (one lead, one part per 
 roles: [backend-developer, frontend-developer, fullstack-developer]
 trigger: lead
 steps:
+  - existing_work         # 21 Nov (C1): is it already in the code? done → you decide (close it / add tests only / build anyway); partly → plan only the rest
   - understand            # reads the ticket, links, Brain and the code of EVERY repository; decides repos + build order
   - contract              # the agreement between the repositories (endpoints, fields, types, errors) – skipped for one repo
   - lead_plan             # one plan with a part per repository

@@ -108,7 +108,7 @@ const STEP_NAME: Record<string, string> = {
   lead_plan: "Plan written", plan: "Plan written", plan_review: "Plan reviewed", plan_gate: "Plan sent for approval", prepare_workspace: "Workspace prepared",
   context_pack: "Project knowledge gathered", implement_test: "Built and tested", reviews: "Code, security and QA reviews", prepublish: "Rebased and re-checked",
   report: "PR description and screenshots", run_parts: "Repositories built", integration_check: "Integration check", request_approval: "Sent for PR approval",
-  publish: "Draft PR raised", publish_parts: "Draft PRs raised", propose_memory: "Lessons proposed",
+  publish: "Draft PR raised", publish_parts: "Draft PRs raised", propose_memory: "Lessons proposed", existing_work: "Checked what is already built",
 };
 
 /** Shorten for a diagram or a list – a clean "…", never a "[truncated]" marker. */

@@ -624,6 +624,14 @@ export function withScreenshots(task: Task, project: ProjectConfig, body: string
     ].join("\n")).join("\n\n");
     if (s.stubbed) section = `${!s.taken && task.data.screenshotsWaived ? `Live screenshots skipped on request (${task.data.screenshotsWaived.by}): ${s.reason ?? "the live app could not be used"}.\n\n` : ""}⚠️ These pictures use ${STUB_LABEL} (fake API answers).\n\n${section}`;
     if (s.problems.length) section += `\n\nNot captured: ${s.problems.join("; ")}`;
+    // 21 Nov (C2): the design check ran – each Figma frame beside the app, and what still differs (if anything)
+    const dc = task.data.designCheck;
+    if (dc?.ran && (dc.frames ?? []).length) {
+      const shot = s.pages.find((p) => p.desktop && fs.existsSync(p.desktop));
+      const left = (dc.differences ?? []).filter((d: any) => d.severity !== "minor");
+      section += `\n\n#### Design vs app\n| Figma | App |\n|---|---|\n${(dc.frames as any[]).slice(0, 3).map((f, i) => `| [${f.name}](https://www.figma.com/design/${f.fileKey}/?node-id=${String(f.nodeId).replace(":", "-")}) | ${i === 0 && shot ? `<img src="${url(shot.desktop!)}" width="420" alt="${shot.name} desktop">` : "(above)"} |`).join("\n")}`
+        + `\n\n${left.length ? `Still different${task.data.designAccepted ? ` (accepted by ${task.data.designAccepted.by})` : ""}: ${left.slice(0, 5).map((d: any) => `${d.area} – expected ${d.expected}, shows ${d.actual}`).join("; ")}` : "Matches the design."}`;
+    }
   }
   return replaceSection(body, section);
 }

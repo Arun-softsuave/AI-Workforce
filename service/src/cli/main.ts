@@ -128,7 +128,8 @@ Setup
   aiw project add --id ID --path DIR [--jira-site S --jira-keys PAY,CORE] [--repo owner/name --base main]
                   [--roles r1,r2] [--autonomy observe|plan|prepare|publish-drafts] [--test-cmd CMD] [--install-cmd CMD] [--related a,b]
                   [--group NAME]  repos with the same group share one Jira project; triage picks backend/frontend/both
-  aiw project list|show <id>|remove <id>|set <id> --autonomy X
+                  [--figma <figma link or key>[,<another>]]  the frontend's Figma design file(s)
+  aiw project list|show <id>|remove <id>|set <id> --autonomy X | --figma <figma link or key>[,<another>]
   aiw brain onboard <project> [--no-ai] [--full] | confirm <project> | show <project> | ask <project> "question" | rebuild <project>
   aiw conventions detect|show|confirm <project>   team rules: base branch, branch/commit style, rule files, PR template, checks
   aiw graph [status|install|build [project]|query <project> "<q>"]   code graphs (Graphify, code only, no AI tokens) the agents search first
@@ -1029,6 +1030,13 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
     if (str(a.status)) p.status = str(a.status) as any;
     if (a.roles) p.roles = list(a.roles);
     if (str(a.group)) p.group = str(a.group) === "none" ? undefined : str(a.group);
+    // 21 Nov (C2): the project's Figma design file(s) – links or keys, comma separated, kept and de-duplicated
+    if (str(a.figma)) {
+      const { figmaFileKeys } = await import("../connectors/figmaFiles.js");
+      const f = figmaFileKeys([str(a.figma)!]);
+      if (f.bad.length) { out(`Not a Figma file link or key: ${f.bad.join(", ")}`, json); return 1; }
+      p.figma = { ...(p.figma ?? {}), fileKeys: [...new Set([...(p.figma?.fileKeys ?? []), ...f.keys])] };
+    }
     upsertProject(p); out(p, json); return 0;
   }
   if (sub === "add") {
@@ -1045,6 +1053,14 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
     }
     const stack = detectStack(abs);
     const keys = list(a["jira-keys"]).map((k) => k.toUpperCase());
+    // 21 Nov (C2): the frontend's Figma design file(s), when given
+    let figmaKeys: string[] = [];
+    if (str(a.figma)) {
+      const { figmaFileKeys } = await import("../connectors/figmaFiles.js");
+      const f = figmaFileKeys([str(a.figma)!]);
+      if (f.bad.length) { out(`Not a Figma file link or key: ${f.bad.join(", ")}`, json); return 1; }
+      figmaKeys = f.keys;
+    }
     const clash = loadProjects().find((p) => p.id !== pid && p.jira?.keys.some((k) => keys.includes(k)) && !a["jql-extra"] && !(str(a.group) && p.group === str(a.group)));
     const p = normaliseProject({
       id: pid,
@@ -1055,6 +1071,7 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
       autonomy: str(a.autonomy) ?? "prepare",
       related: list(a.related),
       group: str(a.group),
+      ...(figmaKeys.length ? { figma: { fileKeys: figmaKeys } } : {}),
     });
     upsertProject(p);
     fs.mkdirSync(paths.projectDir(pid), { recursive: true });

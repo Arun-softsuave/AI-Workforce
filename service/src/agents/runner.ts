@@ -472,6 +472,9 @@ export class MockRunner implements Runner {
       case "goldfish-readiness": return { ready: true, understanding: "Mock: the document is enough to build this.", questions: [] };
       case "goldfish-critic": return { pass: true, issues: [] };
       case "design-check": return { differences: [], summary: "Matches the design (mock)." };
+      // 21 Nov (C1 / C2): offline nothing is built yet, and no frame is picked
+      case "existing-work": return { summary: "Not built yet (mock).", criteria: [], similar: [] };
+      case "design-matcher": return { nodeId: "", confidence: 0, why: "mock" };
       case "knowledge": return { answer: "", confidence: "low", kind: "fact", evidence: [], options: [], recommended: "" };
       case "distiller": return { text: (/<untrusted[^>]*>([\s\S]*?)<\/untrusted>/.exec(p)?.[1] ?? p).slice(0, 2000) };
       case "review-learner": return { worthIt: false, rule: "" };

@@ -20,6 +20,8 @@ import { ADOPT_STEPS, GAP_ANALYST_AGENT } from "./adopt.js";
 import { CLOSE_OUT_LEARNING_STEPS, REVIEW_LEARNER } from "./close_out.js";
 import { DOC_READINESS_STEPS } from "./doc_readiness.js";
 import { DESIGN_CHECK_STEPS, DESIGN_CHECK_AGENT } from "./design_check.js";
+import { EXISTING_WORK_STEPS, EXISTING_WORK_AGENT } from "./existingWork.js";
+import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
 import { GOLDFISH_AGENTS } from "../../knowledge/goldfish.js";
 import { KNOWLEDGE_AGENT } from "../../knowledge/askDesk.js";
 import { DISTILLER } from "../../knowledge/broker.js";
@@ -28,6 +30,9 @@ import { DISTILLER } from "../../knowledge/broker.js";
 export const WAVE4_AGENTS: Record<string, AgentDef> = {
   ...GOLDFISH_AGENTS,
   "design-check": DESIGN_CHECK_AGENT,
+  // 21 Nov (C1 / C2): is the ticket already built? which Figma frame is this ticket's screen?
+  "existing-work": EXISTING_WORK_AGENT,
+  "design-matcher": DESIGN_MATCHER_AGENT,
   ...SCOPE_AGENTS,
   auditor: AUDITOR_AGENT,
   "gap-analyst": GAP_ANALYST_AGENT,
@@ -48,6 +53,7 @@ export const AFTER_PR_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
   ...CLOSE_OUT_LEARNING_STEPS,
   ...DOC_READINESS_STEPS,
   ...DESIGN_CHECK_STEPS,
+  ...EXISTING_WORK_STEPS,
 };
 
-export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS };
+export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS, EXISTING_WORK_STEPS };

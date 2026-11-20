@@ -24,6 +24,8 @@ export const APPROVAL_CHOICES: Record<string, string[]> = {
   post_review: ["Post all the comments to the PR", "Change something (tell me what)", "Don't post – cancel this review"],
   push_fixes: ["Push the fixes and post the replies", "Change something (tell me what)", "Don't push – cancel"],
   create_issues: ["Create the issue drafts and post the QA report", "Change something (tell me what)", "Don't post anything"],
+  // 21 Nov (C1): the ticket's work is already in the code – your three replies (the Teams fast path reads 1 / 2 / 3)
+  confirm_existing: ["Close it – post the evidence on the Jira ticket and move it to Done", "Add tests only – prove the existing behaviour", "Build anyway – plan and build it as usual"],
 };
 export const approvalChoices = (action: string) => APPROVAL_CHOICES[action] ?? ["Approve", "Change something (tell me what)", "Cancel this task"];
 

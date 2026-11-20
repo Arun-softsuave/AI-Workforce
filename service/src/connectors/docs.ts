@@ -118,35 +118,99 @@ async function figmaNodeSummary(fileKey: string, nodeId: string, token: string):
  * Summary". Teams often name frames after tickets, so a ticket without a link still finds its design. API-token mode
  * only (the desktop app has no file listing); [] otherwise.
  */
-export async function figmaFramesFor(fileKey: string, ticketKey: string): Promise<{ id: string; name: string; page: string }[]> {
+export async function figmaFramesFor(fileKey: string, ticketKey: string, http?: FigmaHttp): Promise<{ id: string; name: string; page: string }[]> {
+  if (!ticketKey) return [];
+  return framesNamedFor(await figmaFrameIndex(fileKey, http), ticketKey).map((x) => ({ id: x.id, name: x.name, page: x.page }));
+}
+
+/** A Figma read (JSON). Tests inject one; the default calls the REST API with the saved token. */
+export type FigmaHttp = (url: string) => Promise<any>;
+
+/** One frame-like node of a design file: where it sits (page › sections) and the sections above it. */
+export interface FigmaFrameRef { id: string; name: string; page: string; path: string; type: string; ancestors: string[] }
+
+/** Never old / discarded designs. */
+const ARCHIVED = /\b(bin|trash|archive[ds]?|old|deprecated|unused|graveyard|scratch|sandbox|playground)\b|🗑/i;
+
+/**
+ * The frames, sections and components of a file. Sections can hold sections: they are opened level by level, up to 5
+ * levels (only sections – never the layers inside frames). API-token mode only (the desktop app has no file listing).
+ */
+export async function figmaFrameIndex(fileKey: string, http?: FigmaHttp): Promise<FigmaFrameRef[]> {
   const token = getSecret("figma.token");
-  if (!token || !ticketKey) return [];
-  const headers = { "X-Figma-Token": token };
-  const f = await httpJson(`https://api.figma.com/v1/files/${fileKey}?depth=2`, { headers });
-  const re = new RegExp(`(^|[^A-Za-z0-9])${ticketKey.replace(/[^A-Za-z0-9-]/g, "")}(?![0-9])`, "i");
-  const out: { id: string; name: string; page: string }[] = [];
-  // never old / discarded designs
-  const archived = /\b(bin|trash|archive[ds]?|old|deprecated|unused|graveyard|scratch|sandbox|playground)\b|🗑/i;
-  // sections can hold sections: open them level by level (only sections – never the layers inside frames)
-  let level: { node: any; page: string }[] = (f.document?.children ?? []).filter((p: any) => !archived.test(p.name ?? "")).map((p: any) => ({ node: p, page: p.name }));
+  if (!http && !token) return [];
+  const get: FigmaHttp = http ?? ((url) => httpJson(url, { headers: { "X-Figma-Token": token! } }));
+  const f = await get(`https://api.figma.com/v1/files/${fileKey}?depth=2`);
+  const out: FigmaFrameRef[] = [];
+  type Level = { node: any; page: string; path: string; ancestors: string[] };
+  let level: Level[] = (f.document?.children ?? []).filter((p: any) => !ARCHIVED.test(p.name ?? "")).map((p: any) => ({ node: p, page: p.name, path: p.name, ancestors: [] }));
   for (let depth = 0; depth < 5 && level.length; depth++) {
-    const sections: { id: string; page: string }[] = [];
-    for (const { node, page } of level) {
+    const sections: Omit<Level, "node">[] = [];
+    const ids: string[] = [];
+    for (const { node, page, path, ancestors } of level) {
       for (const c of node.children ?? []) {
-        if (["FRAME", "SECTION", "COMPONENT", "COMPONENT_SET", "GROUP"].includes(c.type) && re.test(c.name ?? "")) out.push({ id: c.id, name: c.name, page });
-        else if (c.type === "SECTION" && !archived.test(c.name ?? "")) sections.push({ id: c.id, page });
+        if (!["FRAME", "SECTION", "COMPONENT", "COMPONENT_SET", "GROUP"].includes(c.type) || ARCHIVED.test(c.name ?? "")) continue;
+        const at = `${path} › ${c.name ?? ""}`;
+        out.push({ id: c.id, name: c.name ?? "", page, path: at, type: c.type, ancestors });
+        if (c.type === "SECTION") { sections.push({ page, path: at, ancestors: [...ancestors, c.id] }); ids.push(c.id); }
       }
     }
-    if (!sections.length) break;
-    const next: { node: any; page: string }[] = [];
-    for (let i = 0; i < sections.length; i += 50) {
-      const batch = sections.slice(i, i + 50);
-      const r = await httpJson(`https://api.figma.com/v1/files/${fileKey}/nodes?ids=${encodeURIComponent(batch.map((s) => s.id).join(","))}&depth=1`, { headers });
-      for (const s of batch) { const doc = r.nodes?.[s.id]?.document; if (doc) next.push({ node: doc, page: s.page }); }
+    if (!ids.length) break;
+    const next: Level[] = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const batch = ids.slice(i, i + 50);
+      const r = await get(`https://api.figma.com/v1/files/${fileKey}/nodes?ids=${encodeURIComponent(batch.join(","))}&depth=1`);
+      batch.forEach((id, j) => { const doc = r.nodes?.[id]?.document; if (doc) next.push({ node: doc, ...sections[i + j] }); });
     }
     level = next;
   }
   return out;
+}
+
+/** Frames whose name mentions the ticket key as a whole word (a section named after the key stands for what is inside). */
+export function framesNamedFor(index: FigmaFrameRef[], ticketKey: string): FigmaFrameRef[] {
+  if (!ticketKey) return [];
+  const re = new RegExp(`(^|[^A-Za-z0-9])${ticketKey.replace(/[^A-Za-z0-9-]/g, "")}(?![0-9])`, "i");
+  const hits = index.filter((x) => re.test(x.name));
+  const ids = new Set(hits.map((x) => x.id));
+  return hits.filter((x) => !x.ancestors.some((a) => ids.has(a)));
+}
+
+/** Words that say nothing about which screen is meant (English filler and ticket / design jargon). */
+const STOPWORDS = new Set(("the and for with from that this into when then than have has had are was were will would should could can not but all any each " +
+  "its our your their there here what which who how why where also only just more most some such very via per new add adds added make makes show shows " +
+  "user users page pages screen screens view frame frames section design ticket story task feature update updates change changes fix bug use using able " +
+  "need needs want copy final draft wip version mobile desktop web app").split(" "));
+
+/** The words of a text that can tell screens apart: lower case, no punctuation, no filler, no 1–2 letter words or numbers. */
+export function significantWords(text: string): Set<string> {
+  const plain = String(text ?? "").replace(/\b[A-Z][A-Z0-9]+-\d+\b/g, " ").toLowerCase().normalize("NFKD").replace(/[^a-z0-9\s]+/g, " ");
+  const out = new Set<string>();
+  for (const w of plain.split(/\s+/)) {
+    if (w.length < 3 || STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    // plural and singular are one word ("replies" / "reply", "chips" / "chip")
+    out.add(w.length > 4 && w.endsWith("ies") ? `${w.slice(0, -3)}y` : w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w);
+  }
+  return out;
+}
+
+/**
+ * 21 Nov: frames were found only when their name carried the ticket key, so on three real tickets the design check was
+ * skipped. Each frame is now scored by the significant words its name (and its page / sections' names) shares with the
+ * ticket title, summary and the screens the ticket mentions. Best first; frames that share nothing are left out.
+ */
+export function scoreFrames(index: FigmaFrameRef[], ticketText: string, max = 10): (FigmaFrameRef & { score: number; shared: string[] })[] {
+  const want = significantWords(ticketText);
+  if (!want.size) return [];
+  return index.filter((x) => x.type !== "SECTION").map((x) => {
+    const own = significantWords(x.name);
+    const around = significantWords(x.path);
+    const shared = [...want].filter((w) => around.has(w));
+    // a word in the frame's own name counts more than one only in its page or section; a short name is more specific
+    const score = shared.reduce((n, w) => n + (own.has(w) ? 1 : 0.5), 0) + (shared.length ? shared.length / (own.size + 2) / 10 : 0);
+    return { ...x, score: Math.round(score * 1000) / 1000, shared };
+  }).filter((x) => x.shared.length)
+    .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path)).slice(0, max);
 }
 
 export function figmaKeyFromText(text: string): string | undefined {

@@ -511,6 +511,8 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
     create_issues: `✅ Posting the QA results on ${t.data.qa ? `${t.data.qa.repo}#${t.data.qa.num}` : r}${Array.isArray(t.data.qaSelection) ? (t.data.qaSelection.length ? ` with issues for ${t.data.qaSelection.join(", ")}` : " (report only, no issues)") : ""}.`,
     push_rebase: `✅ Pushing the updated branch for ${r} (a normal push, nothing forced) – I'll tell you when CI has run.`,
     post_jira_comment: `✅ Posting it to Jira for ${r}.`,
+    confirm_existing: /^existing: tests/.test(reason ?? "") ? `✅ ${r}: only tests that prove the existing behaviour – planning them now.`
+      : /^existing: build/.test(reason ?? "") ? `✅ Building ${r} anyway – planning it now.` : `✅ Closing ${r} – the evidence goes on the Jira ticket; nothing is built.`,
   };
   const rejectedText: Record<string, string> = {
     implement_plan: `✏️ Got it – re-planning ${r} with your feedback. The new plan comes here.`,
@@ -520,6 +522,7 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
     push_fixes: `✏️ Got it – reworking the fixes for ${r} with your feedback. They come here again before anything is pushed.`,
     create_issues: `✏️ Got it – redoing the QA of ${r} with your feedback.`,
     push_rebase: `✏️ Got it – nothing pushed for ${r}. I'll redo the conflict fix with your feedback and show you again.`,
+    confirm_existing: `✏️ Got it – building ${r} anyway, with your note.`,
   };
   const action = d.approval.action;
   return { ok: true, message: decision === "approved" ? approvedText[action] ?? `Approved ${r} – publishing now.` : rejectedText[action] ?? `Rejected ${r} – will re-run with your feedback.` };
@@ -534,7 +537,9 @@ export async function applyDecision(a: Approval): Promise<void> {
     if (a.state === "approved") resumeJob(job.id, { approvalId: null });
     else {
       let at = 0;
-      try { const r = getRecipe(job.recipe); at = Math.max(0, ["plan", "implement_test", "fix_plan", "qa_plan", "review_pr"].map((n) => r.steps.findIndex((x) => x.name === n)).find((i) => i >= 0) ?? 0); } catch { /* unknown recipe: from the start */ }
+      // 21 Nov (C1): a "change something" on "already built?" goes back to that step (it builds anyway, with your note)
+      const from = a.action === "confirm_existing" ? ["existing_work"] : ["plan", "implement_test", "fix_plan", "qa_plan", "review_pr"];
+      try { const r = getRecipe(job.recipe); at = Math.max(0, from.map((n) => r.steps.findIndex((x) => x.name === n)).find((i) => i >= 0) ?? 0); } catch { /* unknown recipe: from the start */ }
       const ctxData = job.data.ctx ?? {};
       resumeJob(job.id, { approvalId: null, stepIndex: at, ctx: { ...ctxData, feedback: [...(ctxData.feedback ?? t.data.feedback ?? []), a.reason ?? "Rejected without a reason"] } });
     }
@@ -571,6 +576,14 @@ export async function applyDecision(a: Approval): Promise<void> {
     return;
   }
   const pb = getPlaybook(t.playbook ?? "dev-feature");
+  // 21 Nov (C1): "change something" on "already built?" means build it anyway with your note – back to that step,
+  // which reads the decision (nothing after it has run yet)
+  if (a.action === "confirm_existing") {
+    mergeData(t.id, { feedback: [...(t.data.feedback ?? []), a.reason ?? "Build it anyway"] });
+    updateTask(t.id, { step_index: Math.max(0, stepIndex(pb, "existing_work")) });
+    transition(t.id, "QUEUED", "build anyway with your note");
+    return;
+  }
   if (t.playbook === "dev-lead") {
     // plan feedback may change which repositories change → understand again; PR feedback goes to every part
     const at = a.action === "implement_plan" ? stepIndex(pb, "understand") : stepIndex(pb, "run_parts");

@@ -103,6 +103,11 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
    - Autonomy options: *plan – approve the plan before any code (Recommended)* · *prepare – approve before any PR* · *observe – notify only*.
    `aiw project add --id <id> --path "<clone>" --jira-keys <KEY> [--group <name>] --roles <ids> --autonomy <level>`
    If the repo isn't cloned locally, offer to clone it first.
+   **Design file (each frontend / web app project, when Figma is connected):** ask for the project's Figma design file – options:
+   *Paste the Figma file link (Recommended)* · *No design file for this project*. Then
+   `aiw project set <id> --figma <figma link>` (several files: comma separated). Tickets without a Figma link then find their frame
+   in that file (by the ticket key or by the screen's name), the builders get its exact values, and the design check compares the
+   app's screenshots with it before the PR. Later, in Teams: "design file for <project> is <figma link>".
    After adding projects, run `aiw pause` so no work starts before the Brain and documents are ready (resumed at go-live).
 
 8b. **Team** – one sentence: the plugin learns who works on each repo so it can request reviews on its PRs.

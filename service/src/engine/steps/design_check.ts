@@ -156,17 +156,64 @@ function finish(ctx: StepCtx, r: Omit<DesignCheckResult, "at">): StepResult {
     const others = (ctx.task.data.unresolvedIssues ?? []).filter((x: any) => x?.reviewer !== "design");
     patch.unresolvedIssues = [...others, ...(r.pass ? [] : findings)];
   }
+  // 21 Nov (C2): the check is a gate – a missing or broken part of the design after the fix rounds waits for you
+  const blockers = r.ran ? r.differences.filter((d) => d.severity === "blocker") : [];
+  if (blockers.length) patch.designGate = { at: new Date().toISOString(), blockers: blockers.map((d) => `${d.area}: expected ${d.expected || "as in the design"}, the app shows ${d.actual || "something else"}`) };
+  else patch.designGate = null;
   ctx.save(patch);
-  audit("service", "design.check", ctx.task.id, { ran: r.ran, skipped: r.skipped, differences: r.differences.length, rounds: r.rounds, pass: r.pass });
+  audit("service", "design.check", ctx.task.id, { ran: r.ran, skipped: r.skipped, differences: r.differences.length, rounds: r.rounds, pass: r.pass, blockers: blockers.length });
   if (!r.ran) return { status: "ok", note: `design check skipped – ${r.skipped}` };
+  if (blockers.length) return designPause(ctx, patch.designGate.blockers);
   if (r.pass) return { status: "ok", note: r.differences.length ? `matches the design (${r.differences.length} minor difference(s))` : "matches the design" };
   return { status: "ok", note: `${blocking(r.differences).length} design difference(s) remain – flagged for the human approver` };
+}
+
+/** The pause for blockers left after the fix rounds: what differs, and your two replies. */
+function designPause(ctx: StepCtx, blockers: string[]): StepResult {
+  const ref = ctx.task.source_ref ?? ctx.task.id;
+  return {
+    status: "pause", waitsFor: "user",
+    reason: `Design check: ${blockers.length} blocker(s) still differ from Figma after ${MAX_DESIGN_ROUNDS} fix rounds:\n${blockers.slice(0, 6).map((b) => `- ${b}`).join("\n")}\nReply "fix design ${ref}" for another round, or "accept design ${ref}" to go on (the differences are listed in the PR).`,
+  };
+}
+
+/**
+ * "fix design KAN-5" / "accept design KAN-5" (Teams): the reply to a design-check pause. The ref may name the ticket
+ * (a two-repo ticket: its paused part is found). Accept keeps the differences for the PR and goes on; fix runs the
+ * check again with fresh fix rounds.
+ */
+export async function designGateReply(what: "fix" | "accept", ref: string, who: string): Promise<string> {
+  const { listTasks, mergeData } = await import("../tasks.js");
+  const { resumeTask } = await import("../engine.js");
+  const want = ref.toUpperCase();
+  const gated = listTasks({ states: ["PAUSED"] }).filter((x) => x.data?.designGate);
+  const t = gated.find((x) => (x.source_ref ?? "").toUpperCase() === want || x.id === ref)
+    ?? gated.find((x) => (x.source_ref ?? "").toUpperCase().split("@")[0] === want.split("@")[0]);
+  if (!t) return `${ref} is not waiting on the design check.`;
+  const name = t.source_ref ?? t.id;
+  if (what === "accept") {
+    const head = t.worktree ? G.git(t.worktree, ["rev-parse", "HEAD"], { allowFail: true }) : "";
+    mergeData(t.id, { designAccepted: { by: who, at: new Date().toISOString(), head: head || null, blockers: t.data.designGate.blockers } });
+    audit(`user:${who}`, "design.accepted", t.id, { blockers: (t.data.designGate.blockers ?? []).length });
+  } else {
+    mergeData(t.id, { designAccepted: null, designFixAsked: { by: who, at: new Date().toISOString() } });
+    audit(`user:${who}`, "design.fix_again", t.id, {});
+  }
+  resumeTask(t.id);
+  return what === "accept" ? `👍 ${name} goes on with the design differences – they are listed in the PR.` : `🎨 ${name}: another design fix round now (up to ${MAX_DESIGN_ROUNDS} more).`;
 }
 
 // ------------------------------------------------------------------ the step
 
 export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults): Promise<StepResult> {
   const base = { ran: false, frames: [], differences: [], rounds: 0, pass: true, problems: [] as string[] };
+  // 21 Nov (C2): you accepted the remaining differences for this commit – they stay listed for the PR, the work goes on
+  const acc = ctx.task.data.designAccepted;
+  if (acc && ctx.task.data.designGate && (!acc.head || !ctx.task.worktree || acc.head === G.git(ctx.task.worktree, ["rev-parse", "HEAD"], { allowFail: true }))) {
+    ctx.save({ designGate: null });
+    audit("service", "design.check", ctx.task.id, { ran: false, accepted: true });
+    return { status: "ok", note: `design differences accepted by ${acc.by} – listed in the PR` };
+  }
   const pointers = framePointersFor(ctx.task);
   // C6: no design for this UI – existing UI patterns are followed (said in the plan); nothing to compare, no tokens
   if (!pointers.length) return finish(ctx, { ...base, skipped: "no Figma frame in the design document" });
