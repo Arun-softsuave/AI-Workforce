@@ -231,6 +231,8 @@ class Producer {
     // new commits on the branch (G13 on our PR; re-review offer on a PR I reviewed)
     if (prev && prev.head && head && prev.head !== head && pr.state === "open") {
       const ours = this.isMine(item, author);
+      // 21 Nov: PRs stacked on this one follow its branch (any push – ours too): a rebase job each, once per commit
+      if (ours && item) await import("../engine/autoResume.js").then((m) => m.followParent(item!.id, head)).catch(() => []);
       if (ours || (!mine && (item || iReviewed(repo, num)))) {
         const commits = await this.newCommits(repo, num, prev.head);
         const others = commits.filter((c) => !same(c.author, this.me));

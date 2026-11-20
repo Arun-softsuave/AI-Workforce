@@ -10,7 +10,8 @@ import { playbookFor } from "../core/roles.js";
 import { groupMembers, describeMembers } from "./routing.js";
 import { getPlaybook, stepIndex } from "./playbooks.js";
 import { STEPS, BudgetPause, ticketText, type StepResult } from "./steps.js";
-import { buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, fail, retryOrFail, finish, askUser, answerHint, liveStep, noteConnectorError, runWithAskDesk, answerScopeOf } from "./stepRun.js";
+import { buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, answerHint, liveStep, noteConnectorError, runWithAskDesk, answerScopeOf } from "./stepRun.js";
+import { resumeWhenCleared } from "./autoResume.js";
 
 export { askUser, answerHint };
 import {
@@ -237,11 +238,9 @@ export async function tick(): Promise<void> {
         await notify({ kind: "stale", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: a.id, title: `${t.source_ref}: approval expired`, body: `Say "refresh ${t.source_ref}" here (or click Refresh on the dashboard): I check it again and ask you once more.` });
       }
     }
-    // J7: tickets you paused "until Monday" come back by themselves at that time
-    for (const t of listTasks({ states: ["PAUSED"] }).filter((x) => x.data.pausedUntil && new Date(x.data.pausedUntil).getTime() <= Date.now())) {
-      mergeData(t.id, { pausedByUser: null, pausedWith: null, pausedUntil: null });
-      if (resumeTask(t.id)) audit("service", "task.resumed_on_time", t.id, {});
-    }
+    // J7: tickets you paused "until Monday" come back by themselves at that time; 21 Nov: so does any pause whose
+    // reason is gone (a lead whose parts are all ready again) – autoResume.ts, a cheap look at the paused rows only
+    try { resumeWhenCleared("tick"); } catch (e: any) { logger.error("auto-resume failed", { error: e.message }); }
     // Paused = no AI work at all: new tickets are only recorded (DETECTED) and triaged after resume.
     if (isPaused()) return;
     for (const t of listTasks({ states: ["DETECTED"], limit: 10 })) {
@@ -317,13 +316,18 @@ export function blockedByLead(t: Task): boolean {
   return before.some((repo) => { const p = parts.find((x) => x.project_id === repo); return !!p && !["PART_READY", "DONE"].includes(p.state); });
 }
 
-/** A lead waiting for its parts continues when they are all ready, or when one asked something, failed or paused. */
+/**
+ * A lead waiting for its parts continues when they are all ready, or when one asked something, failed or paused.
+ * 21 Nov: a lead that PAUSED because a part paused continues too once its parts are all ready again (the part was
+ * resumed by hand and passed) – before, nothing woke it and it stayed paused for hours.
+ */
 function wakeLeads(): void {
   for (const lead of listTasks({ states: ["WAITING_PARTS"] })) {
     const parts = partsOf(lead.id);
     const wake = !parts.length || parts.every((p) => ["PART_READY", "DONE"].includes(p.state)) || parts.some((p) => ["ASKING_LEAD", "FAILED", "PAUSED"].includes(p.state));
     if (wake) transition(lead.id, "QUEUED", "parts need the lead");
   }
+  try { resumeWhenCleared("parts"); } catch (e: any) { logger.error("waking paused leads failed", { error: e.message }); }
 }
 
 // ------------------------------------------------------------------ run
@@ -402,7 +406,7 @@ export async function runTask(taskId: string): Promise<Task> {
         return transition(task.id, "DETECTED", result.note ?? "re-triage");
       }
       case "pause":
-        return pause(task, result.reason);
+        return pause(task, result.reason, waitOf(result));
       case "fail":
         return fail(task, result.reason);
       case "later":
@@ -707,12 +711,13 @@ export function resumeTask(ref: string): Task | undefined {
   }
   if (!["PAUSED", "FAILED", "NEEDS_INFO"].includes(t.state)) return t;
   // a resumed ticket is neither stuck nor paused any more (stale flags showed "Stuck: …" on a part that was running again)
-  const patch: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pushRefused: null, pausedByUser: null, pausedUntil: null };
+  // 21 Nov: what the pause waited for (data.blocked) goes too – a stale marker would let a later pause be resumed for it
+  const patch: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pushRefused: null, pausedByUser: null, pausedUntil: null, ...(t.state === "PAUSED" ? { blocked: null } : {}) };
   if (/budget/i.test(t.error ?? "")) patch.budgetExtensions = (t.data.budgetExtensions ?? 1) + 1;
   mergeData(t.id, patch);
   // resuming a lead resumes the part that stopped it
   for (const p of partsOf(t.id).filter((x) => ["PAUSED", "FAILED"].includes(x.state))) {
-    const pp: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pausedByUser: null, pausedWith: null, pausedUntil: null };
+    const pp: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pausedByUser: null, pausedWith: null, pausedUntil: null, ...(p.state === "PAUSED" ? { blocked: null } : {}) };
     if (/budget/i.test(p.error ?? "")) pp.budgetExtensions = (p.data.budgetExtensions ?? 1) + 1;
     mergeData(p.id, pp);
     transition(p.id, "QUEUED", "resumed with its lead");

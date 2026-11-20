@@ -64,13 +64,21 @@ export type StepResult =
   | { status: "await_approval"; approvalId: string }
   | { status: "need_info"; questions: Question[]; context?: string }
   | { status: "retriage"; note?: string }
-  | { status: "pause"; reason: string }
+  /** waitsFor: what the pause waits for (engine/autoResume.ts resumes it when that is done); none = you ("user"). */
+  | { status: "pause"; reason: string; waitsFor?: WaitsFor; waitIds?: string[] }
   | { status: "fail"; reason: string }
   | { status: "done"; note?: string }
   /** Not yet – try this same step again at retryAt (e.g. another ticket is changing the same files right now). */
   | { status: "later"; reason: string; retryAt: string }
   /** Multi-repository work: the lead waits for its parts (WAITING_PARTS), a finished part waits for the lead (PART_READY). */
   | { status: "wait"; state: "WAITING_PARTS" | "PART_READY"; note?: string };
+
+/**
+ * What a paused item waits for (data.blocked.waitsFor). 21 Nov: a lead stayed paused for hours with "the frontend part
+ * is paused" although both parts were green by then – nothing knew what the pause was waiting for. Every pause now says
+ * it; engine/autoResume.ts resumes the item once that is done. "user" (the default) is never resumed by itself.
+ */
+export type WaitsFor = "part_ready" | "credentials" | "base_merged" | "env" | "pr_green" | "retry_at" | "user";
 
 export class BudgetPause extends Error {}
 
@@ -345,7 +353,7 @@ export function failureSummary(text: string, max = 600): string {
 export function stuckResult(ctx: StepCtx, s: { step: string; failed: string; tried: string }): StepResult {
   const ref = ctx.task.source_ref ?? ctx.task.id;
   ctx.save({ stuck: { ...s, at: new Date().toISOString() } });
-  return { status: "pause", reason: `Stuck: ${s.failed}\nTried: ${s.tried}.\nReply "resume ${ref}" to retry, "take over ${ref}" to finish it yourself, or "cancel ${ref}".` };
+  return { status: "pause", waitsFor: "user", reason: `Stuck: ${s.failed}\nTried: ${s.tried}.\nReply "resume ${ref}" to retry, "take over ${ref}" to finish it yourself, or "cancel ${ref}".` };
 }
 
 const feedbackBlock = (t: Task) => {
@@ -376,7 +384,7 @@ async function environmentGate(ctx: StepCtx): Promise<StepResult | undefined> {
     return undefined;
   }
   ctx.save({ blocked: { reason: "environment", report, at: new Date().toISOString() } });
-  return { status: "pause", reason: `Blocked: environment. ${report}` };
+  return { status: "pause", waitsFor: "env", reason: `Blocked: environment. ${report}` };
 }
 
 /** The doctor's short report when this repository's tests can't run here, else undefined (cached 1 h; never throws). */
@@ -1293,7 +1301,8 @@ async function superviseParts(ctx: StepCtx): Promise<StepResult> {
   const failed = now.find((p) => p.state === "FAILED");
   if (failed) return { status: "fail", reason: `The ${failed.project_id} part failed: ${failed.error ?? "unknown error"}` };
   const paused = now.find((p) => p.state === "PAUSED");
-  if (paused) return { status: "pause", reason: `The ${paused.project_id} part is paused: ${paused.error ?? "needs attention"}` };
+  // 21 Nov: the lead waits for its parts, not for you – once they are all ready it goes on by itself (autoResume.ts)
+  if (paused) return { status: "pause", waitsFor: "part_ready", waitIds: now.filter((p) => p.state === "PAUSED").map((p) => p.id), reason: `The ${paused.project_id} part is paused: ${paused.error ?? "needs attention"}` };
   if (now.length && now.every((p) => p.state === "PART_READY" || p.state === "DONE")) return { status: "ok", note: `${now.map((p) => p.project_id).join(" + ")} ready` };
   return { status: "wait", state: "WAITING_PARTS", note: now.map((p) => `${p.project_id}: ${p.state.toLowerCase()}`).join(", ") };
 }

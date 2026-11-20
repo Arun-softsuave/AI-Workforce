@@ -19,7 +19,7 @@ import { getRunner, type Runner, type AgentRequest, type AgentResult } from "../
 import { STEPS, BudgetPause, type StepResult, type StepCtx } from "../engine/steps.js";
 import { getTask, transition, mergeData, updateTask, startStep, canTransition, type Task, type State } from "../engine/tasks.js";
 import {
-  buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk,
+  buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk,
 } from "../engine/stepRun.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { clearActivity, progressFrom } from "../live/activity.js";
@@ -451,7 +451,7 @@ async function applyOutcome(job: Job, item: Item, owned: boolean, drives: boolea
       return getJob(job.id)!;
     }
     case "pause":
-      if (drives) await pause(item, result.reason);
+      if (drives) await pause(item, result.reason, waitOf(result));
       else await notify({ kind: "paused", taskId: item.id, taskRef: ref, dedupeKey: `job:${job.id}:${idx}`, title: `${ref} paused`, body: result.reason }).catch(() => {});
       return toWaiting(job, result.reason);
     case "fail":

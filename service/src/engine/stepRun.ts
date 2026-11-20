@@ -3,7 +3,7 @@ import type { Question } from "../core/questions.js";
 import { logger } from "../core/log.js";
 import { truncate, backoff } from "../core/util.js";
 import type { Runner } from "../agents/runner.js";
-import { makeAgentCaller, type StepCtx } from "./steps.js";
+import { makeAgentCaller, type StepCtx, type StepResult, type WaitsFor } from "./steps.js";
 import { getTask, transition, mergeData, updateTask, addUsage, endStep, type Task } from "./tasks.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { publish } from "../live/bus.js";
@@ -80,7 +80,12 @@ export function applyTicketChange(task: Task, pb: { steps: { name: string }[] })
   return getTask(task.id)!;
 }
 
-export async function pause(task: Task, reason: string): Promise<Task> {
+/**
+ * Pause an item. `wait` says what it waits for (data.blocked.waitsFor, engine/autoResume.ts). Without it, a marker the
+ * step wrote just before (blocked.reason "environment", "qa-login"…) decides, else "user" – never resumed by itself.
+ */
+export async function pause(task: Task, reason: string, wait: PauseWait = {}): Promise<Task> {
+  recordWait(task.id, wait);
   const t = transition(task.id, "PAUSED", reason, { error: reason });
   if (t.kind === "part") return t;              // the lead reports it (one message per ticket)
   // E13 "Stuck: …" and F9 "Can't push to …" say what happened in the title; everything else is "paused"
@@ -89,6 +94,37 @@ export async function pause(task: Task, reason: string): Promise<Task> {
   const body = /^Stuck:/.test(reason) ? reason.replace(/^Stuck:\s*/, "Failed: ") : reason;
   await notify({ kind: "paused", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `${t.run_no}:${t.step_index}:${reason.slice(0, 40)}`, title, body, url: t.data.ticket?.url });
   return t;
+}
+
+export interface PauseWait { waitsFor?: WaitsFor; waitIds?: string[]; until?: string }
+
+/** The markers steps wrote before every pause said what it waits for (rows from before 21 Nov have only these). */
+export function waitsForReason(reason: unknown): WaitsFor | undefined {
+  return reason === "environment" ? "env" : reason === "qa-login" || reason === "screenshots" ? "credentials" : undefined;
+}
+
+/** What a pause result waits for (the StepResult's own tag). */
+export function waitOf(r: StepResult): PauseWait {
+  return r.status === "pause" ? { waitsFor: r.waitsFor, waitIds: r.waitIds } : {};
+}
+
+/**
+ * Write data.blocked.waitsFor for a pause. A marker without waitsFor was written by the step that is pausing now (each
+ * pause adds waitsFor, and a resume clears the marker), so its reason is kept; an older one is replaced.
+ */
+function recordWait(id: string, wait: PauseWait): void {
+  try {
+    const cur = getTask(id)?.data.blocked;
+    let fresh = cur && typeof cur === "object" && !cur.waitsFor ? cur : undefined;
+    // a marker for something else (a login asked earlier, while this pause is "stuck") is not this pause's reason
+    if (fresh && wait.waitsFor && waitsForReason(fresh.reason) && waitsForReason(fresh.reason) !== wait.waitsFor) fresh = undefined;
+    const kind: WaitsFor = wait.waitsFor ?? waitsForReason(fresh?.reason) ?? "user";
+    mergeData(id, { blocked: {
+      ...(fresh ?? { reason: kind }), waitsFor: kind,
+      ...(wait.waitIds?.length ? { ids: wait.waitIds } : {}), ...(wait.until ? { until: wait.until } : {}),
+      at: fresh?.at ?? new Date().toISOString(),
+    } });
+  } catch { /* the marker is a convenience; the pause itself must happen */ }
 }
 
 export async function fail(task: Task, reason: string): Promise<Task> {

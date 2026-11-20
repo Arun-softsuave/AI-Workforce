@@ -4,6 +4,7 @@ import { listTasks, mergeData, type Task } from "./tasks.js";
 import { resumeTask } from "./engine.js";
 import { checkEnvironment, type EnvResult } from "./envDoctor.js";
 import { notify } from "../notify/router.js";
+import { waitsForOf } from "./autoResume.js";
 
 /**
  * Auto-resume for "Blocked: environment" (W2 12a). A task the environment check paused keeps
@@ -11,7 +12,8 @@ import { notify } from "../notify/router.js";
  * (no cache); when the setup is fixed the task goes back in the queue with one short message.
  */
 export function environmentBlocked(): Task[] {
-  return listTasks({ states: ["PAUSED"] }).filter((t) => t.data?.blocked?.reason === "environment");
+  // 21 Nov: the same tag every pause carries (data.blocked.waitsFor "env"; older rows: reason "environment")
+  return listTasks({ states: ["PAUSED"] }).filter((t) => waitsForOf(t) === "env");
 }
 
 export async function resumeEnvironmentBlockedTasks(

@@ -587,7 +587,9 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
         stopItemJobs(x.id, "paused by you");
         const cur = getTask(x.id)!;
         if (canTransition(cur, "PAUSED")) transition(x.id, "PAUSED", x.id === t.id ? "paused by you" : `paused with ${ref}`);
-        mergeData(x.id, { pausedByUser: true, ...(x.id !== t.id ? { pausedWith: t.id } : {}), ...(untilIso ? { pausedUntil: untilIso } : {}) });
+        // 21 Nov: what it waits for – your "resume", or the time you named (engine/autoResume.ts)
+        mergeData(x.id, { pausedByUser: true, ...(x.id !== t.id ? { pausedWith: t.id } : {}), ...(untilIso ? { pausedUntil: untilIso } : {}),
+          blocked: { reason: "paused-by-you", waitsFor: untilIso ? "retry_at" : "user", ...(untilIso ? { until: untilIso } : {}), at: new Date().toISOString() } });
       }
       recordUndo({ kind: "pause", itemId: t.id, ref, at: Date.now() });
       return said(`⏸️ Paused ${ref}${members.length ? (parts.length === members.length ? ` in ${parts.length === 2 ? "both" : parts.length} repositories` : ` and its ${members.length} ticket${members.length === 1 ? "" : "s"}`) : ""}${untilText}${notUnderstood}. Say "resume ${ref}" to continue${untilIso ? " earlier" : ""}.`);
