@@ -57,7 +57,7 @@ export interface FixItem {
 
 /** Keys a job on a ticket's open PR must not inherit from the ticket's own build (job-scoped context, engine v2). */
 const JOB_FRESH = { feedback: [], clarifications: [], implementation: null, tests: null, reviews: null, testsUnavailable: null, fixPlan: null,
-  fixPublished: null, questions: null, plan: null, requirements: null, ciFailures: [], contextPack: null, fixApprovalId: null, ciNotes: null } as const;
+  fixPublished: null, questions: null, plan: null, requirements: null, ciFailures: [], contextPack: null, fixApprovalId: null, ciNotes: null, claudeFix: null } as const;
 
 /** The approval this fix asked for: job-scoped (saved in the fix's own context), never the ticket's create_pr approval. */
 function fixApproval(t: Task): Approval | undefined {
@@ -420,6 +420,8 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
 
   /** Decide every item from the Brain, ticket, PRD and code; ask the developer only for real product decisions. */
   async fix_plan(ctx) {
+    // a dev-claude ticket's PR: the ticket's own session fixes it (steps/claudeFix.ts); null → the agents below, as before
+    { const { claudeFix } = await import("./steps/claudeFix.js"); const viaLead = await claudeFix(ctx); if (viaLead) return viaLead; }
     // §9.1 drift check: the code note from when the ticket was understood – unchanged code is not explored again
     const drift = codeNoteBlock(ctx);
     if (drift.reason) ctx.save({ codeDrift: { status: drift.status, reason: drift.reason, at: new Date().toISOString() } });
@@ -520,12 +522,14 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       if (plan.status !== "ok") return plan;
     }
     if (!(ctx.task.data.fixPlan?.items ?? []).some((x: any) => x.action === "fix")) return { status: "ok", note: "no code change needed" };
+    if ((await import("./steps/claudeFix.js")).fixedByLead(ctx.task)) return { status: "ok", note: "changed by the ticket's session" };
     if (G.headSha(ctx.task.worktree!) !== ctx.task.data.baseSha && ctx.task.data.implementation && !(ctx.task.data.feedback ?? []).length) return { status: "ok", note: "already changed" };
     return STEPS.implement_test(ctx);
   },
 
   async fix_review(ctx) {
     if (G.headSha(ctx.task.worktree!) === ctx.task.data.baseSha) return { status: "ok", note: "no code change" };
+    // a fix made by the ticket's own session still gets the independent reviewer (quality over cost)
     // only the project's own fix commands changed code (lint / format): nothing for a reviewer agent to judge
     if (!(ctx.task.data.fixPlan?.items ?? []).some((x: any) => x.action === "fix")) return { status: "ok", note: "local fix commands only" };
     return STEPS.reviews(ctx);

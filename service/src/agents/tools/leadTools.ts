@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { recordActivity } from "../../live/activity.js";
 import { readDoc, updateSection, SECTIONS } from "../../knowledge/designDoc.js";
+import { getTask, mergeData } from "../../engine/tasks.js";
 
 /**
  * Tools of the Ticket Lead – the one long-lived agent session per Jira ticket. Through them the lead asks the user,
@@ -24,7 +25,7 @@ export interface LeadToolsOpts { taskId: string; itemId: string; holder: LeadHol
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish", "send_teams", "queue_change"] as const;
 
 export function leadToolNames(): string[] {
   return TOOL_NAMES.map((t) => `mcp__${LEAD_SERVER}__${t}`);
@@ -35,7 +36,42 @@ export const LEAD_TOOLS_RULE =
   "report_progress (one short line now and then), design_doc_read / design_doc_update (the ticket's design document – keep it current), " +
   "finish (when done: a summary, each acceptance criterion with its evidence, and any gaps). " +
   "After ask_user or request_plan_approval END YOUR TURN IMMEDIATELY – no more tool calls, no more text; you will be resumed with the answer. " +
-  "After finish, end your turn too. Never ask questions or seek approval in plain text – use the tools.";
+  "After finish, end your turn too. Never ask questions or seek approval in plain text – use the tools. " +
+  "send_teams (a short message to the user in Teams, max 6 lines – e.g. to answer a message they sent you), " +
+  "queue_change (record a change the user asked for; it is applied in your next work turn). " +
+  "When a tool reply contains \"New message from the user\", answer it with send_teams (and record any requested change with queue_change), then carry on with your work.";
+
+/** Lines a Teams message from the lead may have (the rest is cut with "…"). */
+export const TEAMS_MAX_LINES = 6;
+
+/** Teams messages each lead task has sent through send_teams in this process (sessionRoute: did the chat turn reply?). */
+const teamsSent = new Map<string, number>();
+export function leadTeamsSent(taskId: string): number { return teamsSent.get(taskId) ?? 0; }
+
+/**
+ * A Teams message for a ticket whose session is working right now: kept in data.leadInbox and handed to the session in
+ * the reply of its next lead tool call (see withInbox).
+ */
+export function queueLeadMessage(taskId: string, text: string): void {
+  const t = getTask(taskId);
+  if (!t) throw new Error(`no task ${taskId}`);
+  const inbox = Array.isArray(t.data.leadInbox) ? t.data.leadInbox : [];
+  mergeData(t.id, { leadInbox: [...inbox, { text: String(text ?? ""), at: new Date().toISOString() }] });
+}
+
+/** Take (and clear) the messages waiting for the session. */
+export function takeLeadInbox(taskId: string): { text: string; at: string }[] {
+  const t = getTask(taskId);
+  const inbox: { text: string; at: string }[] = Array.isArray(t?.data.leadInbox) ? t!.data.leadInbox : [];
+  if (!t || !inbox.length) return [];
+  mergeData(t.id, { leadInbox: [] });
+  return inbox;
+}
+
+const shortForTeams = (text: string): string => {
+  const lines = text.trim().split(/\r?\n/);
+  return lines.length > TEAMS_MAX_LINES ? `${lines.slice(0, TEAMS_MAX_LINES).join("\n")}\n…` : lines.join("\n");
+};
 
 type Reply = { content: { type: "text"; text: string }[] };
 const reply = (text: string): Reply => ({ content: [{ type: "text", text }] });
@@ -57,7 +93,7 @@ const cleanList = (xs: unknown): string[] => (Array.isArray(xs) ? xs.map((x) => 
 /** The tool handlers (also used by the unit tests without the SDK). */
 export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) => Promise<Reply>> {
   const { taskId, itemId, holder } = o;
-  return {
+  const raw: Record<string, (args: any) => Promise<Reply>> = {
     async ask_user(args: any) {
       const questions = cleanList(args?.questions);
       if (!questions.length) return reply("ask_user needs at least one question. Nothing was recorded.");
@@ -114,7 +150,46 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });
       return reply("Recorded. End your turn now." + note);
     },
+
+    async send_teams(args: any) {
+      const text = String(args?.text ?? "").trim();
+      if (!text) return reply("send_teams needs the text. Nothing was sent.");
+      const t = getTask(taskId);
+      const ref = t?.source_ref ?? t?.id ?? taskId;
+      try {
+        const { notify } = await import("../../notify/router.js");
+        const n = leadTeamsSent(taskId) + 1;
+        // urgent: a direct reply is sent at once – never held for quiet hours or merged with routine updates
+        await notify({ kind: "info", taskId: t?.id ?? taskId, taskRef: ref, title: `💬 ${ref}`, body: shortForTeams(text), urgent: true, dedupeKey: `lead-chat:${Date.now()}:${n}` });
+        teamsSent.set(taskId, n);
+        return reply("sent");
+      } catch (e) {
+        return reply(`Not sent: ${errMsg(e)}`);
+      }
+    },
+
+    async queue_change(args: any) {
+      const text = String(args?.text ?? "").trim();
+      if (!text) return reply("queue_change needs the change. Nothing was queued.");
+      const t = getTask(taskId);
+      if (!t) return reply(`Not queued: the task ${taskId} was not found.`);
+      mergeData(t.id, { feedback: [...(Array.isArray(t.data.feedback) ? t.data.feedback : []), text] });
+      return reply("queued – applied in your next work turn");
+    },
   };
+  // every reply carries the messages the user sent while this session was working (queueLeadMessage)
+  const out: Record<string, (args: any) => Promise<Reply>> = {};
+  for (const [name, h] of Object.entries(raw)) out[name] = async (args: any) => withInbox(taskId, await h(args));
+  return out;
+}
+
+/** Append the waiting user messages (data.leadInbox) to a tool reply and clear them. */
+function withInbox(taskId: string, r: Reply): Reply {
+  let inbox: { text: string }[] = [];
+  try { inbox = takeLeadInbox(taskId); } catch { /* the inbox is best effort */ }
+  if (!inbox.length) return r;
+  const extra = inbox.map((m) => `\n\nNew message from the user (answer it with send_teams, record changes with queue_change): ${m.text}`).join("");
+  return { content: [...r.content.slice(0, -1), { type: "text", text: `${r.content[r.content.length - 1]?.text ?? ""}${extra}` }] };
 }
 
 /** In-process MCP server (Claude Agent SDK) with the lead tools for one ticket session. */
@@ -139,6 +214,10 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
           criteria: z.array(z.object({ criterion: z.string(), evidence: z.string() })).describe("Each acceptance criterion and the evidence it is met (test, file:line, output)"),
           gaps: z.array(z.string()).optional().describe("What is not done or not proven"),
         }, h.finish),
+      tool("send_teams", `Send a short message to the user in Teams about this ticket (plain words, at most ${TEAMS_MAX_LINES} lines).`,
+        { text: z.string().describe("The message") }, h.send_teams),
+      tool("queue_change", "Record a change the user asked for; it is applied in your next work turn.",
+        { text: z.string().describe("The requested change, self-contained") }, h.queue_change),
     ],
   });
 }

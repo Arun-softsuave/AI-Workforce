@@ -41,6 +41,26 @@ import {
 export const BUILD_JOB_TYPES: readonly JobType[] = ["build", "ci_fix", "comment_fix", "qa", "rebase"];
 export const isBuildJob = (j: Pick<Job, "type">): boolean => BUILD_JOB_TYPES.includes(j.type);
 
+/**
+ * Bug #10 (21 Nov): a ticket's whole run is one "build" job, so the low-memory rule held tickets that were only
+ * reading, planning or waiting. A Claude-led ticket (dev-claude) says what it is doing: it is heavy only while its lead
+ * builds after the plan is approved, and while it publishes (screenshots). Reading, planning, questions, the final-check
+ * hand-off, approvals and the report use the model, not this computer.
+ */
+const CLAUDE_LIGHT_STEPS = new Set(["claude_setup", "claude_handback", "integration_check", "request_approval", "ticket_report", "record_memory"]);
+export function thinkingOnly(it: SchedItem | undefined): boolean {
+  const r = it as any;
+  if (r?.playbook !== "dev-claude" || typeof r.step_index !== "number") return false;
+  try {
+    const step = getPlaybook("dev-claude").steps[r.step_index]?.name;
+    if (!step) return false;
+    if (CLAUDE_LIGHT_STEPS.has(step)) return true;
+    return step === "claude_lead" && r.data?.lead?.phase !== "build";
+  } catch { return false; }
+}
+/** A build job that really builds right now (see thinkingOnly). */
+const heavyJob = (j: Job, items: Record<string, SchedItem>): boolean => isBuildJob(j) && !thinkingOnly(items[j.item_id]);
+
 /** The fields of an item the scheduler reads (an Item satisfies it; tests may pass plain objects). */
 export type SchedItem = Pick<Item, "id" | "project_id" | "state" | "priority" | "due" | "areas"> &
   Partial<Pick<Item, "source_ref" | "title" | "error" | "created_at" | "source" | "data">>;
@@ -145,7 +165,7 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
   /** Items with a job waiting for a person (approval, answer): other jobs wait, but repair jobs may run beside it. */
   const waitingOn = new Map(snap.active.filter((j) => j.state === "waiting").map((j) => [j.item_id, j] as const));
   /** Build jobs taking a repo slot / an area: the running ones plus those started in this pass. */
-  const building: Job[] = running.filter(isBuildJob);
+  const building: Job[] = running.filter((j) => heavyJob(j, items));
   // light jobs (git / GitHub only) never take a slot
   let used = running.filter((j) => !LIGHT_JOBS.includes(j.type)).length;
 
@@ -204,7 +224,7 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
       }
     }
 
-    const build = isBuildJob(job);
+    const build = heavyJob(job, items);
     // 6. area lock: two items whose areas overlap never build at once
     if (limits.areaLocks && build) {
       const other = building.find((b) => b.item_id !== it.id && (

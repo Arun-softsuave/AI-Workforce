@@ -1,7 +1,11 @@
 import "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { leadToolHandlers, leadToolNames, LEAD_SERVER, LEAD_TOOLS_RULE, PLAN_SECTION, type LeadHolder } from "../agents/tools/leadTools.js";
+import { leadToolHandlers, leadToolNames, queueLeadMessage, leadTeamsSent, LEAD_SERVER, LEAD_TOOLS_RULE, PLAN_SECTION, type LeadHolder } from "../agents/tools/leadTools.js";
+import { saveSettings, DEFAULT_SETTINGS } from "../core/config.js";
+import { setSenders, inbox } from "../notify/router.js";
+import type { Notice } from "../notify/channels.js";
+import { createTask, getTask } from "../engine/tasks.js";
 import { createDoc, readDoc } from "../knowledge/designDoc.js";
 import { getActivity } from "../live/activity.js";
 
@@ -14,10 +18,12 @@ const mk = (itemId = "LEAD-1", taskId = "task-lead-1") => {
 test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
-  assert.equal(names.length, 6);
-  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish"])
+  assert.equal(names.length, 8);
+  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish", "send_teams", "queue_change"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
   assert.match(LEAD_TOOLS_RULE, /END YOUR TURN/);
+  assert.match(LEAD_TOOLS_RULE, /send_teams/);
+  assert.match(LEAD_TOOLS_RULE, /queue_change/);
 });
 
 test("ask_user records the questions; an empty list is rejected", async () => {
@@ -80,4 +86,56 @@ test("an existing outcome is replaced only by ask or plan", async () => {
   assert.equal(holder.outcome!.kind, "ask");
   await h.request_plan_approval({ summary: "s", plan: "p" });
   assert.equal(holder.outcome!.kind, "plan");
+});
+
+// ------------------------------------------------------------------ Teams chat with the ticket's session
+
+const sent: Notice[] = [];
+setSenders({ desktop: { send: async (n: Notice) => { sent.push(n); return undefined; } } });
+saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT_SETTINGS.notifications, primary: "desktop", fallback: ["inbox"], quietHours: "off" } });
+const leadTask = (ref: string) => createTask({ projectId: "p-lt", source: "jira", sourceId: ref, sourceRef: ref, title: "Refunds", kind: "assigned", data: { feedback: ["earlier"] } });
+
+test("send_teams sends a short message for the ticket (title 💬 <ref>, at most 6 lines)", async () => {
+  const t = leadTask("LT-1");
+  const { h } = mk(t.id, t.id);
+  sent.length = 0;
+  assert.equal(text(await h.send_teams({ text: "The refund button is on the order page." })), "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "💬 LT-1");
+  assert.equal(sent[0].body, "The refund button is on the order page.");
+  assert.equal(sent[0].taskRef, "LT-1");
+  assert.equal(sent[0].kind, "info");
+  assert.equal(leadTeamsSent(t.id), 1);
+  // a second message is not swallowed as a duplicate; a long one is cut to 6 lines + "…"
+  assert.equal(text(await h.send_teams({ text: Array.from({ length: 9 }, (_, i) => `line ${i + 1}`).join("\n") })), "sent");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].body, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n…");
+  assert.ok(inbox(true).some((x) => x.task_id === t.id && x.title === "💬 LT-1"), "kept in the inbox record");
+  assert.match(text(await h.send_teams({ text: "  " })), /Nothing was sent/);
+  assert.equal(sent.length, 2);
+});
+
+test("queue_change appends the change to the ticket's feedback", async () => {
+  const t = leadTask("LT-2");
+  const { h, holder } = mk(t.id, t.id);
+  assert.equal(text(await h.queue_change({ text: "Also show the refund date" })), "queued – applied in your next work turn");
+  assert.deepEqual(getTask(t.id)!.data.feedback, ["earlier", "Also show the refund date"]);
+  assert.match(text(await h.queue_change({ text: "" })), /Nothing was queued/);
+  assert.equal(getTask(t.id)!.data.feedback.length, 2);
+  assert.equal(holder.outcome, undefined);
+});
+
+test("messages sent while the session works reach it in the next tool reply, once", async () => {
+  const t = leadTask("LT-3");
+  const { h } = mk(t.id, t.id);
+  queueLeadMessage(t.id, "Why a new table?");
+  queueLeadMessage(t.id, "Also add a CSV export");
+  assert.equal(getTask(t.id)!.data.leadInbox.length, 2);
+  const r = text(await h.report_progress({ text: "building" }));
+  assert.match(r, /^ok\n\nNew message from the user \(answer it with send_teams, record changes with queue_change\): Why a new table\?/);
+  assert.match(r, /New message from the user .*: Also add a CSV export$/);
+  assert.deepEqual(getTask(t.id)!.data.leadInbox, []);
+  assert.equal(text(await h.report_progress({ text: "still building" })), "ok");   // cleared: not repeated
+  queueLeadMessage(t.id, "status?");
+  assert.match(text(await h.finish({ summary: "done", criteria: [] })), /^Recorded\. End your turn now\.\n\nNew message from the user .*: status\?$/);
 });

@@ -7,7 +7,7 @@ import path from "node:path";
 import { makeRepo, sh } from "./helpers.js";
 import {
   parsePytest, parseJest, parseVitest, parseNodeSpec, parseNodeTap, parseEslint, parseRuff, parseTsc,
-  detect, compact, runTests, runLint, ciLog, gitDiffStat, runCompactTool, createCompactToolsServer, execCapped, TEXT_MAX, compactToolNames,
+  detect, compact, runTests, runLint, ciLog, gitDiffStat, runCompactTool, createCompactToolsServer, execCapped, TEXT_MAX, compactToolNames, targetedCoverageOff,
 } from "../agents/tools/compact.js";
 
 const PYTEST = `============================= test session starts ==============================
@@ -365,4 +365,82 @@ test("gitDiffStat and the compact tools", async () => {
   assert.equal(server.type, "sdk");
   assert.equal(server.name, "aiw_compact");
   assert.deepEqual(compactToolNames(), ["mcp__aiw_compact__run_tests", "mcp__aiw_compact__run_lint", "mcp__aiw_compact__git_diff_stat"]);
+});
+
+// ------------------------------------------------------------------ bug #15: targeted runs and whole-suite coverage gates
+
+/** A stand-in "pytest" (pytest.mjs): fails on the coverage gate unless --no-cov is passed; errors on --no-cov without pytest-cov. */
+function fakePytestRepo(addopts: string | undefined): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aiw-cov-"));
+  if (addopts !== undefined) fs.writeFileSync(path.join(dir, "pyproject.toml"), `[project]\nname = "x"\n\n[tool.pytest.ini_options]\naddopts = "${addopts}"\ntestpaths = ["tests"]\n`);
+  const covOn = addopts !== undefined && /--cov(=|\s|$)/.test(addopts);
+  fs.writeFileSync(path.join(dir, "pytest.mjs"), [
+    "const a = process.argv.slice(2);",
+    `const covOn = ${covOn};`,
+    "if (a.includes('--no-cov') && !covOn) { console.log('ERROR: usage: pytest [options] - error: unrecognized arguments: --no-cov'); process.exit(4); }",
+    "console.log('1 passed in 0.01s');",
+    "if (covOn && !a.includes('--no-cov')) { console.log('ERROR: Coverage failure: total of 43 is less than 80'); process.exit(1); }",
+  ].join("\n"));
+  return dir;
+}
+
+test("bug #15: a targeted pytest run with a --cov-fail-under addopts gets --no-cov and passes; the full run keeps the gate", async () => {
+  const dir = fakePytestRepo("-q --cov=app --cov-report=term-missing --cov-fail-under=80");
+  const profile = { testCommand: `"${process.execPath}" pytest.mjs` };
+  const t = await runCompactTool("run_tests", { files: ["tests/test_a.py"] }, dir, profile);
+  assert.match(t.text, /pytest: 0 failed, 1 passed/);
+  assert.ok(!/but the command failed/.test(t.text), t.text);
+  assert.match(t.text, /coverage gate skipped for this targeted run/);
+  const full = await runCompactTool("run_tests", {}, dir, profile);
+  assert.match(full.text, /but the command failed \(exit code 1\)/);
+  assert.ok(!/coverage gate skipped/.test(full.text));
+});
+
+test("bug #15: no pytest-cov in use → no --no-cov (pytest would reject the unknown flag)", async () => {
+  for (const addopts of [undefined, "-q --strict-markers"]) {
+    const dir = fakePytestRepo(addopts);
+    const t = await runCompactTool("run_tests", { files: ["tests/test_a.py"] }, dir, { testCommand: `"${process.execPath}" pytest.mjs` });
+    assert.match(t.text, /pytest: 0 failed, 1 passed/);
+    assert.ok(!/coverage gate skipped/.test(t.text));
+  }
+  // --cov-report alone does not switch coverage on; --no-cov already present → nothing added
+  const dir = fakePytestRepo("-q --cov-report=term-missing");
+  assert.deepEqual(targetedCoverageOff("pytest", dir).flags, []);
+  assert.deepEqual(targetedCoverageOff("uv run pytest --cov=app --no-cov", dir).flags, []);
+});
+
+test("bug #15: targetedCoverageOff is derived per runner from the command and its config", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aiw-cov-"));
+  // pytest: --cov in the command, in pytest.ini (continuation lines), in setup.cfg, in a pyproject list
+  assert.deepEqual(targetedCoverageOff("python -m pytest --cov=app -q", dir), { cmd: "python -m pytest --cov=app -q", flags: ["--no-cov"], runner: "pytest" });
+  fs.writeFileSync(path.join(dir, "pytest.ini"), "[pytest]\naddopts =\n    -q\n    --cov app\n    --cov-fail-under 90\n");
+  assert.deepEqual(targetedCoverageOff(`"py" -m pytest`, dir).flags, ["--no-cov"]);
+  fs.rmSync(path.join(dir, "pytest.ini"));
+  fs.writeFileSync(path.join(dir, "pyproject.toml"), "[tool.pytest.ini_options]\naddopts = [\n  \"-q\",\n  \"--cov=src\",\n]\n");
+  assert.deepEqual(targetedCoverageOff("poetry run pytest", dir).flags, ["--no-cov"]);
+  fs.rmSync(path.join(dir, "pyproject.toml"));
+  assert.deepEqual(targetedCoverageOff("pytest -q", dir).flags, []);
+
+  // jest: --coverage in the command or in the npm script (after "--" only), collectCoverage in the config
+  assert.deepEqual(targetedCoverageOff("npx jest --coverage", dir).flags, ["--coverage=false"]);
+  assert.deepEqual(targetedCoverageOff("npx jest", dir).flags, []);
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "jest --coverage", "test:unit": "vitest run --coverage" } }));
+  assert.deepEqual(targetedCoverageOff("npm test", dir, "after-dashdash").flags, ["--coverage=false"]);
+  assert.deepEqual(targetedCoverageOff("npm test", dir, "append").flags, [], "a flag after `npm test` without -- would go to npm");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "jest" }, jest: { collectCoverage: true, coverageThreshold: { global: { lines: 80 } } } }));
+  assert.deepEqual(targetedCoverageOff("npm test", dir, "after-dashdash").flags, ["--coverage=false"]);
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "jest" } }));
+  fs.writeFileSync(path.join(dir, "jest.config.js"), "module.exports = { collectCoverage: true, coverageThreshold: { global: { branches: 80 } } };\n");
+  assert.deepEqual(targetedCoverageOff("npm run test", dir, "after-dashdash").flags, ["--coverage=false"]);
+  fs.rmSync(path.join(dir, "jest.config.js"));
+  assert.deepEqual(targetedCoverageOff("npm test", dir, "after-dashdash").flags, []);
+
+  // vitest: an inline --coverage is dropped, config coverage.enabled → --coverage.enabled=false
+  assert.deepEqual(targetedCoverageOff("npx vitest run --coverage", dir), { cmd: "npx vitest run", flags: ["--coverage.enabled=false"], runner: "vitest" });
+  assert.deepEqual(targetedCoverageOff("npx vitest run", dir).flags, []);
+  fs.writeFileSync(path.join(dir, "vitest.config.ts"), "export default { test: { coverage: { provider: 'v8', enabled: true, thresholds: { lines: 80 } } } };\n");
+  assert.deepEqual(targetedCoverageOff("npx vitest run", dir).flags, ["--coverage.enabled=false"]);
+
+  // other runners: untouched
+  assert.deepEqual(targetedCoverageOff("go test ./...", dir), { cmd: "go test ./...", flags: [] });
 });

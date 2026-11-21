@@ -560,6 +560,63 @@ async function fillPython(cmd: string, cwd: string): Promise<string | undefined>
   return py ? cmd.split("{python}").join(`"${py}"`) : undefined;
 }
 
+// ------------------------------------------------------------------ targeted runs and whole-suite coverage gates (bug #15)
+
+const readText = (cwd: string, f: string): string => { try { return fs.readFileSync(path.join(cwd, f), "utf8"); } catch { return ""; } };
+/** The `addopts` values of a pytest config (ini / cfg / toml; one line, an indented continuation, a list or a """ string). */
+function pytestAddopts(text: string): string {
+  const out: string[] = [];
+  for (const m of text.matchAll(/^[ \t]*addopts[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|\[[\s\S]*?\]|[^\n]*(?:\n[ \t]+[^\n]*)*)/gm)) out.push(m[1]);
+  return out.join("\n");
+}
+/** The package.json script an `npm test` / `pnpm run x` / `yarn x` command runs (one level), or "". */
+function scriptOf(cmd: string, cwd: string): string {
+  const m = /^\s*(?:npm|pnpm|yarn)\s+(?:run(?:-script)?\s+)?([\w:.@/-]+)/.exec(cmd);
+  if (!m) return "";
+  try { return String(JSON.parse(readText(cwd, "package.json") || "{}")?.scripts?.[m[1]] ?? ""); } catch { return ""; }
+}
+const COV_ON = /(^|\s)--cov(?:[=\s]|$)/;
+
+/**
+ * A targeted run (only some test files) must not fail on the repository's WHOLE-SUITE coverage threshold (pytest-cov
+ * --cov-fail-under / [coverage] fail_under, jest coverageThreshold, vitest coverage thresholds): a subset can never reach
+ * it, so the run always "fails" and the real failures drown in coverage noise (OBSERVED-BUGS #15). Derived from the
+ * command (and the npm script it runs) and the runner's own config – never project-specific:
+ *  pytest  coverage on (--cov in the command or in addopts)      → `--no-cov` (a pytest-cov flag, so only then)
+ *  jest    coverage on (--coverage, collectCoverage: true)       → `--coverage=false` (the last boolean flag wins)
+ *  vitest  coverage on (--coverage, coverage.enabled: true)      → a bare `--coverage` in the command is dropped, `--coverage.enabled=false`
+ * The full-suite run (no files) keeps the gate, like CI. Returns the (possibly cleaned) command and the flags to put
+ * before the file names; `flags` is empty when nothing applies.
+ */
+export function targetedCoverageOff(cmd: string, cwd: string, mode: TestProfile["testFiles"] = "append"): { cmd: string; flags: string[]; runner?: string } {
+  const script = scriptOf(cmd, cwd);
+  // flags for a runner behind an npm script only reach it after "--"
+  if (script && mode !== "after-dashdash") return { cmd, flags: [] };
+  const text = `${cmd} ${script}`;
+  if (/\bpy\.?test\b/.test(text)) {
+    if (/(^|\s)--no-cov\b/.test(text)) return { cmd, flags: [], runner: "pytest" };
+    const config = ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"].map((f) => pytestAddopts(readText(cwd, f))).join("\n");
+    return COV_ON.test(text) || COV_ON.test(config.replace(/["',\[\]]/g, " ")) ? { cmd, flags: ["--no-cov"], runner: "pytest" } : { cmd, flags: [], runner: "pytest" };
+  }
+  if (/\bvitest\b/.test(text)) {
+    const config = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"].map((f) => readText(cwd, f)).join("\n");
+    const inline = /(^|\s)--coverage(?:\.enabled)?(?:=true)?(?=\s|$)/.test(cmd);
+    const on = inline || /(^|\s)--coverage(?:\.enabled)?(?:=true)?(?=\s|$)/.test(script) || /coverage\s*:\s*\{[\s\S]*?enabled\s*:\s*true/.test(config);
+    if (!on) return { cmd, flags: [], runner: "vitest" };
+    return { cmd: inline ? cmd.replace(/(^|\s)--coverage(?:\.enabled)?(?:=true)?(?=\s|$)/g, "$1").replace(/\s{2,}/g, " ").trim() : cmd, flags: ["--coverage.enabled=false"], runner: "vitest" };
+  }
+  if (/\bjest\b/.test(text)) {
+    const config = ["jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs", "jest.config.json"].map((f) => readText(cwd, f)).join("\n");
+    let pkgJest = "";
+    try { const j = JSON.parse(readText(cwd, "package.json") || "{}")?.jest; if (j) pkgJest = JSON.stringify(j); } catch { /* not json */ }
+    const on = /(^|\s)--coverage(?:=true)?(?=\s|$)/.test(text) || /["']?collectCoverage["']?\s*:\s*true/.test(`${config}\n${pkgJest}`);
+    return on ? { cmd, flags: ["--coverage=false"], runner: "jest" } : { cmd, flags: [], runner: "jest" };
+  }
+  return { cmd, flags: [] };
+}
+
+export const COVERAGE_SKIPPED_NOTE = "\n(coverage gate skipped for this targeted run – the whole-suite threshold applies only when the full suite runs)";
+
 /** Run one compact tool the way an agent would (also used by tests). Never throws: problems become short text. */
 export async function runCompactTool(name: string, args: { files?: string[] } | undefined, cwd: string, profile: CompactProfile): Promise<{ text: string; isError: boolean }> {
   try {
@@ -572,10 +629,12 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       const cmd = await fillPython(profile.testCommand, cwd);
       if (!cmd) return { text: "The tests cannot run here: no working Python was found for this project.", isError: true };
       const mode = profile.testFiles ?? "append";
-      const full = !files.length || mode === "none" ? cmd : `${cmd} ${mode === "after-dashdash" ? "-- " : ""}${files.join(" ")}`;
+      const targeted = files.length > 0 && mode !== "none";
+      const cov = targeted ? targetedCoverageOff(cmd, cwd, mode) : { cmd, flags: [] as string[] };
+      const full = !targeted ? cmd : `${cov.cmd} ${mode === "after-dashdash" ? "-- " : ""}${[...cov.flags, ...files].join(" ")}`;
       const { withTestDbLock, testDbLockKey } = await import("../../engine/localStack.js");
       const r = await withTestDbLock(testDbLockKey(profile.env), () => runTests(cwd, full, { env: profile.env, ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}) }));
-      return { text: r.text + note, isError: false };
+      return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note, isError: false };
     }
     if (name === "run_lint") {
       const checks = profile.lintCommands ?? [];

@@ -593,6 +593,15 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const done = alreadyDecided(text, ctx.quotedItem ?? getFocus());
     if (done) return done;
   } catch { /* the normal path decides */ }
+  // 21 Nov (dev-claude): a message about a ticket led by its own Claude session goes to that session (the fixed
+  // commands and answers to its questions stay below); "" = the session already answered in Teams
+  if (!ctx.quotedContext) {
+    try {
+      const { sessionTurn } = await import("../conductor/sessionRoute.js");
+      const r = await sessionTurn(text, who);
+      if (r !== undefined) return r;
+    } catch (e: any) { logger.warn("ticket session route failed – using the usual path", { error: e.message }); }
+  }
   // 21 Nov: links in the message are opened through the connected accounts (Jira, Figma, Notion, Confluence, GitHub)
   // or as public pages; tickets with their links start here (conductor/linkStart.ts), other links reach the Conductor
   // as data. Messages asking for something else (review, fix, status…) go on as before.

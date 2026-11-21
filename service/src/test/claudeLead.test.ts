@@ -42,3 +42,42 @@ test("a rejected plan on a dev-claude ticket goes back to the lead session with 
 test("abortLead is a no-op when no session runs", () => {
   assert.equal(abortLead("nothing-running"), false);
 });
+
+test("low-memory rule (bug #10): a Claude-led ticket is light while it reads, plans or waits", async () => {
+  const { thinkingOnly } = await import("../kernel/scheduler.js");
+  const pb = getPlaybook(CLAUDE_PLAYBOOK);
+  const at = (name: string) => stepIndex(pb, name);
+  const item = (step: string, phase?: string) => ({ id: "x", project_id: "p", state: "RUNNING", priority: "medium", due: null, areas: [], playbook: CLAUDE_PLAYBOOK, step_index: at(step), data: { lead: phase ? { phase } : undefined } }) as any;
+  assert.equal(thinkingOnly(item("claude_setup")), true);
+  assert.equal(thinkingOnly(item("claude_lead")), true, "understanding / planning");
+  assert.equal(thinkingOnly(item("claude_lead", "plan")), true);
+  assert.equal(thinkingOnly(item("claude_lead", "build")), false, "building after the plan approval is heavy");
+  assert.equal(thinkingOnly(item("publish_parts")), false, "publishing takes screenshots");
+  assert.equal(thinkingOnly(item("request_approval")), true);
+  assert.equal(thinkingOnly({ ...item("claude_lead"), playbook: "dev-lead" }), false, "the fixed pipeline keeps today's rule");
+});
+
+test("status shows the Claude session and how to open it in a terminal", async () => {
+  const { leadSessionInfo, statusText } = await import("../api/ops.js");
+  const t = createTask({ projectId: "p-claude", source: "jira", sourceId: "CL-2", sourceRef: "CL-2", title: "Claude-led 2", kind: "assigned" });
+  updateTask(t.id, { playbook: CLAUDE_PLAYBOOK });
+  assert.equal(leadSessionInfo(getTask(t.id)!), undefined, "no session yet");
+  const { mergeData } = await import("../engine/tasks.js");
+  mergeData(t.id, { lead: { sessionId: "sess-123", phase: "build", turns: 3 } });
+  const info = leadSessionInfo(getTask(t.id)!)!;
+  assert.equal(info.id, "sess-123");
+  assert.match(info.watch, /claude --resume sess-123/);
+  assert.match(statusText("CL-2")!, /Claude session\*\* \(building, 3 turns\)/);
+});
+
+test("leadOf finds the lead from the lead or a part, only when it has a session", async () => {
+  const { leadOf } = await import("../engine/steps/claudeLead.js");
+  const { mergeData } = await import("../engine/tasks.js");
+  const lead = createTask({ projectId: "p-claude", source: "jira", sourceId: "CL-3", sourceRef: "CL-3", title: "Claude-led 3", kind: "assigned" });
+  updateTask(lead.id, { playbook: CLAUDE_PLAYBOOK });
+  const part = createTask({ projectId: "p-claude-fe", source: "jira", sourceId: "CL-3#fe", sourceRef: "CL-3@fe", title: "part", kind: "part", data: { leadId: lead.id } });
+  assert.equal(leadOf("CL-3"), undefined, "no session yet");
+  mergeData(lead.id, { lead: { sessionId: "s-3" } });
+  assert.equal(leadOf("CL-3")?.id, lead.id);
+  assert.equal(leadOf(part.id)?.id, lead.id, "a part's PR finds its lead");
+});

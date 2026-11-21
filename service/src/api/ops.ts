@@ -91,7 +91,16 @@ export function taskSummary(t: Task) {
     playbook: t.playbook, step: t.step_index, tokens: t.tokens_used, cost: Math.round(t.cost_usd * 10000) / 10000,
     branch: t.branch, pr: t.data.pr?.url ?? t.data.prs?.map((x: any) => x.url).join(" "), error: t.error, updated: t.updated_at,
     lead: t.data.leadId, targets: (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? t.data.targets : undefined,
+    session: leadSessionInfo(t),
   };
+}
+
+/** A Claude-led ticket's session: id, phase, turns and the command that opens it in a terminal. */
+export function leadSessionInfo(t: Task): { id: string; phase: string; turns: number; cwd?: string; watch: string } | undefined {
+  if (t.playbook !== "dev-claude" || !t.data.lead?.sessionId) return undefined;
+  const cwd = partsOf(t.id).find((p) => p.worktree)?.worktree ?? undefined;
+  const id = String(t.data.lead.sessionId);
+  return { id, phase: t.data.lead.phase ?? "plan", turns: t.data.lead.turns ?? 0, cwd, watch: `cd "${cwd ?? "<worktree>"}" && claude --resume ${id}` };
 }
 
 /** Rough durations of the steps (wall clock, from real runs) – for "how long will it take?". */
@@ -99,6 +108,8 @@ const STEP_MINUTES: Record<string, [number, number]> = {
   understand: [3, 8], contract: [2, 4], lead_plan: [3, 6], plan_review: [1, 3], analyse: [2, 5], plan: [2, 5],
   run_parts: [15, 45], implement_test: [10, 30], reviews: [3, 8], prepublish: [1, 3], report: [1, 2],
   integration_check: [3, 8], requirements_interview: [1, 3],
+  // Claude-led tickets: the lead's turns (understand + plan, or build + review + verify) and the parts' final checks
+  claude_setup: [1, 3], claude_lead: [10, 60], claude_handback: [3, 10],
 };
 
 /** "Plan in about 5–12 min" while it is working; nothing when it is waiting for you. */
@@ -133,6 +144,9 @@ export function statusText(ref: string): string | undefined {
   const parts = (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? partsOf(t.id) : [];
   if (parts.length) blocks.push(`📦 **Repositories** (${buildsTogether(t) ? "built at the same time" : "built in order"})\n${parts.map((p) => `- ${p.project_id}: ${taskNow(p).now}${p.branch ? ` (branch ${p.branch})` : ""}`).join("\n")}`);
   else if ((t.playbook === "dev-lead" || t.playbook === "dev-claude") && t.data.targets?.length) blocks.push(`📦 **Repositories:** ${t.data.targets.join(buildsTogether(t) ? " + " : " → ")}`);
+  // a Claude-led ticket: its session, and how to open it in a terminal (from the folder the session ran in)
+  const ls = leadSessionInfo(t);
+  if (ls) blocks.push(`🧠 **Claude session** (${ls.phase === "build" ? "building" : "understanding / planning"}, ${ls.turns} turn${ls.turns === 1 ? "" : "s"})\nWatch or talk to it: \`${ls.watch}\``);
   // a child of an epic / sprint / batch: its wave and the merge order (W7 / W8)
   const scope = scopeLine(t.id);
   if (scope) blocks.push(`🧭 ${scope}`);
