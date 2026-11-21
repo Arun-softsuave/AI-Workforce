@@ -90,7 +90,7 @@ export function taskSummary(t: Task) {
     id: t.id, ref: t.source_ref, title: t.title, project: t.project_id, kind: t.kind, state: t.state, now, waitingFor, size: t.size,
     playbook: t.playbook, step: t.step_index, tokens: t.tokens_used, cost: Math.round(t.cost_usd * 10000) / 10000,
     branch: t.branch, pr: t.data.pr?.url ?? t.data.prs?.map((x: any) => x.url).join(" "), error: t.error, updated: t.updated_at,
-    lead: t.data.leadId, targets: t.playbook === "dev-lead" ? t.data.targets : undefined,
+    lead: t.data.leadId, targets: (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? t.data.targets : undefined,
   };
 }
 
@@ -130,9 +130,9 @@ export function statusText(ref: string): string | undefined {
   if (t.branch) lines.push(`- **Branch:** ${t.branch}`);
   const blocks = [`📌 **${t.source_ref ?? t.id}** – ${t.title ?? ""}`, lines.join("\n")];
   // a ticket across repositories: one line per repository
-  const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
+  const parts = (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? partsOf(t.id) : [];
   if (parts.length) blocks.push(`📦 **Repositories** (${buildsTogether(t) ? "built at the same time" : "built in order"})\n${parts.map((p) => `- ${p.project_id}: ${taskNow(p).now}${p.branch ? ` (branch ${p.branch})` : ""}`).join("\n")}`);
-  else if (t.playbook === "dev-lead" && t.data.targets?.length) blocks.push(`📦 **Repositories:** ${t.data.targets.join(buildsTogether(t) ? " + " : " → ")}`);
+  else if ((t.playbook === "dev-lead" || t.playbook === "dev-claude") && t.data.targets?.length) blocks.push(`📦 **Repositories:** ${t.data.targets.join(buildsTogether(t) ? " + " : " → ")}`);
   // a child of an epic / sprint / batch: its wave and the merge order (W7 / W8)
   const scope = scopeLine(t.id);
   if (scope) blocks.push(`🧭 ${scope}`);

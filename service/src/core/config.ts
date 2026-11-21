@@ -72,6 +72,8 @@ export interface Settings {
     mode?: "auto" | "normal";
     /** PDF report after every PR (default true). */
     ticketReport?: boolean;
+    /** "claude": new development tickets are led by one Claude session (playbooks/dev-claude.yaml); default "pipeline". */
+    orchestrator?: "pipeline" | "claude";
   };
   service: { port: number };
   /** How pull requests are raised and looked after (set at onboarding: `aiw prefs`). */

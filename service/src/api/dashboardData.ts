@@ -291,7 +291,7 @@ export function slotWait(t: Pick<Task, "id" | "state">): string | undefined {
 }
 
 export function boardCard(t: Task): BoardCard {
-  const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
+  const parts = (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? partsOf(t.id) : [];
   const done = t.state === "DONE";
   const wait = slotWait(t);
   // a lead whose parts all wait (none is being built right now) waits too
@@ -303,7 +303,7 @@ export function boardCard(t: Task): BoardCard {
     label: wait ?? (partsWait ? (parts.map((p) => slotWait(p)).find((w) => w && w !== "Waiting for a free slot") ?? "Waiting for a free slot") : stateLabel(t)),
     tone: done && !reviewHeld(t) ? "ok" : wait || partsWait ? "wait" : stateTone(t), stage: stageOf(t), now: nowText(t),
     parts: parts.length ? parts.map((p) => ({ repo: p.project_id, pct: pctOf(p), state: slotWait(p) ?? stateLabel(p) }))
-      : t.playbook === "dev-lead" && Array.isArray(t.data.targets) ? t.data.targets.map((r: string) => ({ repo: r, pct: 0, state: "Not started" }))
+      : (t.playbook === "dev-lead" || t.playbook === "dev-claude") && Array.isArray(t.data.targets) ? t.data.targets.map((r: string) => ({ repo: r, pct: 0, state: "Not started" }))
       : [{ repo: t.project_id, pct: pctOf(t), state: stateLabel(t) }],
     prs: prUrls(t).map((url) => ({ url, label: prLabel(url) })),
     tokens: t.tokens_used + parts.reduce((n, p) => n + p.tokens_used, 0),
@@ -357,7 +357,7 @@ export interface TimelineEntry { at: string | null; title: string; who?: string;
 export function itemTimeline(id: string) {
   const t = getTask(id);
   if (!t) return undefined;
-  const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
+  const parts = (t.playbook === "dev-lead" || t.playbook === "dev-claude") ? partsOf(t.id) : [];
   const ids = [t.id, ...parts.map((p) => p.id)];
   const ph = ids.map(() => "?").join(",");
   const entries: TimelineEntry[] = [];

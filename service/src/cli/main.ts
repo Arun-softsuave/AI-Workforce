@@ -766,7 +766,18 @@ export async function main(argv: string[]): Promise<number> {
       return 1;
     }
     case "config": {
-      if (sub !== "engine") { out("Usage: aiw config engine v1|v2", json); return 1; }
+      if (sub === "orchestrator") {
+        const { loadSettings: ls } = await import("../core/config.js");
+        if (!third) { out(`orchestrator ${(ls().workflow as any).orchestrator ?? "pipeline"}`, json); return 0; }
+        if (third !== "claude" && third !== "pipeline") { out("The orchestrator is claude or pipeline.", json); return 1; }
+        updateSettings((s) => { (s.workflow as any).orchestrator = third; });
+        audit("user", "settings.orchestrator", undefined, { orchestrator: third });
+        out(third === "claude"
+          ? "Orchestrator set to claude: NEW development tickets are led by one Claude session each (side jobs unchanged). Running tickets keep their path. `aiw config orchestrator pipeline` switches back."
+          : "Orchestrator set to pipeline: new development tickets use the fixed playbooks again.", json);
+        return 0;
+      }
+      if (sub !== "engine") { out("Usage: aiw config engine v1|v2 | aiw config orchestrator claude|pipeline", json); return 1; }
       if (!third) { const { engineVersion } = await import("../core/config.js"); out(`engine ${engineVersion()}`, json); return 0; }
       if (third !== "v1" && third !== "v2") { out("The engine is v1 or v2.", json); return 1; }
       updateSettings((s) => { s.engine = { ...(s.engine ?? {}), version: third as "v1" | "v2" }; });

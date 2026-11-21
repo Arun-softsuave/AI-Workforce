@@ -104,7 +104,7 @@ export const BROKER_AGENTS = new Set(["explorer", "analyst", "planner", "impleme
 
 /** The lookup scope of one agent call: the same fields in the same order every time, so the tool list stays byte-stable. */
 export function lookupScopeFor(ctx: StepCtx, base: string): import("../agents/lookup.js").LookupScope {
-  const lead = ctx.task.playbook === "dev-lead";
+  const lead = ctx.task.playbook === "dev-lead" || ctx.task.playbook === "dev-claude";
   const scope: import("../agents/lookup.js").LookupScope = { repo: ctx.project.github?.repo, codeRepos: lead ? groupMembers(ctx.project).map((m) => m.id) : [ctx.project.id] };
   if (!BROKER_AGENTS.has(base)) return scope;
   const repos: Record<string, string> = {};
@@ -1485,7 +1485,7 @@ export function findingsText(f: any, repo?: string): string {
 
 /** Tokens and money a ticket has used so far (a lead counts its parts). Shown in Teams; it never stops the work. */
 export function costOf(t: Task): { tokens: number; usd: number } {
-  const parts = t.playbook === "dev-lead" ? partsOf(t.id) : [];
+  const parts = t.playbook === "dev-lead" || t.playbook === "dev-claude" ? partsOf(t.id) : [];
   return { tokens: t.tokens_used + parts.reduce((n, p) => n + p.tokens_used, 0), usd: t.cost_usd + parts.reduce((n, p) => n + p.cost_usd, 0) };
 }
 export function costText(t: Task): string {
@@ -2337,7 +2337,7 @@ export const STEPS: Record<string, StepFn> = {
       if (fits) return { status: "ok", note: "already approved" };
       ctx.save({ reapprove: "The code changed after you approved it" });
     }
-    if (ctx.task.playbook === "dev-lead") return requestLeadApproval(ctx);
+    if (ctx.task.playbook === "dev-lead" || ctx.task.playbook === "dev-claude") return requestLeadApproval(ctx);
     const wt = ctx.task.worktree;
     const binding = wt && d.baseSha
       ? { repo: ctx.project.github?.repo, branch: ctx.task.branch ?? undefined, baseSha: d.baseSha, headSha: G.headSha(wt), diffHash: G.diffHash(wt, d.baseSha) }
@@ -2467,7 +2467,7 @@ export const STEPS: Record<string, StepFn> = {
   async record_memory(ctx) {
     const d = ctx.task.data;
     const key = ctx.task.source_ref ?? ctx.task.id;
-    const parts = ctx.task.playbook === "dev-lead" ? partsOf(ctx.task.id) : [];
+    const parts = ctx.task.playbook === "dev-lead" || ctx.task.playbook === "dev-claude" ? partsOf(ctx.task.id) : [];
     const changed = parts.length ? parts.flatMap((p) => (p.data.changedFiles ?? []).map((f: string) => `${p.project_id}:${f}`)) : d.changedFiles ?? [];
     const content = [
       `# ${key}: ${ctx.task.title ?? ""}`, "",

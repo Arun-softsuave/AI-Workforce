@@ -178,6 +178,11 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
   let pb = playbook ?? playbookFor(t.kind, size) ?? "dev-feature";
   // "plan" autonomy means: always get approval before implementing – the fast lane has no plan step, so use the full playbook.
   if (project.autonomy === "plan" && pb === "dev-small-change") pb = "dev-feature";
+  // 2.0 slice (opt-in): one Claude session leads the ticket instead of the fixed dev playbooks
+  try {
+    const CL = await import("./steps/claudeLead.js");
+    if (CL.claudeOrchestrator(settings) && CL.CLAUDE_REPLACES.has(pb)) pb = CL.CLAUDE_PLAYBOOK;
+  } catch { /* the fixed playbook stays */ }
   updateTask(t.id, { size, playbook: pb });
   t = transition(t.id, "TRIAGED", `size ${size}, playbook ${pb}`);
   const ref = t.source_ref ?? t.id;
@@ -611,6 +616,14 @@ export async function applyDecision(a: Approval): Promise<void> {
     transition(t.id, "QUEUED", "fix the gaps with your note");
     return;
   }
+  if (t.playbook === "dev-claude") {
+    // the Ticket Lead's own session gets the feedback (plan or PR) and continues from there
+    const { claudeRejectStep } = await import("./steps/claudeLead.js");
+    mergeData(t.id, { feedback: [...(t.data.feedback ?? []), a.reason ?? "Rejected without a reason"] });
+    updateTask(t.id, { step_index: claudeRejectStep(), run_no: t.run_no + 1 });
+    transition(t.id, "QUEUED", "back to the lead with your feedback");
+    return;
+  }
   if (t.playbook === "dev-lead") {
     // plan feedback may change which repositories change → understand again; PR feedback goes to every part
     const at = a.action === "implement_plan" ? stepIndex(pb, "understand") : stepIndex(pb, "run_parts");
@@ -734,6 +747,7 @@ export async function cancelTask(ref: string, reason = "cancelled by user"): Pro
   if (!t || !canTransition(t, "CANCELLED")) return t;
   const c = transition(t.id, "CANCELLED", reason);
   stopItemJobs(t.id, reason);                          // engine v2: its jobs stop too (none on v1)
+  try { const { abortLead } = await import("./steps/claudeLead.js"); abortLead(t.id); } catch { /* no lead session */ }
   mergeData(t.id, { cleanupAfter: new Date(Date.now() + 7 * 86_400_000).toISOString() });
   markInboxRead(t.id);
   // a dropped ticket leaves no screenshot branch behind (its own, and its parts')
@@ -782,6 +796,15 @@ export function resumeTask(ref: string): Task | undefined {
 export function refreshTask(ref: string): Task | undefined {
   const t = getTask(ref);
   if (!t) return undefined;
+  if (t.playbook === "dev-claude") {
+    // every changed part re-runs its final checks; the lead asks for one new approval
+    for (const p of partsOf(t.id).filter((x) => x.state === "PART_READY")) {
+      updateTask(p.id, { playbook: "claude-part-finish", step_index: 0 });
+      transition(p.id, "QUEUED", "refresh with its lead");
+    }
+    updateTask(t.id, { step_index: Math.max(0, stepIndex(getPlaybook("dev-claude"), "integration_check")) });
+    return transition(t.id, "QUEUED", "refresh after stale approval");
+  }
   if (t.playbook === "dev-lead") {
     // every part rebases, re-tests and waits again; the lead re-checks them and asks for one new approval
     for (const p of partsOf(t.id).filter((x) => x.state === "PART_READY")) {

@@ -1,0 +1,347 @@
+/**
+ * Engine "dev-claude" (21 Nov, 2.0 slice): ONE long-lived Claude session per ticket – the Ticket Lead – does the
+ * thinking work (understand, plan, build backend + frontend with subagents, review, prove the criteria). Our code keeps
+ * what must always happen: workspaces (parts + prepare_workspace), the plan / PR approvals and Teams (plan_gate,
+ * request_approval), prepublish checks, PRs (publish_parts), the PDF report, CI watch and close-out.
+ *
+ * playbooks/dev-claude.yaml:  claude_setup → claude_lead → claude_handback → integration_check → request_approval →
+ *                             publish_parts → ticket_report → record_memory
+ *
+ * The lead session sleeps between turns: it ends its turn after ask_user / request_plan_approval, the step returns
+ * need_info / await_approval, and when you answer or approve the kernel re-runs this step, which RESUMES the same
+ * session (data.lead.sessionId) with what happened while it waited.
+ */
+import { loadSettings, getProject, type ProjectConfig } from "../../core/config.js";
+import { logger } from "../../core/log.js";
+import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
+import * as G from "../../git/git.js";
+import { agentEnv, agentWatchdog, modelFor, splitUsage, untrusted, UNTRUSTED_RULE, MAX_CONTINUATIONS } from "../../agents/runner.js";
+import { activityFromSdkMessage, recordActivity } from "../../live/activity.js";
+import { pendingChanges, markChangesApplied, latestApproval } from "../../approvals/approvals.js";
+import { createTask, getTask, jiraKey, mergeData, partsOf, transition, updateTask, type Task } from "../tasks.js";
+import { getPlaybook, stepIndex } from "../playbooks.js";
+import type { StepCtx, StepResult } from "../steps.js";
+
+export const CLAUDE_PLAYBOOK = "dev-claude";
+export const CLAUDE_PART_WS = "claude-part-ws";
+export const CLAUDE_PART_FINISH = "claude-part-finish";
+/** The fixed-pipeline dev playbooks the opt-in switch (workflow.orchestrator = "claude") replaces. */
+export const CLAUDE_REPLACES = new Set(["dev-lead", "dev-feature", "dev-small-change"]);
+
+/** Is the Claude-session path switched on? (`aiw config orchestrator claude`) */
+export function claudeOrchestrator(settings: any = loadSettings()): boolean {
+  return settings?.workflow?.orchestrator === "claude";
+}
+
+// ------------------------------------------------------------------ running sessions (abort on cancel / pause)
+
+const running = new Map<string, AbortController>();
+/** Stop a lead session that is working right now (cancel / pause). True when one was running. */
+export function abortLead(taskId: string): boolean {
+  const c = running.get(taskId);
+  if (!c) return false;
+  c.abort();
+  running.delete(taskId);
+  return true;
+}
+
+// ------------------------------------------------------------------ prompts
+
+export const LEAD_SYSTEM = `You are the Ticket Lead of a small software team, working on ONE Jira ticket from start to a finished, tested change.
+You own the whole ticket: understand it, plan it, get the plan approved, build it (backend and frontend), review it, and prove every acceptance criterion.
+
+How you work:
+- Read the ticket, its links and Figma design, and the code of every repository you were given BEFORE planning. Use the explorer subagent for wide reading so your own context stays small.
+- If something is genuinely unclear and changes what you build, call ask_user ONCE with ALL your questions (each with a recommended answer), then end your turn. Never ask the same thing twice. Do not ask about things the ticket, the design or the code already answers.
+- Write the plan (what changes in which repository, files, tests, risks) with request_plan_approval, then END YOUR TURN. Write no code before the plan is approved.
+- After approval: build. Use the backend-dev and frontend-dev subagents in parallel when both repositories change; give each a precise brief (files, contract between them, tests to add). Keep the API contract between repositories identical on both sides.
+- Then review: run the reviewer subagent on the full diff of every repository, fix what it finds, and repeat until it is clean. Use qa-verifier to prove each acceptance criterion with a passing test or a concrete check.
+- Run the project's tests and linters yourself (compact tools or Bash) until they pass. Commit your work in each repository on its current branch with clear commit messages in the team's style.
+- When everything is done, call finish with the evidence for every acceptance criterion and any gaps you could not close, then end your turn.
+- Keep the design document up to date (design_doc_update) with decisions; after a pause, re-read it before continuing.
+
+Never: push, open pull requests, merge, run gh, change branches, or write outside the given repository folders – the system does publishing after the user approves. Never mention AI, Claude or any assistant in code, comments, commits or docs.
+Report progress with report_progress at each milestone (understood, planned, building, reviewing, verifying).`;
+
+const SUBAGENTS: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }> = {
+  explorer: {
+    description: "Reads code, tickets and designs and reports facts with file:line. Use for wide reading before planning.",
+    prompt: "You explore a codebase and report precise facts (file:line, existing functions, patterns, tests) that answer the lead's question. Read only; never edit. Be concise.",
+    tools: ["Read", "Grep", "Glob"],
+  },
+  planner: {
+    description: "Turns the lead's understanding into a concrete, ordered plan per repository with files, tests and risks.",
+    prompt: "You write an implementation plan: per repository the ordered steps, files to change, tests to add, the API contract between repositories, and risks. Reuse existing code. Read only.",
+    tools: ["Read", "Grep", "Glob"],
+  },
+  "backend-dev": {
+    description: "Implements the backend part of the approved plan with tests, in the backend repository folder only.",
+    prompt: "You are a senior backend developer. Implement exactly the brief you are given in the backend repository: follow the existing patterns, add or update tests, run them until they pass, keep the agreed API contract exactly. Do not push, merge or switch branches. Never mention AI in code or commits. Report what you changed and the test results.",
+  },
+  "frontend-dev": {
+    description: "Implements the frontend part of the approved plan (matching the Figma design) with tests, in the frontend repository folder only.",
+    prompt: "You are a senior frontend developer. Implement exactly the brief you are given in the frontend repository: follow the existing components and styles, match the Figma values you are given exactly, use the agreed API contract, add or update tests and run them until they pass. Do not push, merge or switch branches. Never mention AI in code or commits. Report what you changed and the test results.",
+  },
+  reviewer: {
+    description: "Independent code, security and QA review of a diff against the ticket and plan. Use after building, repeat after fixes.",
+    prompt: "You are a strict independent reviewer. Review the diff you are pointed to against the ticket and plan: correctness, missing edge cases, security, contract mismatches between repositories, tests that do not prove the behaviour, money held as floats, silent no-ops, unused routes. Report findings by severity (blocker/major/minor) with file:line. Read only.",
+    tools: ["Read", "Grep", "Glob", "Bash"],
+  },
+  "qa-verifier": {
+    description: "Proves each acceptance criterion with a passing test or a concrete check and reports evidence per criterion.",
+    prompt: "You verify acceptance criteria. For each criterion find or run the test or check that proves it, and report criterion → evidence (test name and result, or the command and its output) or 'not proven' with why. Do not change product code.",
+  },
+};
+
+function briefOf(lead: Task, parts: Task[], ticket: string, frames: string, links: string): string {
+  const repos = parts.map((p) => {
+    const pr = getProject(p.project_id);
+    return `- ${p.project_id}${pr?.github?.repo ? ` (${pr.github.repo})` : ""}: folder ${p.worktree}, branch ${p.branch}, base ${p.data.baseRef ?? pr?.github?.baseBranch ?? "dev"}`;
+  }).join("\n");
+  const clar = (lead.data.clarifications ?? []).map((c: any) => `- Q: ${(c.questions ?? []).join(" / ")}\n  A: ${c.answer}`).join("\n");
+  const feedback = (lead.data.feedback ?? []).map((f: string) => `- ${f}`).join("\n");
+  const design = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style." : "";
+  return [
+    `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
+    ticket,
+    links ? `## Links you were given\n${links}` : "",
+    frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : design,
+    `## Repositories (your folders – work only here)\n${repos}`,
+    clar ? `## Answers you already have\n${clar}` : "",
+    feedback ? `## Feedback from the user\n${feedback}` : "",
+    `## Your first job\nUnderstand the ticket and the code of every repository above, then either ask_user (once, all questions) or request_plan_approval.`,
+  ].filter(Boolean).join("\n\n");
+}
+
+/** What happened while the session slept – the prompt that resumes it. */
+function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }): { text: string; seen: typeof seen } {
+  const lines: string[] = ["You were paused and are now resumed. Re-read the design document if you need to, check `git status` in each folder, then continue."];
+  const clar = (lead.data.clarifications ?? []).slice(seen.clar);
+  if (clar.length) lines.push(`## The user's answers\n${clar.map((c: any) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n")}`);
+  const fb = (lead.data.feedback ?? []).slice(seen.feedback);
+  if (fb.length) lines.push(`## Feedback / requested changes from the user\n${fb.map((f: string) => `- ${f}`).join("\n")}\nApply this, then continue (ask for plan approval again only if the plan itself changes substantially).`);
+  const a = latestApproval(lead.id, "implement_plan");
+  if (a && a.state === "approved" && a.id !== seen.plan) lines.push("## Your plan is APPROVED\nBuild it now (subagents in parallel where it helps), review, verify every criterion, then call finish.");
+  return { text: lines.join("\n\n"), seen: { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length, plan: a?.state === "approved" ? a.id : seen.plan } };
+}
+
+// ------------------------------------------------------------------ the session
+
+interface LeadRun { sessionId?: string; tokensIn: number; tokensOut: number; costUsd: number; error?: string; text?: string }
+
+async function runLead(ctx: StepCtx, lead: Task, parts: Task[], prompt: string, resume: string | undefined, holder: any): Promise<LeadRun> {
+  const { query } = await import("@anthropic-ai/claude-agent-sdk");
+  const { spawnAgentProcess, stopAgentsOnExit } = await import("../../agents/spawn.js");
+  const LT = await import("../../agents/tools/leadTools.js");
+  const LH = await import("../../agents/leadHooks.js");
+  const L = await import("../../agents/lookup.js");
+  const C = await import("../../agents/tools/compact.js");
+  const { profileOf } = await import("../testProfile.js");
+  stopAgentsOnExit();
+  const settings = loadSettings();
+  const ctrl = new AbortController();
+  running.set(lead.id, ctrl);
+  const watch = agentWatchdog(ctrl);
+  const env = agentEnv(settings.models.provider);
+  if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = "20000";
+  const dirs = parts.map((p) => p.worktree!).filter(Boolean);
+  const mcpServers: Record<string, any> = {
+    [LT.LEAD_SERVER]: await LT.createLeadToolsServer({ taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead" }),
+  };
+  const allowed: string[] = [...LT.leadToolNames()];
+  try {
+    const scope = { repo: ctx.project.github?.repo, codeRepos: parts.map((p) => p.project_id), itemId: lead.id, projectId: ctx.project.id, repos: Object.fromEntries(parts.map((p) => [p.project_id, p.worktree!])) } as any;
+    const names = L.lookupToolNames(scope);
+    if (names.length) { mcpServers[L.LOOKUP_SERVER] = await L.lookupServer(scope); allowed.push(...names); }
+  } catch (e: any) { logger.warn("lead: lookup tools unavailable", { error: e.message }); }
+  // one compact test / lint server per repository; its tools are named after its key (mcp__aiw_compact_1__run_tests …)
+  for (const [i, p] of parts.entries()) {
+    const pr = getProject(p.project_id);
+    if (!pr || !p.worktree) continue;
+    const key = `${C.COMPACT_SERVER}_${i + 1}`;
+    try {
+      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha } as any;
+      mcpServers[key] = await C.createCompactToolsServer(p.worktree, profile);
+      allowed.push(...C.compactToolNames().map((n) => n.replace(`mcp__${C.COMPACT_SERVER}__`, `mcp__${key}__`)));
+    } catch (e: any) { logger.warn("lead: compact tools unavailable", { repo: p.project_id, error: e.message }); }
+  }
+
+  const protectedBranches = [...new Set(parts.map((p) => getProject(p.project_id)?.github?.baseBranch).filter(Boolean) as string[]), "main", "master", "dev", "develop"];
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches }, (tool, input) => {
+    recordActivity(lead.id, "lead", "claude_lead", `${tool} ${typeof input?.file_path === "string" ? input.file_path : typeof input?.command === "string" ? String(input.command).slice(0, 80) : ""}`.trim());
+  });
+  const agents: Record<string, any> = {};
+  for (const [name, a] of Object.entries(SUBAGENTS)) agents[name] = { description: a.description, prompt: `${a.prompt}\n\n${NO_ATTRIBUTION_RULE}`, ...(a.tools ? { tools: a.tools } : {}), ...(a.model ? { model: a.model } : {}) };
+
+  const used = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
+  const once = async (text: string, resumeId?: string): Promise<LeadRun> => {
+    let sessionId = resumeId; let result: any;
+    try {
+      const q = query({
+        prompt: text,
+        options: {
+          model: modelFor("large"),
+          cwd: dirs[0],
+          additionalDirectories: dirs.slice(1),
+          systemPrompt: `${LEAD_SYSTEM}\n\n${LT.LEAD_TOOLS_RULE}\n\n${NO_ATTRIBUTION_RULE}\n\n${UNTRUSTED_RULE}`,
+          agents,
+          mcpServers,
+          allowedTools: [...allowed, "Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite"],
+          hooks,
+          permissionMode: "dontAsk",
+          maxTurns: 400,
+          settingSources: ["project"],
+          persistSession: true,
+          ...(resumeId ? { resume: resumeId } : {}),
+          abortController: ctrl,
+          env,
+          spawnClaudeCodeProcess: spawnAgentProcess,
+        } as any,
+      });
+      let tokens = 0;
+      for await (const m of q as AsyncIterable<any>) {
+        watch.alive();
+        if (m?.session_id) sessionId = m.session_id;
+        if (m?.type === "assistant") {
+          tokens += (m.message?.usage?.output_tokens ?? 0);
+          const { lines } = activityFromSdkMessage(m, { root: dirs[0] });
+          if (lines.length) recordActivity(lead.id, "lead", "claude_lead", lines[lines.length - 1], null, tokens);
+        }
+        if (m?.type === "result") result = m;
+      }
+    } catch (e: any) {
+      return { sessionId, ...used, error: watch.reason ? `lead stopped: ${watch.reason}` : String(e?.message ?? e) };
+    }
+    if (result) {
+      const u = splitUsage(result.usage);
+      used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.costUsd = Math.max(used.costUsd, result.total_cost_usd ?? 0);
+    }
+    const bad = !result || result.subtype !== "success" || result.is_error;
+    return { sessionId, ...used, text: result?.result, error: bad ? String(result?.subtype ?? "no result") : undefined };
+  };
+  try {
+    let run = await once(prompt, resume);
+    // no outcome yet and the session can continue (ran out of turns / ended early): nudge it on, at most twice
+    for (let more = 0; more < MAX_CONTINUATIONS && !holder.outcome && run.sessionId && !ctrl.signal.aborted; more++) {
+      run = await once("Continue exactly where you stopped. When you need the user call ask_user or request_plan_approval; when the work is complete and verified call finish.", run.sessionId);
+    }
+    return run;
+  } finally {
+    watch.stop();
+    running.delete(lead.id);
+  }
+}
+
+// ------------------------------------------------------------------ steps
+
+export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
+  /** One part per repository of the group, each with its own worktree + branch (existing prepare_workspace). */
+  async claude_setup(ctx) {
+    const S = await import("../steps.js");
+    const { groupMembers } = await import("../routing.js");
+    const lead = getTask(ctx.task.id)!;
+    const targets: string[] = lead.data.targets?.length ? lead.data.targets : groupMembers(ctx.project).map((m: ProjectConfig) => m.id);
+    if (!lead.data.targets?.length) ctx.save({ targets });
+    const existing = partsOf(lead.id);
+    const key = jiraKey(lead) || lead.source_ref || lead.id;
+    for (const repo of targets) {
+      if (existing.some((p) => p.project_id === repo)) continue;
+      if (!getProject(repo)) return { status: "fail", reason: `Repository ${repo} is no longer configured` };
+      const part = createTask({
+        projectId: repo, source: lead.source, sourceId: `${lead.source_id ?? lead.id}#${repo}`, sourceRef: `${key}@${repo}`, title: lead.title ?? undefined,
+        kind: "part", role: lead.role ?? undefined, priority: lead.priority, state: "TRIAGED",
+        data: { leadId: lead.id, ticket: lead.data.ticket, triage: lead.data.triage, targets, group: lead.data.group, plan: { summary: lead.title, steps: [], files: [], tests: [], risks: [] } },
+      });
+      if (part.state === "TRIAGED") {
+        updateTask(part.id, { size: lead.size, playbook: CLAUDE_PART_WS });
+        transition(part.id, "QUEUED", `workspace for ${key}`);
+      }
+    }
+    return S.superviseParts(ctx);
+  },
+
+  /** The Ticket Lead: start or resume the one Claude session of this ticket. */
+  async claude_lead(ctx) {
+    const S = await import("../steps.js");
+    let lead = getTask(ctx.task.id)!;
+    const parts = partsOf(lead.id).filter((p) => p.worktree && p.state !== "CANCELLED");
+    if (!parts.length) return { status: "fail", reason: "No repository workspace is ready for the lead" };
+    const state = lead.data.lead ?? {};
+    const seen = state.seen ?? { clar: 0, feedback: 0 };
+
+    // "approve with a change" on the plan: the change goes to the session as feedback (never the old planner)
+    if (lead.data.replanPending) {
+      const changes = pendingChanges(lead.id, "implement_plan");
+      if (changes.length) {
+        mergeData(lead.id, { feedback: [...(lead.data.feedback ?? []), ...changes.map((c: any) => `Plan approved with this change: ${c.change ?? c.text ?? JSON.stringify(c)}`)] });
+        markChangesApplied(lead.id, changes.map((c: any) => c.approvalId));
+      }
+      mergeData(lead.id, { replanPending: false });
+      lead = getTask(lead.id)!;
+    }
+
+    let prompt: string; let nextSeen = seen;
+    if (state.sessionId) { const r = resumePrompt(lead, seen); prompt = r.text; nextSeen = r.seen; }
+    else {
+      const { itemFramePointers } = await import("../../knowledge/figma.js");
+      const frames = itemFramePointers(lead).map((f) => `- ${f.name} (file ${f.fileKey}, node ${f.nodeId}) ${f.link}`).join("\n");
+      const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
+      prompt = briefOf(lead, parts, S.ticketBlock(lead), frames, links);
+      nextSeen = { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length }; }
+
+    for (let round = 0; round < 3; round++) {
+      const holder: { outcome?: any } = {};
+      const run = await runLead(ctx, lead, parts, prompt, state.sessionId, holder);
+      if (run.sessionId) state.sessionId = run.sessionId;
+      ctx.usage.tokensIn += run.tokensIn; ctx.usage.tokensOut += run.tokensOut; ctx.usage.cost += run.costUsd;
+      if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");
+      ctx.usage.model = modelFor("large");
+      ctx.save({ lead: { ...state, seen: nextSeen, turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
+      const o = holder.outcome;
+      if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
+      if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: string) => ({ question: q, options: [] })) };
+      if (o.kind === "finish") {
+        ctx.save({ leadResult: { summary: o.summary, criteria: o.criteria ?? [], gaps: o.gaps ?? [] }, criteriaEvidence: o.criteria ?? [], plan: { ...(lead.data.plan ?? {}), summary: lead.data.plan?.summary ?? o.summary } });
+        return { status: "ok", note: o.summary ? String(o.summary).slice(0, 140) : "lead finished" };
+      }
+      // plan: the existing plan gate decides (your rules, auto mode, notices) and sends it to Teams
+      ctx.save({ plan: { summary: o.summary, steps: [], files: [], tests: [], risks: [], text: o.plan }, planAt: new Date().toISOString() });
+      lead = getTask(lead.id)!;
+      const gate = await S.STEPS.plan_gate({ ...ctx, task: lead });
+      if (gate.status !== "ok") return gate;
+      // no approval needed (your rule / auto mode): carry straight on in the same session
+      const r = resumePrompt(getTask(lead.id)!, nextSeen);
+      prompt = `${r.text}\n\nYour plan needs no approval – build it now.`;
+      nextSeen = r.seen;
+      lead = getTask(lead.id)!;
+    }
+    return { status: "fail", reason: "The lead kept re-planning without finishing" };
+  },
+
+  /** Hand the built repositories back to the pipeline's checks: prepublish (rebase, scans, lint, full tests) + PR text. */
+  async claude_handback(ctx) {
+    const S = await import("../steps.js");
+    const lead = getTask(ctx.task.id)!;
+    const sent: string[] = lead.data.handback?.sent ?? [];
+    const fresh = !lead.data.handback || lead.data.handback.leadTurn !== lead.data.lead?.turns;
+    if (fresh) {
+      const ids: string[] = [];
+      for (const p of partsOf(lead.id).filter((x) => x.state === "PART_READY" && x.worktree)) {
+        const changed = G.changedFiles(p.worktree!, p.data.baseSha ?? "HEAD").length > 0 || G.git(p.worktree!, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+        if (!changed) { transition(p.id, "DONE", "no changes in this repository"); continue; }
+        updateTask(p.id, { playbook: CLAUDE_PART_FINISH, step_index: 0, run_no: p.run_no + 1 });
+        transition(p.id, "QUEUED", "lead finished – final checks");
+        ids.push(p.id);
+      }
+      ctx.save({ handback: { leadTurn: lead.data.lead?.turns, sent: ids } });
+      if (!ids.length) return { status: "fail", reason: "The lead finished but no repository has changes" };
+    }
+    void sent;
+    return S.superviseParts(ctx);
+  },
+};
+
+/** A rejected plan / PR on a dev-claude ticket: back to the lead (same session) with your feedback. */
+export function claudeRejectStep(): number {
+  return Math.max(0, stepIndex(getPlaybook(CLAUDE_PLAYBOOK), "claude_lead"));
+}

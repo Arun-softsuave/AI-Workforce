@@ -1,0 +1,7 @@
+id: claude-part-ws
+title: Workspace for one repository of a Claude-led ticket
+roles: [backend-developer, frontend-developer, fullstack-developer]
+trigger: part
+steps:
+  - prepare_workspace
+  - part_ready            # the lead session works in this folder

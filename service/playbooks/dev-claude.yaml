@@ -1,0 +1,13 @@
+id: dev-claude
+title: Developer – one Claude session leads the ticket (opt-in, workflow.orchestrator = claude)
+roles: [backend-developer, frontend-developer, fullstack-developer]
+trigger: assigned
+steps:
+  - claude_setup          # one part per repository: worktree + branch (prepare_workspace)
+  - claude_lead           # the Ticket Lead session: understand, ask once, plan (plan_gate), build with subagents, review, prove criteria
+  - claude_handback       # every changed repository runs the final checks: prepublish + PR text
+  - integration_check     # do the repositories fit together (static scan + reviewer)
+  - request_approval      # ONE PR approval for every repository
+  - publish_parts         # push, PRs, reviewers, CI watch
+  - ticket_report         # PDF report after the PR
+  - record_memory

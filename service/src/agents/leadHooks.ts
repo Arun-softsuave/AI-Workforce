@@ -1,0 +1,195 @@
+import path from "node:path";
+import { isProtectedBranch, cleanBranch } from "../policy/gate.js";
+import { attributionHits } from "../core/attribution.js";
+
+/**
+ * Hard rules for the Ticket Lead session, enforced in a PreToolUse hook (the model cannot talk its way past them):
+ * no push / gh / merge / publish, no attributed commits, no checkout of a protected branch, and file edits only inside
+ * the ticket's worktrees. A deny carries a one-line reason the model can act on.
+ */
+export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[] }
+export type GuardResult = { allow: true } | { allow: false; reason: string };
+
+export const DEFAULT_PROTECTED = ["main", "master", "dev", "develop"];
+
+const ALLOW: GuardResult = { allow: true };
+const deny = (reason: string): GuardResult => ({ allow: false, reason });
+
+// ------------------------------------------------------------------ shell parsing (small, quote-aware)
+
+/** Splits a command line into segments (on &&, ||, ;, |, &, newlines outside quotes), each a list of words. */
+export function shellSegments(cmd: string): string[][] {
+  const segs: string[][] = [];
+  let words: string[] = [];
+  let cur = "";
+  let has = false;
+  let q: '"' | "'" | null = null;
+  const endWord = () => { if (has) words.push(cur); cur = ""; has = false; };
+  const endSeg = () => { endWord(); if (words.length) segs.push(words); words = []; };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q) {
+      if (c === q) q = null;
+      else if (c === "\\" && q === '"' && i + 1 < cmd.length) cur += cmd[++i];
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; has = true; continue; }
+    if (c === "\\" && i + 1 < cmd.length && cmd[i + 1] !== "\n") { cur += cmd[++i]; has = true; continue; }
+    if (c === "\\" && cmd[i + 1] === "\n") { i++; continue; }      // line continuation
+    if (c === "\n" || c === ";" || c === "|" || c === "&") { endSeg(); continue; }
+    if (c === " " || c === "\t" || c === "\r") { endWord(); continue; }
+    cur += c; has = true;
+  }
+  endSeg();
+  return segs;
+}
+
+/** Drops leading VAR=value assignments and wrappers (sudo, env, command, time). */
+function stripPrefix(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || /^(sudo|env|command|time|exec|nohup)$/.test(words[i]))) i++;
+  return words.slice(i);
+}
+
+/** git's subcommand and its arguments, skipping global options like -C <dir> / -c k=v / --no-pager. */
+function gitSub(words: string[]): { sub: string; args: string[] } | undefined {
+  if (!words.length || !/^git(\.exe)?$/i.test(path.basename(words[0]))) return undefined;
+  let i = 1;
+  while (i < words.length && words[i].startsWith("-")) {
+    if (/^(-C|-c|--git-dir|--work-tree|--namespace|--exec-path)$/.test(words[i])) i += 2;
+    else i++;
+  }
+  return i < words.length ? { sub: words[i], args: words.slice(i + 1) } : undefined;
+}
+
+/** The commit message arguments: -m <msg>, -m<msg>, --message <msg>, --message=<msg>. */
+function commitMessages(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-m" || a === "--message") { if (i + 1 < args.length) out.push(args[++i]); }
+    else if (a.startsWith("--message=")) out.push(a.slice(10));
+    else if (/^-[a-zA-Z]*m./.test(a) && !a.startsWith("--")) out.push(a.slice(a.indexOf("m") + 1));
+    else if (/^-[a-zA-Z]*m$/.test(a) && i + 1 < args.length) out.push(args[++i]);   // -am "msg"
+  }
+  return out;
+}
+
+function protectedList(ctx: LeadGuardCtx): Set<string> {
+  return new Set((ctx.protectedBranches ?? DEFAULT_PROTECTED).map((b) => cleanBranch(b).toLowerCase()));
+}
+
+function isProtected(branch: string, ctx: LeadGuardCtx): boolean {
+  const b = cleanBranch(branch);
+  return !!b && (protectedList(ctx).has(b.toLowerCase()) || isProtectedBranch(b));
+}
+
+/** The branch a checkout / switch moves to (undefined for file checkouts and when there is none). */
+function checkoutTarget(args: string[]): string | undefined {
+  if (args.includes("--")) return undefined;                       // git checkout -- <file>
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^-[bBcC]$/.test(a) || a === "--orphan") return args[i + 1]; // new branch name
+    if (a.startsWith("-")) continue;
+    return a;
+  }
+  return undefined;
+}
+
+function checkSegment(words0: string[], ctx: LeadGuardCtx): GuardResult {
+  const words = stripPrefix(words0);
+  if (!words.length) return ALLOW;
+  const cmd = path.basename(words[0]).toLowerCase().replace(/\.(exe|cmd)$/, "");
+  if (cmd === "gh") return deny("gh commands are not allowed: the service creates PRs and talks to GitHub itself – call finish when the work is done.");
+  if (/^(npm|pnpm|yarn|bun)$/.test(cmd) && words.slice(1).includes("publish")) return deny("Publishing packages is not allowed.");
+  const g = gitSub(words);
+  if (!g) return ALLOW;
+  const { sub, args } = g;
+  if (sub === "push") return deny("git push is not allowed: commit locally and call finish – the service pushes after approval.");
+  if (sub === "merge") return deny("git merge is not allowed – merging is the team's job. To update your branch use git fetch + git rebase origin/<base>.");
+  if (sub === "pull" && !args.some((a) => a === "--rebase" || a === "-r" || a.startsWith("--rebase="))) return deny("git pull (a merge) is not allowed – use git fetch + git rebase origin/<base>.");
+  if (sub === "checkout" || sub === "switch") {
+    const target = checkoutTarget(args);
+    if (target && isProtected(target, ctx)) return deny(`Do not check out ${cleanBranch(target)}: it is a protected branch – stay on the ticket branch (read other branches with git show / git diff origin/${cleanBranch(target)}).`);
+  }
+  if (sub === "commit") {
+    const hits = commitMessages(args).flatMap((m) => attributionHits(m));
+    if (hits.length) return deny(`The commit message mentions AI / tool attribution (${hits.slice(0, 2).join(", ")}): remove it and commit again.`);
+  }
+  return ALLOW;
+}
+
+function checkBash(command: string, ctx: LeadGuardCtx): GuardResult {
+  if (/\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(iex|invoke-expression)\b/i.test(command))
+    return deny("Piping a download into a shell is not allowed.");
+  const segs = shellSegments(command);
+  for (const s of segs) {
+    const r = checkSegment(s, ctx);
+    if (!r.allow) return r;
+  }
+  // a commit message from a heredoc (git commit -F - <<EOF … EOF) is not in the -m args: check the whole command
+  if (/<</.test(command) && segs.some((s) => gitSub(stripPrefix(s))?.sub === "commit")) {
+    const hits = attributionHits(command);
+    if (hits.length) return deny(`The commit message mentions AI / tool attribution (${hits.slice(0, 2).join(", ")}): remove it and commit again.`);
+  }
+  return ALLOW;
+}
+
+// ------------------------------------------------------------------ file writes
+
+const winLike = process.platform === "win32";
+const norm = (p: string) => { const r = path.resolve(p.replace(/[\\/]+/g, path.sep)); return winLike ? r.toLowerCase() : r; };
+
+/** True when `file` is inside one of the worktrees (relative paths resolve against the first worktree). */
+export function insideWorktrees(file: string, worktrees: string[]): boolean {
+  if (!file || !worktrees.length) return false;
+  const abs = norm(path.isAbsolute(file) ? file : path.join(worktrees[0], file));
+  return worktrees.some((w) => {
+    const rel = path.relative(norm(w), abs);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  });
+}
+
+function writtenText(toolName: string, input: any): string {
+  if (toolName === "Write") return String(input?.content ?? "");
+  if (toolName === "Edit") return String(input?.new_string ?? "");
+  if (toolName === "MultiEdit") return (Array.isArray(input?.edits) ? input.edits : []).map((e: any) => String(e?.new_string ?? "")).join("\n");
+  if (toolName === "NotebookEdit") return String(input?.new_source ?? "");
+  return "";
+}
+
+const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+// ------------------------------------------------------------------ the guard
+
+export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
+  if (toolName === "Bash") return checkBash(String(input?.command ?? ""), ctx);
+  if (WRITE_TOOLS.has(toolName)) {
+    const file = String(input?.file_path ?? input?.notebook_path ?? "");
+    if (!insideWorktrees(file, ctx.worktrees ?? []))
+      return deny(`${file || "That file"} is outside the ticket's worktree${(ctx.worktrees ?? []).length > 1 ? "s" : ""} (${(ctx.worktrees ?? []).join(", ") || "none"}) – only change files there.`);
+    const hits = attributionHits(writtenText(toolName, input));
+    if (hits.length) return deny(`The text mentions AI / tool attribution (${hits.slice(0, 2).join(", ")}): write it without that.`);
+  }
+  return ALLOW;
+}
+
+/** The SDK `hooks` option for the lead session: PreToolUse enforces leadGuard, PostToolUse reports each tool call. */
+export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, input: any) => void): any {
+  const pre = async (input: any) => {
+    let r: GuardResult;
+    try { r = leadGuard(String(input?.tool_name ?? ""), input?.tool_input ?? {}, ctx); }
+    catch (e: any) { r = deny(`The tool call could not be checked (${String(e?.message ?? e).slice(0, 120)}).`); }
+    if (r.allow) return {};
+    return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: r.reason } };
+  };
+  const post = async (input: any) => {
+    try { onToolUse?.(String(input?.tool_name ?? ""), input?.tool_input ?? {}); } catch { /* reporting never breaks the run */ }
+    return {};
+  };
+  return {
+    PreToolUse: [{ hooks: [pre], onFailure: "block" as const }],
+    PostToolUse: [{ hooks: [post] }],
+  };
+}

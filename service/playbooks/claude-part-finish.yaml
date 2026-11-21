@@ -1,0 +1,8 @@
+id: claude-part-finish
+title: Final checks for one repository of a Claude-led ticket
+roles: [backend-developer, frontend-developer, fullstack-developer]
+trigger: part
+steps:
+  - prepublish            # rebase on the latest base, scope, attribution, secret and money scans, lint, format, full tests vs base
+  - report                # PR text in the team's template
+  - part_ready            # waits for the lead (integration check, one PR approval, publish)
