@@ -18,6 +18,7 @@ import {
   isBlockedByConnector, blockingConnector, needsOf, ALERT_REPEAT_MS, reconnectCommand,
 } from "../intake/health.js";
 import type { State } from "../engine/tasks.js";
+import { getPlaybook, stepIndex } from "../engine/playbooks.js";
 
 // ------------------------------------------------------------------ helpers
 
@@ -68,7 +69,7 @@ test("needsOf: PR jobs need GitHub, coding needs the model, publish needs GitHub
   assert.deepEqual([...needsOf(it, job("ci_fix", "ci_fix"))].sort(), ["github", "model"]);
   assert.deepEqual([...needsOf(it, job("ci_watch", "ci_watch"))], ["github"]);
   assert.deepEqual([...needsOf(it, job("build", "dev-feature", 8))], ["model"]);           // implement_test (after existing_work, …, plan, doc_readiness, plan_review, plan_gate)
-  assert.deepEqual([...needsOf(it, job("build", "dev-feature", 15))], ["github"]);         // publish
+  assert.deepEqual([...needsOf(it, job("build", "dev-feature", stepIndex(getPlaybook("dev-feature"), "publish")))], ["github"]);   // publish (by name: 1.3 added checks before it)
   assert.deepEqual([...needsOf(it, job("build", "dev-feature", 1))].sort(), ["github"]);   // prepare_workspace (after existing_work, 21 Nov)
   // a linked Figma design is needed while the ticket is understood, not later
   const fig = { ...it, data: { issue: { description: "see https://www.figma.com/design/AbCdEf123456/x" } } };
