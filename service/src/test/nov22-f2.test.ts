@@ -230,3 +230,19 @@ test("a small change gets criteria (ticket bullets, else written from the ticket
   assert.match(issues[0].description, /The old label is gone/);
   assert.equal(unmappedCriteria({ criteriaMap: [{ criterion: crit[0], tests: [], live: "open page → read the label", edgeCases: [] }] }, [crit[0]]).length, 0, "a live path is enough");
 });
+
+test("integration: a review finding (e.g. the money scan) is asked once – not again as a review-sourced gap; the playbooks run the 1.3 checks in order", () => {
+  const x = { reviewer: "money-scan", severity: "major", file: "app/models.py:3", description: "price held as a float" };
+  const d = { unresolvedIssues: [x], gaps: gapsFrom({ data: { unresolvedIssues: [x] } }, "") };
+  const open = prEvidenceBlockers(d, { workflow: { ...DEFAULT_SETTINGS.workflow, evidenceGate: "ask" } } as Settings);
+  assert.equal(open.length, 1, open.join("\n"));
+  assert.match(open[0], /1 open blocker\/major finding/);
+  // accepted as a gap → no longer open
+  const acc = { ...d, gaps: d.gaps.map((g) => ({ ...g, accepted: true })) };
+  assert.deepEqual(prEvidenceBlockers(acc, { workflow: { ...DEFAULT_SETTINGS.workflow, evidenceGate: "ask" } } as Settings), []);
+  for (const [pb, last] of [["dev-feature", "prepublish"], ["dev-small-change", "prepublish"], ["dev-lead", "request_approval"]] as const) {
+    const names = getPlaybook(pb).steps.map((s) => s.name);
+    const at = ["cross_contract_check", "live_verify", "criteria_verify", "self_review", last].map((n) => names.indexOf(n));
+    assert.ok(at.every((i, k) => i >= 0 && (k === 0 || i > at[k - 1])), `${pb}: ${names.join(", ")}`);
+  }
+});
