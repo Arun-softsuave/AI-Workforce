@@ -421,6 +421,9 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         if (!changed) { transition(p.id, "DONE", "no changes in this repository"); continue; }
         updateTask(p.id, { playbook: CLAUDE_PART_FINISH, step_index: 0, run_no: p.run_no + 1 });
         transition(p.id, "QUEUED", "lead finished – final checks");
+        // the part's workspace job still waits at part_ready: close it, so the kernel starts a fresh job on the
+        // final-checks recipe (21 Nov, KAN-79: the parts sat QUEUED behind their old waiting job)
+        try { (await import("../../kernel/runner.js")).stopItemJobs(p.id, "replaced by the final checks"); } catch { /* engine v1: no jobs */ }
         ids.push(p.id);
       }
       ctx.save({ handback: { leadTurn: lead.data.lead?.turns, sent: ids } });

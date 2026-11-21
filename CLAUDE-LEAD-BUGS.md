@@ -171,3 +171,71 @@ Each bug lists:
   4. Count it in `noteRateLimit()` so fewer sessions start.
   5. Optionally fall back to an API key if one is configured.
 - **Status:** open.
+
+## L17. The lead's own tools were refused once ("The user doesn't want to take this action right now")
+- **Seen (21 Nov, 15:07, KAN-79):**
+  - `mcp__aiw_lead__design_doc_update` and `mcp__aiw_lead__ask_user` both returned "The user doesn't want to take this action right now. STOP what you are doing…".
+  - The lead stopped and wrote "you declined both my design-doc update and my question".
+  - The same tools worked before (14:52) and again after the next carry-on nudge (15:16). The tool names match the allow list (checked).
+- **Cause:** not confirmed. The text is Claude Code's refusal for a tool that isn't allowed, or for a call made while the turn is being interrupted. The likely cause is a call that came in while the SDK was closing the turn, so the in-process `aiw_lead` server or the permission check was no longer there. Another possible cause is a mismatch in `dontAsk` mode.
+- **Impact:**
+  - Medium. The lead loses a question or a design-document update and pauses until the next nudge.
+  - If the lost call was `ask_user`, your question never reaches Teams.
+- **Fix:**
+  1. Log every denied `aiw_lead` call with the turn's state.
+  2. Add `canUseTool` that always allows the `aiw_lead` / lookup / compact MCP tools, so `dontAsk` cannot refuse them.
+  3. If `ask_user` was refused, re-send it on the next nudge.
+- **Status:** open, seen once.
+
+## L18. The dashboard makes Claude-led tickets look stuck
+- **Seen (21 Nov, 21:15 IST, screenshot):**
+  - KAN-79 card: "working 58 min · 3k tokens". KAN-80 card: "120 min · 573 tokens". Both have an almost empty progress bar.
+  - Header: "2 of 1 slots in use" and "1 of 8 slots… limited by this computer (0.4 GB free memory)".
+  - KAN-79 timeline: "KAN-79 failed" and a "failed" Teams message at 20:20, then "again – retry after a failed check" and "again – the service restarted while it ran" at 20:21. Meanwhile both sessions were working (live transcripts, helpers running).
+- **Cause:**
+  - **Tokens:** L2. The card shows only the tokens streamed in the current turn's activity line; the ticket total is added only when the turn ends.
+  - **Progress:** `claude_lead` is one long step and the lead's `report_progress` rarely sends a percentage, so the bar stays near its start.
+  - **"2 of 1 slots":** the slot plan dropped to 1 because free memory fell to 0.4 GB. The two leads were already running and Claude-led tickets don't wait for memory (`fec3db7`), so the count goes over the limit.
+  - **"failed" at 20:20:** a real failure from L1 (fixed in `ae19159`). It was followed by an automatic retry and the restart; the timeline gives no sign that the ticket recovered.
+- **Impact:** medium. You can't tell from the dashboard that the tickets are healthy.
+- **Fix:**
+  1. Live token totals (L2).
+  2. A milestone-based progress for `claude_lead`: understood 10%, plan 20%, approved 30%, building 30–70%, reviewing 70–85%, verifying 85–95%, finish 100%. The lead tool `report_progress` should also require `pct`.
+  3. Show "2 running · memory low (0.4 GB) – no new work starts" instead of "2 of 1".
+  4. After a failed step that was retried, mark the failure in the timeline as "recovered".
+- **Status:** open.
+
+### L17 – update (21 Nov, 21:28 IST)
+- **Pattern confirmed:** every refusal happens at the moment the lead acts on a **background helper's task-notification**:
+  - KAN-79 at 15:07 UTC
+  - KAN-80 at 15:30, 15:41 and 15:58 UTC (`SendMessage`, and a `Bash` full-suite run "declined three times")
+- **Any tool is refused**, including Bash, which is on the allow list.
+- **Likely cause:**
+  - `query()` is called with a plain string prompt, so its input channel closes after the first result.
+  - Later turns that Claude Code starts by itself, for background-task notifications, have no control channel, so the permission check and our PreToolUse hook cannot run. The CLI then refuses the call and tells the model to stop.
+  - The carry-on nudge (L1) starts a new turn with a live channel, which is why it always recovers.
+- **Fix:** run the lead in **streaming-input mode**: pass an async generator as the prompt that stays open until the step ends, so every turn, including notification turns, has the channel. Alternatively, tell the lead not to start helpers in the background (run them in the foreground) until that is done.
+
+## L19. Pausing or stopping a lead leaves its test runs behind, and runs pile up
+- **Seen (21 Nov, 22:07 IST):**
+  - After you paused KAN-80, two of its full backend suites were still running: `pytest tests/ -n 4 --cov=app`, started 21:44 and 21:49 IST, with 4 xdist workers each.
+  - KAN-79 also left earlier runs behind (crashed or refused ones, see L17).
+  - Free memory stayed at about 0.3–0.4 GB, and tests failed with `MemoryError`.
+- **Cause:**
+  - A pause (`stopItemJobs`) doesn't abort the lead session; only cancel calls `abortLead`.
+  - Background Bash tasks that a lead starts survive the end of its turn, its abort, and the refused turns of L17. The lead then starts a new run without stopping the old one.
+- **Impact:** high on this PC. Old runs fill memory, new runs crash, and the leads re-run tests again and again.
+- **Fix:**
+  1. `abortLead` on pause too, and kill the session's whole process tree (`spawnAgentProcess` already uses `taskkill /T`). Also kill any shells the session started, found through its shell-snapshot id.
+  2. One full-suite run per repository at a time: a lock in the compact `run_tests` tool, and lead/helper prompts that say to run suites through `run_tests`, not background Bash.
+  3. Before a new full run, check for and stop the previous one.
+- **Status:** open.
+
+## L20. After the lead finishes, the parts never start their final checks
+- **Seen (21 Nov, 22:17 IST, KAN-79):**
+  - The lead called `finish` and `claude_handback` switched both parts to `claude-part-finish` and set them to QUEUED.
+  - Each part still had its `claude-part-ws` job waiting at `part_ready` ("waiting for the lead"), so the kernel started no new job and the parts sat QUEUED.
+- **Cause (confirmed):** the kernel allows one active job per item. Changing the item's playbook doesn't replace a job that is waiting.
+- **Fix:** `claude_handback` now calls `stopItemJobs(part)` after re-queueing it, so a fresh job runs the final-checks recipe (in the code, deployed at the next restart). KAN-79 was unblocked by hand (stale jobs closed).
+- **Also seen:** right after, the final checks waited for a slot ("all slots busy (1 of 1)"). The slot plan drops to 1 slot when free memory is below `minFreeGbForHeavy`. That setting was lowered to 0.5 GB.
+- **Status:** fixed in the code, live at the next restart.
