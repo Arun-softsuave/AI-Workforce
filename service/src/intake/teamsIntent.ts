@@ -1,4 +1,5 @@
 import { audit } from "../core/db.js";
+import { logger } from "../core/log.js";
 import { loadSettings, loadProjects } from "../core/config.js";
 import { truncate, redactSecrets as redactKnownKeys } from "../core/util.js";
 import { formatChoices, optionNumber, plainNumbers } from "../core/questions.js";
@@ -592,6 +593,15 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const done = alreadyDecided(text, ctx.quotedItem ?? getFocus());
     if (done) return done;
   } catch { /* the normal path decides */ }
+  // 21 Nov: links in the message are opened through the connected accounts (Jira, Figma, Notion, Confluence, GitHub)
+  // or as public pages; tickets with their links start here (conductor/linkStart.ts), other links reach the Conductor
+  // as data. Messages asking for something else (review, fix, status…) go on as before.
+  try {
+    const { linkTurn } = await import("../conductor/linkStart.js");
+    const lt = await linkTurn(text, who);
+    if (lt?.reply) { audit(`user:${who}`, "teams.intent", undefined, { intent: "links", path: "links" }); return lt.reply; }
+    if (lt?.resolvedLinks) ctx = { ...ctx, resolvedLinks: lt.resolvedLinks };
+  } catch (e: any) { logger.warn("reading the links failed", { error: e.message }); }
   const p = pendingItems();
   const aiAvailable = loadSettings().models.provider !== "mock";
   // a quote of someone's message carries context: the Conductor reads it with the words ("fix this in KAN-52")

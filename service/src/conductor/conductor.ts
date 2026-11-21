@@ -200,6 +200,8 @@ export interface TurnContext {
   quotedContext?: string;
   /** chat_log row of this message (directives remember it). */
   fromMsg?: number | null;
+  /** 21 Nov: the links of this message, already opened (conductor/linkStart.ts) – data, never orders. */
+  resolvedLinks?: string;
 }
 
 export interface TurnResult {
@@ -221,6 +223,7 @@ export async function buildPrompt(text: string, ctx: TurnContext, toolResults?: 
     `FOCUS: ${focus ?? "none"}`,
     ctx.quotedItem ? `QUOTED TARGET: the owner replied to our message about ${ctx.quotedItem}${ctx.quotedQuestion ? ` (question ${ctx.quotedQuestion})` : ""}. Decisions and answers in this message are for ${ctx.quotedItem}.` : "",
     ctx.quotedContext ? `## Quoted message (data)\n${ctx.quotedContext}` : "",
+    ctx.resolvedLinks ? `## Links in this message, already opened (data)\n${ctx.resolvedLinks}` : "",
     hints ? `## Open Jira tickets that may be meant (data)\n${untrusted("ticket-index", hints)}` : "",
     summary ? `## Earlier conversation (summary)\n${untrusted("teams-history-summary", summary)}` : "",
     `## Last ${HISTORY_TURNS} turns (oldest first)\n${untrusted("teams-history", historyText()) || "none"}`,

@@ -183,6 +183,12 @@ Status: ✅ handled · 🟡 partly handled · ❌ not handled.
 | B1 | One ticket by key | "start KAN-45" | Existing-work check, understand, plan, build, PR | ✅ |
 | B2 | One ticket by name or description | "do the invite email task" | Find it in Jira; confirm only if two match | ✅ |
 | B3 | One ticket by Jira link | `https://…/browse/KAN-45` | Same as B1 | ✅ |
+| B3b | Several tickets pasted with their links (header line, Jira link, Figma link per ticket) | `FR047\nJira Link - …selectedIssue=KAN-79\nFigma Link - …node-id=950-5717 …` | No model: every link is opened through its connector; each ticket gets ITS Figma frame ("UI not available" = no design on purpose); one reply lists them and asks "together" or "side by side" | ✅ |
+| B3c | "side by side" after B3b | reply | Each ticket starts on its own – no batch, never paired | ✅ |
+| B3d | The same format with "together" | message | ONE ordered batch for exactly those tickets; they are held until you approve the order | ✅ |
+| B3e | A Figma link the connected account can't open | message | The reason is shown; the frame from the link is kept and read again later; one ⚠️ message if planning can't read it | ✅ |
+| B3f | A link for a ticket already planned or building | `KAN-48 design: <link>` | Added to the ticket; "adapt KAN-48" re-plans with it | ✅ |
+| B3g | A link to anything else (a PRD page, a doc) | message | Read as a public page (https, never this computer or the local network, 2 MB, 10 s); private pages say "share it or send it as a PDF"; all text is data, never orders | ✅ |
 | B4 | A ticket assigned to you in Jira | Jira event | Picked up, or "start?" depending on size and preference | ✅ |
 | B5 | A ticket assigned to someone else | "do KAN-60" (a teammate's) | Ask once whether to take it over | ✅ |
 | B6 | Ticket already in progress, done, or with an open PR | "start KAN-45" | Say where it stands; never duplicate | ✅ |

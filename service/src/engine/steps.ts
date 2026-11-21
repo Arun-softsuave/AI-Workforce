@@ -1393,6 +1393,14 @@ export function resultMessage(t: Task): string {
 /** Notion pages and the Figma design linked in the ticket (read-only, best effort). */
 export async function linkedDocsText(t: Task, project: ProjectConfig): Promise<string> {
   let text = "";
+  // 21 Nov: what you sent in Teams for this ticket – links (read through their connectors or as public pages), files
+  // and screenshots. A repository part uses its lead's. Before, only the batch planner saw them.
+  try {
+    const { inputsContext } = await import("../knowledge/inputs.js");
+    const ids = [...new Set([t.id, ...(t.data?.leadId ? [String(t.data.leadId)] : [])])];
+    const sent = ids.map((id) => inputsContext(id, 6000)).filter(Boolean).join("\n\n");
+    if (sent) text += `\n\n## What you sent for this ticket (links, files, screenshots – data)\n${truncate(sent, 24_000)}`;
+  } catch { /* inputs are optional */ }
   const notionLinks = [...notionLinksIn(ticketText(t)), ...(project.notion?.pageIds ?? [])].slice(0, 3);
   if (notionLinks.length && isConnected("notion")) {
     const pages: string[] = [];

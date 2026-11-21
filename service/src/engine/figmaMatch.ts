@@ -119,15 +119,29 @@ export async function findDesignFrames(ctx: StepCtx, projects: ProjectConfig[], 
   const key = (t.data.ticket?.key ?? t.source_ref ?? "").split("@")[0];
   const scored: FrameCandidate[] = [];
   let read = 0;
+  const failed: string[] = [];
   for (const fileKey of files) {
     let index: FigmaFrameRef[] = [];
-    try { index = await figmaFrameIndex(fileKey, opts.http); read++; } catch { continue; }
+    try { index = await figmaFrameIndex(fileKey, opts.http); read++; } catch (e: any) { failed.push(`${fileKey}: ${String(e?.message ?? e).slice(0, 160)}`); continue; }
     const named = framesNamedFor(index, key).slice(0, 4);
     if (named.length) { await savePointers(ctx, named.map((x) => framePointer(x.path || x.name, x.id, fileKey)), `its name carries ${key}`); return undefined; }
     for (const x of scoreFrames(index, `${t.data.ticket?.title ?? t.title ?? ""}\n${ticketWords(t)}`)) scored.push({ name: x.name, page: x.page, path: x.path, nodeId: x.id, fileKey, link: pointerLinkOf({ fileKey, nodeId: x.id }), score: x.score });
   }
-  // Figma could not be read now: no question about it (the design check says so later)
-  if (!read) return undefined;
+  // Figma could not be read now: no question about it – but you are told once why (21 Nov: it used to be silent), and
+  // the next run tries again (nothing is decided here)
+  if (!read) {
+    if (failed.length && !t.data.figmaUnreadable) {
+      ctx.save({ figmaUnreadable: { why: failed[0], at: new Date().toISOString() } });
+      try {
+        const { notify } = await import("../notify/router.js");
+        const ref = t.source_ref ?? t.id;
+        await notify({ kind: "info", taskId: t.id, taskRef: ref, dedupeKey: `figma-unreadable:${t.id}`, title: `⚠️ ${ref}: I can't open its Figma design`,
+          body: `The connected Figma account could not read ${failed[0]}.
+Share the file with that account, or reconnect with \`aiw connect figma\`. Until then I plan without the design and the PR says so.` });
+      } catch { /* the message is best effort */ }
+    }
+    return undefined;
+  }
   const top = scored.sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, 10);
   // a lead does not know its repositories yet: a ticket that does not read like a UI change is not asked about
   const uiChange = !opts.lead || UI_WORDS.test(text);

@@ -9,7 +9,7 @@ import { loadSettings, updateSettings, loadProjects, upsertProject, engineVersio
 import { normaliseQuestions } from "../core/questions.js";
 import { listTasks, getTask, mergeData, transition, canTransition, stepsFor, type Task } from "../engine/tasks.js";
 import { latestApproval, type Approval } from "../approvals/approvals.js";
-import { decideAndApply, answerTask, cancelTask, startAwaiting, resumeTask, pauseAll, resumeAll, isPaused, tick } from "../engine/engine.js";
+import { decideAndApply, answerTask, cancelTask, startAwaiting, startNow, resumeTask, pauseAll, resumeAll, isPaused, tick } from "../engine/engine.js";
 import { createRequest, resolveProduct } from "../engine/requests.js";
 import { statusText, taskNow, inboxSummaryLine } from "../api/ops.js";
 import { runTicket } from "../intake/intake.js";
@@ -35,7 +35,7 @@ export interface ToolArgs {
   /** set_directive */ scope?: "global" | "item" | "batch" | "epic" | "sprint"; rule?: string; value?: string;
   /** prefs */ key?: string; name?: string; github?: string;
   /** fix_pr */ mode?: "comments" | "ci" | "issues" | "rebase"; /** rebase: you told it to resolve the conflicts itself */ resolveAll?: boolean;
-  /** start */ project?: string; takeOver?: boolean; again?: boolean; /** N1–N3, B14: a test plan, stories, a design review or a bug fix */ role?: "qa_plan" | "stories" | "design_review" | "bug"; /** several keys on v2: one per ticket instead of one batch */ separately?: boolean;
+  /** start */ project?: string; takeOver?: boolean; again?: boolean; /** N1–N3, B14: a test plan, stories, a design review or a bug fix */ role?: "qa_plan" | "stories" | "design_review" | "bug"; /** several keys on v2: one per ticket instead of one batch */ separately?: boolean; /** several keys: ONE ordered batch (no word matching needed) */ together?: boolean;
 }
 export type ToolCall = ConductorCall & { tool: ToolName | "clone_repo"; args: ToolArgs };
 
@@ -149,7 +149,8 @@ async function startOne(key: string, args: ToolArgs, ctx: ToolCtx): Promise<Star
   const k = key.toUpperCase().split("@")[0];
   // "start KAN-42@nue-backend": exactly that half of an older two-repository ticket, when it waits to start
   const exact = key.includes("@") ? getTask(key) : undefined;
-  if (exact?.state === "AWAITING_START") { startAwaiting(refOf(exact)); return { kind: "started", ref: refOf(exact), title: exact.title ?? "" }; }
+  // several tickets side by side (21 Nov): each starts on its own – never paired into a batch with the one before it
+  if (exact?.state === "AWAITING_START") { if (args.separately) startNow(exact); else startAwaiting(refOf(exact)); return { kind: "started", ref: refOf(exact), title: exact.title ?? "" }; }
   if (!k.startsWith("TASK-")) {
     const project = projectForKey(k);
     // B17: a ticket in a project that isn't set up
@@ -166,7 +167,7 @@ async function startOne(key: string, args: ToolArgs, ctx: ToolCtx): Promise<Star
   const existing = itemForKey(k);
   if (existing && !args.again) {
     const ref = refOf(existing);
-    if (existing.state === "AWAITING_START") { startAwaiting(ref); return { kind: "started", ref, title: existing.title ?? "" }; }
+    if (existing.state === "AWAITING_START") { if (args.separately) startNow(existing); else startAwaiting(ref); return { kind: "started", ref, title: existing.title ?? "" }; }
     const pr = existing.data.pr?.url ?? existing.data.prs?.map((x: any) => x.url).join(" ");
     if (["PR_OPEN", "MERGED"].includes(existing.state) || (existing.state === "DONE" && pr)) {
       return { kind: "has_pr", ref: k, detail: `${k} already has a PR${pr ? `: ${pr}` : ""} (${taskNow(existing).now}). I can fix its CI or comments ("fix the CI on ${k}"), review it ("review ${k}"), or start over ("start ${k} again").` };
@@ -205,7 +206,7 @@ async function startOne(key: string, args: ToolArgs, ctx: ToolCtx): Promise<Star
 
 /** Words that ask for several tickets as one batch (W7) rather than side by side. */
 /** "do them separately": several tickets started each on its own (no batch). */
-export const SEPARATE_WORDS = /\b(separately|each on (its|their) own|independently|one by one|not (as )?a batch)\b/i;
+export const SEPARATE_WORDS = /\b(separately|each on (its|their) own|independently|one by one|not (as )?a batch|side by side|in parallel)\b/i;
 export const BATCH_WORDS = /\b(as (a|one) batch|batch|together|in (the right )?order|one plan|stack(ed)?|depends? on|dependenc(y|ies)|merge order)\b/i;
 
 /** B2: open tickets of the configured Jira projects whose title or description has the words (best few first). */
@@ -294,10 +295,19 @@ export async function toolStart(args: ToolArgs, ctx: ToolCtx): Promise<ToolResul
   // W7 (engine v2): several tickets asked for TOGETHER ("as a batch", "in order", "they depend on each other") become ONE
   // batch – waves, stacked PRs, merge order, one approval. A plain list starts each ticket on its own; tickets that turn
   // out to change the same files then wait for each other or stack automatically when building starts (engine/overlap.ts).
-  if (engineVersion() === "v2" && keys.length >= 2 && !args.separately && !SEPARATE_WORDS.test(`${ctx.original} ${text}`) && BATCH_WORDS.test(`${ctx.original} ${text}`)) {
+  const together = engineVersion() === "v2" && keys.length >= 2 && !args.separately
+    && (args.together || (!SEPARATE_WORDS.test(`${ctx.original} ${text}`) && BATCH_WORDS.test(`${ctx.original} ${text}`)));
+  if (together) {
     const { startBatch } = await import("../engine/steps/scope.js");
+    // 21 Nov: tickets already waiting for your start count as started by you – the batch plan releases them (before,
+    // only tickets started with "start" were released and "together" left them waiting forever)
+    for (const k of keys) {
+      const w = itemForKey(k);
+      if (w?.state === "AWAITING_START") mergeData(w.id, { userStarted: true, heldForOrder: new Date().toISOString() });
+    }
     const r = await startBatch(keys, ctx.who, ctx.original);
-    if (r.ok !== false || BATCH_WORDS.test(`${ctx.original} ${text}`)) {
+    // a batch that could not be planned: with your explicit "together" they start side by side below (and you're told)
+    if (r.ok !== false || (!args.together && BATCH_WORDS.test(`${ctx.original} ${text}`))) {
       if (r.itemId) { const t = getTask(r.itemId); if (t) setFocus(refOf(t)); await tick(); }
       if (r.ask) return { ok: r.ok !== false, reply: r.reply, ask: { question: r.ask.question, calls: r.ask.calls as ToolCall[] } };
       return said(r.reply, r.ok !== false);
@@ -309,7 +319,7 @@ export async function toolStart(args: ToolArgs, ctx: ToolCtx): Promise<ToolResul
   const asks: ToolAsk[] = [];
   let started = 0;
   for (const key of keys) {
-    const r = await startOne(key, args, ctx);
+    const r = await startOne(key, { ...args, separately: true }, ctx);
     if (r.kind === "new" || r.kind === "started") started++;
     if (r.kind === "ask") { asks.push(r.ask); lines.push(`- **${key}** – ${r.ask.question}`); continue; }
     lines.push(r.kind === "new" ? `- **${r.ref}** – ${r.title} (new)`

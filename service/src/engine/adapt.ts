@@ -22,9 +22,12 @@ export async function adaptTicket(ref: string, who: string): Promise<string> {
   if (FINISHED.includes(t.state)) return `${r} is ${t.state.toLowerCase()} – there is nothing to adapt.`;
   let ch = summariseChange(t, []);
   const comment = t.data.lastJiraComment as { author?: string; body: string } | undefined;
-  if (!t.data.pendingTicket && comment?.body) ch = { kind: "ticket", title: `${comment.author ?? "A"} comment on ${r}`, lines: [comment.body.replace(/\s+/g, " ").slice(0, 400)] };
+  // 21 Nov: links you sent in Teams after it was planned (knowledge/itemLinks.ts) are a change to adapt to as well
+  const links = t.data.newLinks as { lines?: string[] } | undefined;
+  if (!t.data.pendingTicket && links?.lines?.length) ch = { kind: "ticket", title: `New links you sent for ${r}`, lines: links.lines.slice(0, 8) } as typeof ch;
+  else if (!t.data.pendingTicket && comment?.body) ch = { kind: "ticket", title: `${comment.author ?? "A"} comment on ${r}`, lines: [comment.body.replace(/\s+/g, " ").slice(0, 400)] };
   else if (!t.data.pendingTicket && ch.kind === "ticket" && ch.lines[0]?.startsWith("the text changed")) return `${r}: I have no change from Jira to adapt to.`;
-  mergeData(t.id, { lastJiraComment: null });
+  mergeData(t.id, { lastJiraComment: null, newLinks: null });
   if (AFTER_PR.includes(t.state)) {
     const { emit } = await import("../kernel/events.js");
     if (t.data.pendingTicket) mergeData(t.id, { ticket: t.data.pendingTicket, pendingTicket: null });
@@ -33,7 +36,7 @@ export async function adaptTicket(ref: string, who: string): Promise<string> {
     return `🔄 Adapting ${r}'s PR to the changed ticket. The changes come here before anything is pushed.`;
   }
   // before the PR: take the new text and start again from reading the ticket and the code
-  mergeData(t.id, { ticket: t.data.pendingTicket ?? t.data.ticket, pendingTicket: null, ticketChange: null, adaptOffered: null, planIssues: null, findings: null });
+  mergeData(t.id, { ticket: t.data.pendingTicket ?? t.data.ticket, pendingTicket: null, ticketChange: null, adaptOffered: null, planIssues: null, findings: null, linkedDocs: null });
   const pb = getPlaybook(t.playbook ?? "dev-feature");
   const at = Math.max(0, stepIndex(pb, "context_pack"));
   try { const { stopItemJobs } = await import("../kernel/runner.js"); stopItemJobs(t.id, "adapting to the changed ticket"); } catch { /* v1 */ }

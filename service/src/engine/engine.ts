@@ -646,6 +646,19 @@ export function startAwaiting(ref: string | "all" | string[]): number {
   return list.length;
 }
 
+/**
+ * 21 Nov: several waiting tickets you asked to do TOGETHER – one ordered batch for exactly these (never pairwise).
+ * Each is marked as started by you and held until the batch plan releases it (spawn_children starts held tickets).
+ * Fewer than two, or the old engine: they simply start.
+ */
+export function startTogether(list: Task[]): void {
+  const waiting = list.map((t) => getTask(t.id)).filter((t): t is Task => !!t && t.state === "AWAITING_START");
+  const ticket = (t: Task) => t.source === "jira" && !!jiraKey(t) && t.kind !== "part";
+  if (waiting.length < 2 || engineVersion() !== "v2" || !waiting.every(ticket)) { for (const t of waiting) startNow(t); return; }
+  for (const t of waiting) mergeData(t.id, { userStarted: true, heldForOrder: new Date().toISOString() });
+  void startInOrder([...new Set(waiting.map((t) => jiraKey(t)!))], waiting).catch((e) => logger.error("ordered start failed", { error: e.message }));
+}
+
 /** The reply after a start: started now, or held while the order of several tickets is worked out. */
 export function startReply(n: number): string {
   if (!n) return "Nothing was waiting to start.";

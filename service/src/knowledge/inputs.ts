@@ -298,10 +298,11 @@ export function listInputs(itemId: string): InputRow[] {
 export function inputsContext(itemId: string, maxCharsEach = 4000): string {
   return listInputs(itemId).map((r) => {
     let body = r.summary ?? "";
-    if (r.kind === "document") {
+    if (r.kind === "document" || r.kind === "link") {
       try { body = fs.readFileSync(`${r.path}.txt`, "utf8"); } catch { /* keep the summary */ }
     }
-    const head = `${r.kind === "image" ? "Screenshot" : "File"} ${r.name ?? ""} (saved at ${r.path})`;
-    return `${head}\n${wrapUntrusted(`${r.kind === "image" ? "image" : "document"} ${r.name ?? r.id}`, body || "(no description)", maxCharsEach)}`;
+    // 21 Nov: a link you sent in Teams (read through its connector or as a public page – intake/links.ts)
+    const head = r.kind === "link" ? `Link you sent: ${r.name ?? ""}` : `${r.kind === "image" ? "Screenshot" : "File"} ${r.name ?? ""} (saved at ${r.path})`;
+    return `${head}\n${wrapUntrusted(`${r.kind === "image" ? "image" : r.kind === "link" ? "link" : "document"} ${r.name ?? r.id}`, body || "(no description)", maxCharsEach)}`;
   }).join("\n\n");
 }
