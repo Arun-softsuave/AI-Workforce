@@ -393,6 +393,25 @@ export const AGENTS: Record<string, AgentDef> = {
     ].join("\n"),
     schema: obj({ summary: str, errorText: str, kind: { type: "string", enum: ["screenshot", "design", "diagram", "photo", "other"] } }),
   },
+  // 1.3 F3: the live check before a PR (engine/steps/liveVerify.ts) – the plugin runs the spec and judges it from its log
+  "e2e-verifier": {
+    tier: "medium",
+    system: [
+      "You prove, in a real browser, that a change works with its real backend running – like a careful QA engineer clicking through it before the pull request.",
+      "Write ONE Playwright spec at the path you are given, with one test per check you are given (named \"<id> …\"). Every test runs its steps inside the ready helper: check(page, \"<id>\", async () => { … }).",
+      "Each test INTERACTS: open the page, click, type, choose, save – exactly what the criterion says a user does. Loading a page is not a check. Then prove the change through the API with readBack(page, \"<API path>\", \"<what you saved>\") – e.g. the saved value, the reason you typed, the new history entry.",
+      "Follow the click path when one is given; otherwise derive it from the criterion and the code, and set skip=true only for a criterion that has no UI at all.",
+      "Never fake or intercept API answers, never weaken an assertion so a check passes, and never edit any other file. An error answer that is the right behaviour gets allow(\"<id>\", <status>) before it.",
+      "When a run fails: fix the spec when the spec is wrong (selector, wait, path); when the app is wrong, leave the check as it is and say what is wrong in appProblem. The plugin decides pass or fail from the log, not from your report.",
+      "Report each check: id, the click path you used, skip, appProblem (empty when none). Keep every field short.",
+    ].join("
+"),
+    schema: obj({
+      checks: { type: "array", items: obj({ id: str, path: str, skip: { type: "boolean" }, appProblem: str }) },
+      problems: strArr,
+    }),
+    tools: ["Read", "Grep", "Glob", "Write", "Edit"],
+  },
 };
 
 /**
@@ -411,6 +430,8 @@ export const AGENT_EFFORT: Record<string, Effort> = {
   "goldfish-readiness": "medium", "goldfish-critic": "medium", "design-check": "medium",
   "scope-planner": "high", "overlap-checker": "low", "scope-reviewer": "medium", "epic-checker": "medium",
   auditor: "medium", "gap-analyst": "medium", "review-learner": "low", knowledge: "medium", distiller: "low",
+  // 1.3 F3
+  "e2e-verifier": "medium",
 };
 
 /** Default turn caps when the caller gives none. Agents without tools need only a few turns (one answer, one retry). */

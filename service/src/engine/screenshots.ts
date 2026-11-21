@@ -17,6 +17,7 @@ import { profileOf } from "./testProfile.js";
 import type { StepCtx, StepResult } from "./steps.js";
 import type { SignInCause } from "./cloudKeys.js";
 import { requireFreeDisk } from "./machine.js";
+import { VIEWPORTS as VIEWPORT_SIZES, parseProbeLines, type ProbeResult } from "./viewports.js";
 
 /**
  * PR screenshots of a frontend change, without a test account or a backend: the app runs from the task's folder and
@@ -34,7 +35,9 @@ import { viewOf, type ViewName } from "./viewports.js";
  * stub pictures reach a PR only when it goes out without live ones ("skip screenshots", or a frontend with no backend
  * to run), each labelled "test data – not the live app". signIn: the classified cause when the live sign-in failed.
  */
-export interface Screenshots { taken: boolean; reason?: string; pages: Shot[]; problems: string[]; head?: string; dir?: string; shareUrl?: string; at: string; stubbed?: boolean; signIn?: { cause?: SignInCause; evidence?: string } }
+export interface Screenshots { taken: boolean; reason?: string; pages: Shot[]; problems: string[]; head?: string; dir?: string; shareUrl?: string; at: string; stubbed?: boolean; signIn?: { cause?: SignInCause; evidence?: string };
+  /** 1.3 F3: the layout probes of the last capture run (OVERFLOW / CONTROLS per view) – the design check's responsive pass reads them */
+  probes?: ProbeResult }
 
 const SPEC = ".aiw-shots/capture.spec.ts";
 const CONFIG = ".aiw-shots/playwright.config.ts";
@@ -234,10 +237,11 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
     audit("service", "screenshots", ctx.task.id, { taken: s.taken, pages: s.pages.length, reason: s.reason });
     return full;
   };
-  // a real local backend with the demo login when possible (the app often cannot even start on fake answers alone)
-  const lead = ctx.task.data.leadId ? getTask(ctx.task.data.leadId) : undefined;
-  const backendPart = lead ? partsOf(lead.id).find((p) => p.id !== ctx.task.id && p.worktree && fs.existsSync(p.worktree)) : undefined;
-  const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendPart ? G.headSha(backendPart.worktree!) : undefined, false);   // the report step asks (the PR waits for its screenshots)
+  // a real local backend with the demo login when possible (the app often cannot even start on fake answers alone).
+  // 1.3 F3: the backend this change really meets – the backendOf-matched part, a related ticket's branch, the ticket's PR,
+  // else the base branch (it was "the first other part", which could be any repository)
+  const backendSha = await backendShaFor(ctx);
+  const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendSha, false);   // the report step asks (the PR waits for its screenshots)
   try {
     const res = await withBuiltApp(ctx.project, `${ctx.task.id}-shots`, head, (a) => shootIn(ctx, a.dir, a.port, done, "env" in live ? live : undefined), "env" in live ? live.env : {});
     const signIn = "reason" in live && live.cause ? { cause: live.cause, evidence: live.evidence } : undefined;
@@ -253,6 +257,14 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
     if (res.ok) return res.value;
     return done({ taken: false, reason: res.reason, pages: [], problems: "reason" in live ? [`not tested in the live local app – ${live.reason}`] : [], signIn });
   } finally { if ("stop" in live) await live.stop(); }
+}
+
+/** The paired backend's commit for a frontend task (engine/steps/liveVerify.ts backendPairing), or undefined (liveStackFor decides). */
+async function backendShaFor(ctx: StepCtx): Promise<string | undefined> {
+  try {
+    const { backendPairing } = await import("./steps/liveVerify.js");
+    return (await backendPairing(getTask(ctx.task.id) ?? ctx.task, ctx.project))?.sha;
+  } catch (e: any) { logger.warn("screenshots: backend pairing failed", { item: ctx.task.id, error: e.message }); return undefined; }
 }
 
 /** env: settings for the build and every run (e.g. BACKEND_ORIGIN of a real local backend, the demo login) – pass it to runCommand. */
@@ -308,7 +320,7 @@ export async function withBuiltApp<T>(project: ProjectConfig, id: string, head: 
     try { fs.rmSync(box, { recursive: true, force: true }); } catch { /* best effort */ }
     // the production build's file tracing can copy a few package files next to the container – remove what this run added
     for (const f of fs.readdirSync(root)) {
-      if (!before.has(f) && !/-(shots|qa)$/.test(f)) { try { fs.rmSync(path.join(root, f), { recursive: true, force: true }); } catch { /* best effort */ } }
+      if (!before.has(f) && !/-(shots|qa|live)$/.test(f)) { try { fs.rmSync(path.join(root, f), { recursive: true, force: true }); } catch { /* best effort */ } }
     }
   }
 }
@@ -330,6 +342,7 @@ async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit
     const runsDir = ensureDir(path.join(paths.projectDir(ctx.project.id), "reports", jiraKey(ctx.task) || ctx.task.source_ref || ctx.task.id, "screenshot-runs"));
     for (const f of fs.readdirSync(runsDir)) fs.rmSync(path.join(runsDir, f), { force: true, recursive: true });
     let evidence = "";
+    let probeOutput = "";
     const app = webApp(ctx.project)!;
     fs.writeFileSync(path.join(shots, CONFIG), configText(port, app.start));
     fs.writeFileSync(path.join(shots, SETTLE_FILE), SETTLE_HELPER);
@@ -339,7 +352,7 @@ async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit
       `## The change\n${d.plan?.summary ?? ctx.task.title ?? ""}\n${(d.requirements?.acceptanceCriteria ?? []).map((x: string) => `- ${x}`).join("\n")}`,
       `## Changed files\n${(d.changedFiles ?? G.changedFiles(shots, d.baseSha)).join("\n")}`,
       `## Diff\n${untrusted("diff", diff)}`,
-      `## Where things go\n- Write the spec to: ${SPEC} (the only file you may create or edit)\n- Save screenshots to: ${OUT}/<name>-desktop.png and ${OUT}/<name>-mobile.png (name = short kebab-case page name)\n- Take EVERY picture with the ready helper: \`import { shot } from "./settle";\` then \`await shot(page, "${OUT}/<name>-desktop.png")\` – never page.screenshot directly. It waits for the network, the fonts and every animation to finish and turns animations off (a picture taken mid-animation comes out faded). ${SETTLE_FILE} exists already; do not edit it.\n- The app is already built. After you finish, I run \`${CAPTURE_COMMAND}\` (it starts the app on port ${port}; the base URL is set, so use page.goto("/route")) and give you its output if something fails.`,
+      `## Where things go\n- Write the spec to: ${SPEC} (the only file you may create or edit)\n- Save screenshots to: ${OUT}/<name>-desktop.png (${VIEWPORT_SIZES.desktop.width}x${VIEWPORT_SIZES.desktop.height}), ${OUT}/<name>-tablet.png (${VIEWPORT_SIZES.tablet.width}x${VIEWPORT_SIZES.tablet.height}) and ${OUT}/<name>-mobile.png (${VIEWPORT_SIZES.phone.width}x${VIEWPORT_SIZES.phone.height}) – all three widths for every page (name = short kebab-case page name)\n- Take EVERY picture with the ready helper: \`import { shot } from "./settle";\` then \`await shot(page, "${OUT}/<name>-desktop.png")\` – never page.screenshot directly. It waits for the network, the fonts and every animation to finish and turns animations off (a picture taken mid-animation comes out faded). ${SETTLE_FILE} exists already; do not edit it.\n- The app is already built. After you finish, I run \`${CAPTURE_COMMAND}\` (it starts the app on port ${port}; the base URL is set, so use page.goto("/route")) and give you its output if something fails.`,
       live ? `${LIVE_INSTRUCTIONS}
 Look at the repository's live browser tests (e.g. e2e/live) first and reuse their login helper – import it with a relative path from .aiw-shots/.` : "Look at the repository's existing browser tests (e.g. e2e/, tests/, playwright folders) first and reuse their helpers for the fake API and the fake sign-in – import them with a relative path from .aiw-shots/.",
       "So that failures can be fixed: in the spec, print every browser error and every API call that got no fake answer – page.on('pageerror', e => console.log('PAGEERROR', e.message)); page.on('console', m => m.type() === 'error' && console.log('CONSOLE', m.text())); and log each request to the API that your stubs did not answer as 'UNSTUBBED <method> <url>'.",
@@ -357,6 +370,7 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
       // 21 Nov (B6): one browser run at a time on this computer
       const run = await withBrowserLock(() => G.runCommand(CAPTURE_COMMAND, shots, 12 * 60_000, live?.env ?? {}));
       const got = listPngs();
+      probeOutput = run.output;
       const all = live?.log?.() ?? "";
       const backend = backendErrors(all.length >= logFrom ? all.slice(logFrom) : all.slice(-20_000));   // the kept log may have been trimmed
       const failurePics = keepFailurePictures(path.join(shots, ".aiw-shots", "results"), runsDir, round);
@@ -407,7 +421,9 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
     if (live?.lastProblem) problems.unshift(live.lastProblem.reason);
     const shared = pages.length ? await shareInTeams(`${key} screenshots`, pngs.map((f) => ({ local: path.join(keep, f), name: f }))) : undefined;
     const reason = pages.length ? undefined : truncate(`${problems[0] ?? "no page could be captured"}${evidence ? ` – evidence from the last run: ${evidence}` : ""} (all runs: ${runsDir})`, 900);
-    return done({ taken: pages.length > 0, reason, pages, problems: pages.length ? problems : problems.slice(1), dir: keep, shareUrl: shared?.url });
+    const probes = parseProbeLines(probeOutput);
+    const probed = Object.keys(probes.controls).length || Object.keys(probes.overflow).length;
+    return done({ taken: pages.length > 0, reason, pages, problems: pages.length ? problems : problems.slice(1), dir: keep, shareUrl: shared?.url, ...(probed ? { probes } : {}) });
   }
 }
 
