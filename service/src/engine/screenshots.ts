@@ -24,7 +24,10 @@ import { requireFreeDisk } from "./machine.js";
  * page. It never stops the work: when capture is impossible, the PR and Teams say why.
  */
 
-export interface Shot { name: string; route: string; state: string; desktop?: string; mobile?: string; note?: string }
+/** mobile = the phone picture (its file is still <name>-mobile.png); tablet when a run captured that width too. */
+export interface Shot { name: string; route: string; state: string; desktop?: string; tablet?: string; mobile?: string; note?: string }
+export { VIEWPORTS, VIEW_NAMES, viewOf, viewportsFor, breakpointsOf, parseProbeLines, missingControls, type ViewName } from "./viewports.js";
+import { viewOf, type ViewName } from "./viewports.js";
 /**
  * stubbed: the pictures were taken on FAKE API answers (test data), not the live local app. 21 Nov: when the live app
  * failed, such pictures counted as "taken" and went into a PR as if real. Now a failed live app means taken=false;
@@ -140,9 +143,48 @@ export async function settle(page: Page, maxAnimationMs = 3_000): Promise<void> 
   }, maxAnimationMs).catch(() => {});
 }
 
-/** A settled picture: settle(), then the screenshot with animations and the caret off. Use it for EVERY picture. */
+/**
+ * Layout probes (logged, read by the plugin): OVERFLOW <view> <selector> for sideways scroll or clipped cells, and
+ * CONTROLS <view> <json> with the accessible names of the visible buttons and inputs. Never fails the run.
+ */
+export async function probe(page: Page, view: string): Promise<void> {
+  const r = await page.evaluate(() => {
+    const sel = (el: Element): string => {
+      if ((el as HTMLElement).id) return "#" + (el as HTMLElement).id;
+      const tid = el.getAttribute("data-testid");
+      if (tid) return '[data-testid="' + tid + '"]';
+      const cls = (el.getAttribute("class") || "").trim().split(/\\s+/).filter(Boolean).slice(0, 2).join(".");
+      return el.tagName.toLowerCase() + (cls ? "." + cls : "");
+    };
+    const overflow: string[] = [];
+    const root = document.documentElement;
+    if (root.scrollWidth > root.clientWidth + 1) overflow.push("html");
+    for (const el of Array.from(document.querySelectorAll("td, th, [role=cell], [role=gridcell], table, pre, code, .truncate"))) {
+      const h = el as HTMLElement;
+      const style = getComputedStyle(h);
+      if (h.offsetParent === null || style.overflowX === "auto" || style.overflowX === "scroll") continue;
+      if (h.scrollWidth > h.clientWidth + 1 && overflow.length < 20) overflow.push(sel(h));
+    }
+    const visible = (el: Element) => { const b = (el as HTMLElement).getBoundingClientRect(); return b.width > 0 && b.height > 0 && getComputedStyle(el as HTMLElement).visibility !== "hidden"; };
+    const name = (el: Element) => (el.getAttribute("aria-label") || el.getAttribute("title") || (el as HTMLInputElement).placeholder || el.getAttribute("name") || (el.textContent || "").trim()).replace(/\\s+/g, " ").slice(0, 60);
+    const controls = Array.from(document.querySelectorAll("button, [role=button], input:not([type=hidden]), select, textarea")).filter(visible).map(name).filter(Boolean);
+    return { overflow: Array.from(new Set(overflow)), controls: Array.from(new Set(controls)).slice(0, 80) };
+  }).catch(() => ({ overflow: [] as string[], controls: [] as string[] }));
+  for (const s of r.overflow) console.log("OVERFLOW " + view + " " + s);
+  console.log("CONTROLS " + view + " " + JSON.stringify(r.controls));
+}
+
+/** The screen size a picture's file name says (<name>-desktop.png / -tablet / -mobile / -phone), else "". */
+function viewOfFile(file: string): string {
+  const m = /-(desktop|tablet|mobile|phone)\\.png$/i.exec(file);
+  return m ? (m[1].toLowerCase() === "mobile" ? "phone" : m[1].toLowerCase()) : "";
+}
+
+/** A settled picture: settle(), the layout probes, then the screenshot with animations and the caret off. Use it for EVERY picture. */
 export async function shot(page: Page, file: string, options: Record<string, unknown> = {}): Promise<void> {
   await settle(page);
+  const view = viewOfFile(file);
+  if (view) await probe(page, view).catch(() => {});
   await page.screenshot({ path: file, fullPage: true, animations: "disabled", caret: "hide", ...options });
 }
 `;
@@ -161,15 +203,16 @@ export function screenshotsLine(s: Screenshots | undefined): string {
 }
 
 /** One picture of a page, for the design check (W5 step 10): which page, which screen size, where it is on disk. */
-export interface ShotFile { page: string; route: string; state: string; view: "desktop" | "mobile"; file: string }
+export interface ShotFile { page: string; route: string; state: string; view: ViewName; file: string }
 
-/** The pictures that exist on disk, desktop first (the design check compares them with the Figma frames). */
+/** The pictures that exist on disk, widest first (the design check compares them with the Figma frames). The old "mobile" picture is the phone view. */
 export function shotFiles(s: Screenshots | undefined): ShotFile[] {
   if (!s?.taken) return [];
   const out: ShotFile[] = [];
-  for (const view of ["desktop", "mobile"] as const) {
+  for (const key of ["desktop", "tablet", "mobile"] as const) {
+    const view = viewOf(key)!;
     for (const p of s.pages) {
-      const f = p[view];
+      const f = p[key];
       if (f && fs.existsSync(f)) out.push({ page: p.name, route: p.route, state: p.state, view, file: f });
     }
   }
@@ -351,12 +394,13 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
     if (allBad) { for (const f of pngs) rejected.add(f); pages.splice(0); }
     for (const f of pngs) {
       if (rejected.has(f)) continue;
-      if (pages.some((p) => p.desktop?.endsWith(f) || p.mobile?.endsWith(f))) continue;
-      const m = /^(.+)-(desktop|mobile)\.png$/.exec(f);
+      if (pages.some((p) => p.desktop?.endsWith(f) || p.tablet?.endsWith(f) || p.mobile?.endsWith(f))) continue;
+      const m = /^(.+)-(desktop|tablet|mobile|phone)\.png$/.exec(f);
       const name = m?.[1] ?? f.replace(/\.png$/, "");
       let page = pages.find((p) => p.name === name);
       if (!page) { page = { name, route: "", state: "" }; pages.push(page); }
-      if (m?.[2] === "mobile") page.mobile = path.join(keep, f); else page.desktop = path.join(keep, f);
+      const v = viewOf(m?.[2]);
+      if (v === "phone") page.mobile = path.join(keep, f); else if (v === "tablet") page.tablet = path.join(keep, f); else page.desktop = path.join(keep, f);
     }
     const problems: string[] = (r.data.problems ?? []).filter(Boolean);
     // a renewed sign-in that failed before a later run: its classified cause and the backend's line (21 Nov)

@@ -45,7 +45,8 @@ export interface NewItem {
 // ------------------------------------------------------------------ edges
 
 /** depends_on: from waits for to (merged/done); stacks_on: from's branch is built on to's branch; same_area: overlap; duplicates: same work. */
-export type EdgeType = "depends_on" | "stacks_on" | "same_area" | "duplicates";
+/** contract_with (1.3): a related ticket in another repository of the same product whose API contract this one must match. */
+export type EdgeType = "depends_on" | "stacks_on" | "same_area" | "duplicates" | "contract_with";
 /** A row of `edges` (PRIMARY KEY from, to, type). */
 export interface Edge { from: string; to: string; type: EdgeType; created_at: string }
 

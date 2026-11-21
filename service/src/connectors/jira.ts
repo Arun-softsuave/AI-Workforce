@@ -42,7 +42,7 @@ export function jiraConfig(): { site: string; email: string } | undefined {
   return m.site && m.email ? { site: m.site, email: m.email } : undefined;
 }
 
-export const JIRA_FIELDS = ["summary", "description", "status", "assignee", "priority", "labels", "issuetype", "updated", "created", "project", "comment", "parent"];
+export const JIRA_FIELDS = ["summary", "description", "status", "assignee", "priority", "labels", "issuetype", "updated", "created", "project", "comment", "parent", "issuelinks"];
 
 /** Map a Jira REST issue (also what Atlassian's MCP tools return) to a WorkItem. */
 export function mapJiraIssue(base: string, i: any): WorkItem {
@@ -61,6 +61,7 @@ export function mapJiraIssue(base: string, i: any): WorkItem {
     labels: i.fields?.labels ?? [],
     issueType: i.fields?.issuetype?.name,
     ...(i.fields?.parent?.key ? { parentKey: String(i.fields.parent.key), parentType: i.fields.parent.fields?.issuetype?.name } : {}),
+    ...(Array.isArray(i.fields?.issuelinks) && i.fields.issuelinks.length ? { links: i.fields.issuelinks.map((l: any) => l?.outwardIssue?.key ?? l?.inwardIssue?.key).filter(Boolean).map(String) } : {}),
     url: `${base}/browse/${i.key}`,
     updated: i.fields?.updated,
     created: i.fields?.created,

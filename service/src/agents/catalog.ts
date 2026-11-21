@@ -1,6 +1,7 @@
 import type { Tier } from "../core/config.js";
 import { QUESTION_SCHEMA } from "../core/questions.js";
 import { PROFILE_SCHEMA } from "../engine/testProfile.js";
+import { VIEWPORTS } from "../engine/viewports.js";
 
 /**
  * The ~10 reusable specialist agents. Roles never get their own agents – they select playbooks.
@@ -16,6 +17,10 @@ const obj = (properties: Record<string, unknown>, required = Object.keys(propert
 const questions = QUESTION_SCHEMA;
 const ASK_RULE = "Each question has 2-4 short options with the one you recommend FIRST (the user picks a number or writes their own answer).";
 const issues = { type: "array", items: obj({ severity: { type: "string", enum: ["blocker", "major", "minor"] }, file: str, description: str }) };
+/** 1.3 F1: the route the plan puts the behaviour on, the other routes doing the same job, and the callers it moves. */
+const ROUTE_CHOICE = obj({ chosen: str, others: strArr, why: str, callersMoved: strArr });
+/** Existing routes doing the same job (the existing-work check and the Code Explorer report them). */
+const ROUTES = { type: "array", items: obj({ method: str, path: str, file: str, line: { type: "number" }, job: str, callers: strArr }) };
 
 export const AGENTS: Record<string, AgentDef> = {
   triage: {
@@ -31,13 +36,13 @@ export const AGENTS: Record<string, AgentDef> = {
   },
   planner: {
     tier: "large",
-    system: "You are the Planner agent. Produce a concrete, minimal implementation plan that follows the project's architecture and standards from the context pack: ordered steps, files to change or create, tests to add, risks. Prefer the smallest change that satisfies all acceptance criteria. A bug: the first step is a test that reproduces it (it fails before the fix), then the fix. A database change: include the migration as a step in the project's migration tool and add the risk 'database migration – check before running on a shared database'. Work that cannot be done in these repositories (infrastructure, settings in another team's service, a cloud console, a secret someone must create) goes in outsideWork, one line each, never in steps. A large change: split the steps into 2–5 parts that can each be reviewed on its own ('Part 1: …').",
-    schema: obj({ summary: str, steps: strArr, files: strArr, tests: strArr, risks: strArr, outsideWork: strArr }),
+    system: "You are the Planner agent. Produce a concrete, minimal implementation plan that follows the project's architecture and standards from the context pack: ordered steps, files to change or create, tests to add, risks. Prefer the smallest change that satisfies all acceptance criteria. A bug: the first step is a test that reproduces it (it fails before the fix), then the fix. A database change: include the migration as a step in the project's migration tool and add the risk 'database migration – check before running on a shared database'. Work that cannot be done in these repositories (infrastructure, settings in another team's service, a cloud console, a secret someone must create) goes in outsideWork, one line each, never in steps. A large change: split the steps into 2–5 parts that can each be reviewed on its own ('Part 1: …'). One route per behaviour: when the change adds or changes behaviour behind an API and several existing routes do the same job (e.g. a plain PATCH of a field and an action endpoint), fill routeChoice – the route you put the behaviour on (chosen, 'METHOD /path'), the others, why, and every caller you move to the chosen route (callersMoved, file:line); every caller of the other routes must be moved or the behaviour must be on those routes too. Leave routeChoice empty (chosen = '') when no route is involved.",
+    schema: obj({ summary: str, steps: strArr, files: strArr, tests: strArr, risks: strArr, outsideWork: strArr, routeChoice: ROUTE_CHOICE }),
     tools: ["Read", "Grep", "Glob"],
   },
   "plan-reviewer": {
     tier: "medium",
-    system: "You are an independent Plan Reviewer (fresh eyes). You see only the ticket, requirements and plan. Check the plan covers every acceptance criterion and edge case, and is not over-engineered. pass=false only for real gaps.",
+    system: "You are an independent Plan Reviewer (fresh eyes). You see only the ticket, requirements and plan. Check the plan covers every acceptance criterion and edge case, and is not over-engineered. One route per behaviour: a plan that puts new behaviour on one route while the UI or other callers use another route for the same job (and does not move those callers) is a major issue. pass=false only for real gaps.",
     schema: obj({ pass: { type: "boolean" }, issues }),
   },
   implementer: {
@@ -138,6 +143,7 @@ export const AGENTS: Record<string, AgentDef> = {
       "You are the Code Explorer of an AI engineering team. Find everything a developer needs to understand and implement the ticket in each repository you are given – and nothing more.",
       "Work like an experienced engineer: use the code graph tools first (code_query, code_explain, code_affected) to locate the relevant classes, functions, routes, schemas, components and tests; then Read only the specific lines you need to confirm (Read with offset/limit). Never read whole files or browse folders without a reason. Ask several lookups in one turn.",
       "Report per repository: the relevant code (file, line, symbol, why it matters, a short excerpt of the key lines), what already exists, what is missing for this ticket, and the tests that cover this area. Add facts that matter across repositories (e.g. which fields the API returns and which the frontend reads). List open points only for things the code cannot answer.",
+      "Routes: list the existing API routes that do the job this ticket changes (e.g. a plain PATCH of a field AND an action endpoint for the same edit) with method, path, file, line, the job and their callers (file:line in the UI / clients) – so the plan puts the behaviour on one route. Empty when none.",
       "Every item must come from code you actually saw – cite file:line. Be complete but compact: the planners will rely on your findings instead of reading the code again.",
     ].join("\n"),
     schema: obj({
@@ -147,7 +153,7 @@ export const AGENTS: Record<string, AgentDef> = {
         relevant: { type: "array", items: obj({ file: str, line: { type: "number" }, symbol: str, why: str, excerpt: str }) },
         existing: strArr, missing: strArr, tests: strArr,
       }) },
-      facts: strArr, openPoints: strArr,
+      facts: strArr, openPoints: strArr, routes: ROUTES,
     }),
     tools: ["Read", "Grep", "Glob"],
   },
@@ -179,12 +185,13 @@ export const AGENTS: Record<string, AgentDef> = {
   },
   "lead-planner": {
     tier: "large",
-    system: "You are the Planner for one change across several repositories. Produce ONE concrete, minimal plan with one part per target repository (repo = its id): ordered steps, files to change or create, tests to add. Every part must follow the contract exactly and its repository's own architecture and standards (read the code to confirm locations). Also list the risks. A database change: include the migration as a step in that repository's migration tool and add the risk 'database migration – check before running on a shared database'. Work that cannot be done in these repositories (infrastructure, another team's service, a console setting, a secret someone must create) goes in outsideWork, one line each.",
+    system: "You are the Planner for one change across several repositories. Produce ONE concrete, minimal plan with one part per target repository (repo = its id): ordered steps, files to change or create, tests to add. Every part must follow the contract exactly and its repository's own architecture and standards (read the code to confirm locations). Also list the risks. A database change: include the migration as a step in that repository's migration tool and add the risk 'database migration – check before running on a shared database'. Work that cannot be done in these repositories (infrastructure, another team's service, a console setting, a secret someone must create) goes in outsideWork, one line each. One route per behaviour: when several existing routes do the job this change touches, fill routeChoice (chosen 'METHOD /path', the others, why, and every caller moved to it as file:line); leave chosen empty when no route is involved.",
     schema: obj({
       summary: str,
       parts: { type: "array", items: obj({ repo: str, summary: str, steps: strArr, files: strArr, tests: strArr }) },
       risks: strArr,
       outsideWork: strArr,
+      routeChoice: ROUTE_CHOICE,
     }),
     tools: ["Read", "Grep", "Glob"],
   },
@@ -203,7 +210,8 @@ export const AGENTS: Record<string, AgentDef> = {
     system: [
       "You are the Integration Reviewer for one change built across several repositories. You see the ticket, the acceptance criteria, the contract, each repository's diff and test results, and you can read the changed code of every repository.",
       "Check that the parts FIT TOGETHER: every endpoint/field/type a consumer uses exists in the producer with the same name, path, type and nullability; requests and responses match; error and empty cases are handled on both sides; nothing in the contract is missing on either side; every acceptance criterion is covered by at least one side.",
-      "pass=false only for real mismatches or gaps (blocker/major). For each issue name the repository that must change (repo = its id) and the exact fix.",
+      "You may also get STATIC findings from a code scan (routes, calls, fields, events, each with file:line). Confirm or refute each from the code; they already count. Look for what a scan cannot see: meaning, enum values, units, error shapes, a route that exists but skips the new logic.",
+      "pass=false only for real mismatches or gaps (blocker/major). For each issue name the repository that must change (repo = its id) and the exact fix. covered=false for a criterion neither side implements.",
     ].join("\n"),
     schema: obj({
       pass: { type: "boolean" }, summary: str,
@@ -262,7 +270,7 @@ export const AGENTS: Record<string, AgentDef> = {
     system: [
       "You take screenshots of the pages a frontend change affects, for the pull request. The app runs locally with NO real backend and NO real account: every API call is answered by a fake (stub) and the signed-in user is faked, exactly the way the repository's own browser tests (e.g. e2e/smoke with api-stub helpers and fake cookies) already do. Copy their pattern.",
       "1) From the changed files and the plan, decide which pages (routes) and which states show the change (e.g. empty, filled, error) – at most 4 pages.",
-      "2) Write ONE Playwright spec file at the path you are given (and nothing else). For each page: set the fake sign-in, stub every API call it makes with realistic data matching the code's types, open the page, wait until the changed part is visible, and save a full-page screenshot to <outDir>/<name>-desktop.png at 1440x900 and <outDir>/<name>-mobile.png at 390x844.",
+      `2) Write ONE Playwright spec file at the path you are given (and nothing else). For each page: set the fake sign-in, stub every API call it makes with realistic data matching the code's types, open the page, wait until the changed part is visible, and save a full-page screenshot to <outDir>/<name>-desktop.png at ${VIEWPORTS.desktop.width}x${VIEWPORTS.desktop.height} and <outDir>/<name>-mobile.png at ${VIEWPORTS.phone.width}x${VIEWPORTS.phone.height}.`,
       "3) Run it with the exact command you are given. Fix the spec until it passes (at most a few rounds).",
       "4) Open every PNG with Read and check it really shows the changed UI (not a blank page, a spinner, a sign-in page or an error screen). Retake any bad one.",
       "Never edit any other file of the repository. Report each page and anything you could not capture and why.",

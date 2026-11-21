@@ -12,7 +12,7 @@ import {
   type AddEdge, type RemoveEdge, type EdgesOf, type OpenDependencies, type AreaConflicts, type MergeOrder,
 } from "./types.js";
 
-export const EDGE_TYPES: readonly EdgeType[] = ["depends_on", "stacks_on", "same_area", "duplicates"];
+export const EDGE_TYPES: readonly EdgeType[] = ["depends_on", "stacks_on", "same_area", "duplicates", "contract_with"];
 /** States in which an item no longer holds an area claim. */
 const INACTIVE: State[] = ["DONE", "CANCELLED", "FAILED", "MERGED"];
 /** States in which a dependency counts as finished. */

@@ -1028,6 +1028,21 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
   }
 }
 
+/**
+ * 1.3 F1: let the implementer fix a list of findings in this item's folder (like the review fixes), commit what it
+ * changed, and make the checks and tests pass again (greenOrFix). Returns whether code changed and whether it is green.
+ */
+export async function fixFindings(ctx: StepCtx, wt: string, heading: string, findings: string[], commitSummary: string): Promise<{ changed: boolean; green: boolean; failure?: string }> {
+  const before = G.headSha(wt);
+  await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## ${heading} (keep the change minimal)\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
+    { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCommandOf(ctx), extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true });
+  if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) commitWithConvention(ctx, wt, commitSummary);
+  const changed = G.headSha(wt) !== before;
+  if (!changed) return { changed, green: true };
+  const g = await greenOrFix(ctx, wt, `After the ${commitSummary}`);
+  return g.ok || g.needsPerson ? { changed, green: true } : { changed, green: false, failure: failureSummary(g.failure) };
+}
+
 /** `git diff --stat` of what changed since a commit (short), or "" when nothing / unknown. */
 function diffStatSince(wt: string, since: string | undefined): string {
   if (!since) return "";
@@ -1441,7 +1456,7 @@ function answerPart(part: Task, questions: string[], answer: string, by: string)
 }
 
 /** Send a part back to implementing with extra instructions (integration fixes, contract changes, PR feedback). */
-function reworkPart(part: Task, instruction: string, from = "implement_test"): void {
+export function reworkPart(part: Task, instruction: string, from = "implement_test"): void {
   const at = Math.max(0, stepIndex(getPlaybook(part.playbook ?? "dev-part"), from));
   mergeData(part.id, { feedback: [...(part.data.feedback ?? []), instruction] });
   updateTask(part.id, { step_index: at, run_no: part.run_no + 1 });
@@ -1452,7 +1467,7 @@ function reworkPart(part: Task, instruction: string, from = "implement_test"): v
  * The lead looks after its parts: answers their questions (or asks the user), forwards the user's answer,
  * stops on a failed / paused part, and continues once every part is ready.
  */
-async function superviseParts(ctx: StepCtx): Promise<StepResult> {
+export async function superviseParts(ctx: StepCtx): Promise<StepResult> {
   const lead = getTask(ctx.task.id)!;
   // the user answered a question a part had asked → pass it on
   const pq = lead.data.partQuestion;
@@ -1612,7 +1627,7 @@ export const STEPS: Record<string, StepFn> = {
     const assumptions = ctx.task.data.assumptions?.length ? `\n\n## Unanswered questions – choose a sensible assumption for each and list it under risks\n${ctx.task.data.assumptions.map((q: string) => `- ${q}`).join("\n")}` : "";
     const areaRules = scopePrompt(scopeRules(ctx.task.id));
     // 21 Nov (C1): existing pieces to reuse (the context pack carries them too when it was built after the check)
-    const reuse = (ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task);
+    const reuse = `${(ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task)}${(await import("./steps/existingWork.js")).routesBlock(ctx.task)}`;
     const r = await ctx.agent("planner",
       `${areaRules ? `${areaRules}\n\n` : ""}${ticketBlock(ctx.task)}\n\n## Requirements\n${json(ctx.task.data.requirements ?? {})}${ctx.task.data.findings ? `\n\n## Code Explorer findings (files, symbols and lines to build on)\n${findingsText(ctx.task.data.findings)}` : ""}\n\n## Project context\n${ctx.task.data.contextPack ?? ""}${reuse}${feedbackBlock(ctx.task)}${prior}${assumptions}\n\n${scopeNoteBlock(ctx.task)}${ctx.task.data.planIssues?.length ? `\n\n${designDocFor(ctx.task, "plan")}` : ""}\n\nPlan from the findings; read files only to confirm a location they leave open. Do not modify anything.`,
       { cwd: ctx.task.worktree ?? ctx.project.local.path, tools: ["Read", "Grep", "Glob"], maxTurns: 40, tier: ctx.params.tier });
@@ -1631,9 +1646,13 @@ export const STEPS: Record<string, StepFn> = {
     // the reviewer reads the design document (the source of truth) when there is one, else the JSON the steps saved
     const review = async () => {
       const doc = designDocFor(ctx.task, "plan_review");
-      return (await ctx.agent("plan-reviewer", doc
+      const out = (await ctx.agent("plan-reviewer", doc
         ? `${ticketBlock(ctx.task)}\n\n${doc}`
         : `${ticketBlock(ctx.task)}\n\n## Requirements\n${json(ctx.task.data.requirements ?? {})}${ctx.task.data.contract ? `\n\n## Contract between the repositories (check every part follows it)\n${contractText(ctx.task.data.contract)}` : ""}\n\n## Plan\n${json(ctx.task.data.plan)}`)).data;
+      // 1.3 F1: one route per behaviour – checked by code against the existing routes the explorer / existing-work check found
+      const E = await import("./steps/existingWork.js");
+      const routeIssues = (await import("./steps/crossContract.js")).routeChoiceIssues(getTask(ctx.task.id)?.data.plan ?? ctx.task.data.plan, [...E.cleanRoutes(ctx.task.data.existingWork?.routes), ...E.findingsRoutes(ctx.task.data.findings)]);
+      return routeIssues.length ? { ...out, pass: false, issues: [...(out?.issues ?? []), ...routeIssues] } : out;
     };
     let r = await review();
     if (!r.pass) {
@@ -2338,7 +2357,7 @@ export const STEPS: Record<string, StepFn> = {
       ctx.task.data.contract ? `## Contract (every part must follow it)\n${contractText(ctx.task.data.contract)}` : "",
       `## Code Explorer findings (files, symbols and lines to build on)\n${findingsText(ctx.task.data.findings)}`,
       `## Repositories\n${f.list}\nTargets in build order: ${targets.join(", ")}`,
-      `## Project context\n${truncate(ctx.task.data.contextPack ?? "", 6_000)}${(ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task)}${feedbackBlock(ctx.task)}${prior}${assumptions}`,
+      `## Project context\n${truncate(ctx.task.data.contextPack ?? "", 6_000)}${(ctx.task.data.contextPack ?? "").includes("## Reuse or extend") ? "" : (await import("./steps/existingWork.js")).reuseBlock(ctx.task)}${(await import("./steps/existingWork.js")).routesBlock(ctx.task)}${feedbackBlock(ctx.task)}${prior}${assumptions}`,
       "Plan from the findings (exact files and symbols). Read code only to confirm a location they leave open. Do not modify anything.",
     ].filter(Boolean).join("\n\n"), { cwd: f.cwd, dirs: f.dirs, tools: ["Read", "Grep", "Glob"], maxTurns: 40 });
     const parts = targets.map((repo) => {
@@ -2347,7 +2366,7 @@ export const STEPS: Record<string, StepFn> = {
     });
     const tag = (repo: string, xs: string[]) => targets.length > 1 ? xs.map((x) => `[${repo}] ${x}`) : xs;
     ctx.save({
-      plan: { summary: r.data.summary, parts, risks: r.data.risks ?? [], outsideWork: r.data.outsideWork ?? [], steps: parts.flatMap((p) => tag(p.repo, p.steps)), files: parts.flatMap((p) => tag(p.repo, p.files)), tests: parts.flatMap((p) => tag(p.repo, p.tests)) },
+      plan: { summary: r.data.summary, parts, risks: r.data.risks ?? [], outsideWork: r.data.outsideWork ?? [], ...(r.data.routeChoice?.chosen ? { routeChoice: r.data.routeChoice } : {}), steps: parts.flatMap((p) => tag(p.repo, p.steps)), files: parts.flatMap((p) => tag(p.repo, p.files)), tests: parts.flatMap((p) => tag(p.repo, p.tests)) },
       planAt: new Date().toISOString(),
     });
     // the recorded-results checks each repository's planned files can change (20 Nov)
@@ -2407,17 +2426,25 @@ export const STEPS: Record<string, StepFn> = {
       const tests = p.data.testsUnavailable ? `NOT RUN on this computer (${p.data.testsUnavailable.reason}) – check this side extra carefully` : p.data.tests?.ran ? (p.data.tests.passed ? "passed" : "FAILING") : "no test command";
       return `### ${p.project_id} (branch ${p.branch}) – tests: ${tests}\n${untrusted(`diff:${p.project_id}`, truncate(G.diffAgainst(p.worktree!, p.data.baseSha), 30_000))}`;
     }).join("\n\n");
+    // 1.3 F1: the static code scan first – its blockers count without the model; the reviewer gets every finding as evidence
+    const CS = await import("./steps/crossContract.js");
+    const stat = CS.staticAcross(parts.map((p) => ({ dir: p.worktree!, label: p.project_id, baseSha: p.data.baseSha, projectId: p.project_id })), Object.fromEntries(((ctx.task.data.plan?.parts ?? []) as any[]).map((x) => [x.repo, x])));
     const r = await ctx.agent("integration-reviewer", [
       ticketBlock(ctx.task),
       designDocFor(ctx.task, "integration_check"),
       `## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}`,
       ctx.task.data.contract ? `## Contract\n${contractText(ctx.task.data.contract)}` : "",
       `## Repositories (current directory = ${parts[0].project_id}; additional folders: ${parts.slice(1).map((p) => `${p.project_id} = ${p.worktree}`).join(", ")})`,
+      stat.issues.length ? `## Static findings from a code scan (they already count – confirm or refute each, then look for what a scan cannot see)\n${CS.staticLines(stat.issues).join("\n")}` : "",
       `## The changes\n${changes}`,
       "Read the changed code where needed. Do not modify anything.",
     ].filter(Boolean).join("\n\n"), { cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 30 });
     const ids = parts.map((p) => p.project_id);
-    const blocking = (r.data.issues ?? []).filter((x: any) => x.severity !== "minor");
+    // blocking: the reviewer's real issues, the scan's blockers, and every criterion the reviewer found covered by neither side
+    const uncovered = (r.data.criteria ?? []).filter((c: any) => c && c.covered === false && String(c.criterion ?? "").trim())
+      .map((c: any) => ({ repo: "", severity: "major", description: `Acceptance criterion not covered by any repository: ${c.criterion}${c.where ? ` (${c.where})` : ""}`, fix: "Implement it on the side the plan names" }));
+    const blocking = [...(r.data.issues ?? []).filter((x: any) => x.severity !== "minor"), ...CS.blockingIssues(stat.issues), ...uncovered];
+    const integ = { ...r.data, issues: [...(r.data.issues ?? []), ...CS.blockingIssues(stat.issues), ...uncovered], static: stat.issues };
     const failingTests = parts.filter((p) => p.data.tests?.ran && !p.data.tests.passed);
     const rounds = ctx.task.data.integrationRounds ?? 0;
     // 21 Nov (lessons): each concrete mismatch is remembered in the repositories' Brain; passing after a fix round proves them
@@ -2425,11 +2452,11 @@ export const STEPS: Record<string, StepFn> = {
     if (blocking.length) { try { lessonsFromIntegration(ids, blocking, lessonRef); } catch { /* a lesson never breaks the step */ } }
     if (!blocking.length && !failingTests.length) {
       if (rounds > 0) { try { for (const id of ids) verifyLessons(id, { source: lessonRef, kinds: ["integration"] }); } catch { /* best effort */ } }
-      ctx.save({ integration: { ...r.data, pass: true, rounds } });
+      ctx.save({ integration: { ...integ, pass: true, rounds } });
       return { status: "ok", note: "the repositories fit together" };
     }
     if (rounds >= 2) {
-      ctx.save({ integration: { ...r.data, pass: false, rounds } });
+      ctx.save({ integration: { ...integ, pass: false, rounds } });
       return { status: "ok", note: `${blocking.length} integration issues remain – shown at the PR approval` };
     }
     let sent = 0;
@@ -2442,7 +2469,7 @@ export const STEPS: Record<string, StepFn> = {
       reworkPart(p, `Integration check with ${ids.filter((x) => x !== p.project_id).join(", ")} found problems in this repository:\n${lines.join("\n")}`);
       sent++;
     }
-    ctx.save({ integrationRounds: rounds + 1, integration: { ...r.data, pass: false, rounds: rounds + 1 } });
+    ctx.save({ integrationRounds: rounds + 1, integration: { ...integ, pass: false, rounds: rounds + 1 } });
     return { status: "wait", state: "WAITING_PARTS", note: `sent fixes to ${sent} part(s), round ${rounds + 1}` };
   },
 

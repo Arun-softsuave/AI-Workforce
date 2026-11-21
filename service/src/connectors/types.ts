@@ -17,6 +17,8 @@ export interface WorkItem {
   /** The parent (an epic in team-managed projects) and its type. */
   parentKey?: string;
   parentType?: string;
+  /** Keys of linked issues (Jira issue links: blocks, relates to…) – 1.3: related tickets across repositories. */
+  links?: string[];
   updated: string;
   created?: string;
   comments?: { author: string; body: string; created: string }[];

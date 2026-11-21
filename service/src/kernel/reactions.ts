@@ -9,6 +9,7 @@
  */
 import { effective } from "../policy/directives.js";
 import { db } from "../core/db.js";
+import { wakeWaitersOf } from "../engine/wake.js";
 import type { Settings } from "../core/config.js";
 import type { State } from "../engine/tasks.js";
 import type { Item, Job, JobType, KernelEvent, Reaction, ReactionFor, RouteEvents } from "./types.js";
@@ -243,6 +244,8 @@ export const routeEvents: RouteEvents & ((settings: Settings, deps?: RouteDeps) 
   const tell = d.tell ?? (deps ? undefined : defaultTell);
   let n = 0;
   for (const ev of d.pendingEvents()) {
+    // 1.3 F1: new commits on an item's branch wake the items waiting on it (e.g. a related ticket's contract check)
+    if (!deps && ev.type === "new_commits" && ev.item_id) wakeWaitersOf(ev.item_id);
     let item = ev.item_id ? d.getItem(ev.item_id) : undefined;
     // the PR is still open, but the old engine ended the ticket at DONE when the PR was raised: look after it again
     if (item && item.state === "DONE" && (OPEN_PR_EVENTS.has(ev.type) || PR_END_EVENTS.has(ev.type)) && ev.payload?.ours !== false && d.reopenForOpenPr) {

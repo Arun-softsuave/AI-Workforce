@@ -12,6 +12,7 @@ steps:
   - implement_test
   - reviews: { reviewers: [combined] }
   - design_check         # C6: frontend with Figma frames only – screenshots vs the frame, at most 2 fix rounds; skipped (no tokens) otherwise
+  - cross_contract_check # 1.3: related tickets in the paired repositories (same product) – the code scan + the integration reviewer; our side is fixed here, theirs gets a request; waits for their code to move
   - prepublish
   - report
   - request_approval: { action: create_pr }

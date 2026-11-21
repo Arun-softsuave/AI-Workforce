@@ -363,7 +363,20 @@ export async function prd(args: { query: string }, ctx: BrokerCtx, deps: BrokerD
   return result(source, version, wrapUntrusted(d.distilled ? `${source} (condensed)` : source, truncate(d.text, RETURN_CHARS), Infinity), !!hit, { distilled: d.distilled });
 }
 
-/** The contract between repositories: the newest version in `contracts`, else the lead item's plan data. */
+/** The newest static-scan snapshot of each repository of this project's product (the `contracts` table, contractScan.ts). */
+async function observedContract(projectId: string | undefined): Promise<string> {
+  if (!projectId) return "";
+  try {
+    const { loadProjects } = await import("../core/config.js");
+    const { loadSnapshot, snapshotText } = await import("../engine/contractScan.js");
+    const all = loadProjects();
+    const me = all.find((p) => p.id === projectId);
+    const ids = me?.group ? all.filter((p) => p.group === me.group).map((p) => p.id) : [projectId];
+    return ids.map((id) => { const s = loadSnapshot(id); return s ? `### ${id} @ ${String(s.sha).slice(0, 7)}\n${snapshotText(s, 2500)}` : ""; }).filter(Boolean).join("\n\n");
+  } catch { return ""; }
+}
+
+/** The contract between repositories: the newest version in `contracts`, else the lead item's plan data; plus the scanned code. */
 export async function contract(_args: unknown, ctx: BrokerCtx): Promise<BrokerResult> {
   const it = itemRow(ctx.itemId);
   if (!it) return fail("contract", "No item for this run.");
@@ -371,15 +384,18 @@ export async function contract(_args: unknown, ctx: BrokerCtx): Promise<BrokerRe
   const row = db().prepare("SELECT version, items, reason, created_at FROM contracts WHERE root_id IN (?, ?) ORDER BY version DESC LIMIT 1").get(root, it.id) as any;
   let c: any = row ? { version: row.version, ...safeJson<any>(row.items, {}) } : it.data?.contract;
   if (!c && it.parent_id) c = itemRow(it.parent_id)?.data?.contract;
-  if (!c) return fail("contract", "There is no contract for this work (single repository).");
-  const items = Array.isArray(c) ? c : c.items ?? [];
+  // 1.3 F0: what the code really declares and calls (the static scan's snapshots, newest per repository of the product)
+  const observed = await observedContract(it.project_id);
+  if (!c && !observed) return fail("contract", "There is no contract for this work (single repository).");
+  const items = !c ? [] : Array.isArray(c) ? c : c.items ?? [];
   const text = [
-    c.summary ? `Summary: ${c.summary}` : "",
+    c?.summary ? `Summary: ${c.summary}` : "",
     ...items.map((x: any) => `- ${x.kind ?? "item"} ${x.name ?? ""}${x.producer ? ` (${x.producer} → ${x.consumer ?? "?"})` : ""}: ${x.details ?? ""}`),
-    ...(c.errors ?? []).map((e: string) => `- error: ${e}`),
-    ...(c.changes ?? []).map((ch: any) => `- change from ${ch.from}: ${ch.change}`),
+    ...(c?.errors ?? []).map((e: string) => `- error: ${e}`),
+    ...(c?.changes ?? []).map((ch: any) => `- change from ${ch.from}: ${ch.change}`),
+    observed ? `Observed in the code (static scan, newest per repository):\n${observed}` : "",
   ].filter(Boolean).join("\n");
-  const version = String(c.version ?? sha256(text).slice(0, 12));
+  const version = String(c?.version ?? sha256(text).slice(0, 12));
   return result(`contract:${root}`, version, truncate(text, RETURN_CHARS), false);
 }
 

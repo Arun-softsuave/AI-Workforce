@@ -64,7 +64,7 @@ function recordEvent(e: GateEvent, projectId: string): boolean {
   return r.changes > 0;
 }
 
-const ticketData = (i: WorkItem) => ({ key: i.key, id: i.id, title: i.title, description: i.description, url: i.url, status: i.status, priority: i.priority, labels: i.labels, comments: i.comments ?? [], ...(i.parentKey ? { parentKey: i.parentKey, parentType: i.parentType } : {}) });
+const ticketData = (i: WorkItem) => ({ key: i.key, id: i.id, title: i.title, description: i.description, url: i.url, status: i.status, priority: i.priority, labels: i.labels, comments: i.comments ?? [], ...(i.parentKey ? { parentKey: i.parentKey, parentType: i.parentType } : {}), ...(i.links?.length ? { links: i.links } : {}) });
 const priorityOf = (i: WorkItem) => PRIORITY_RANK[i.priority ?? "Medium"] ?? 3;
 
 /** Route a project's items into tasks. Returns tasks created in this pass. */

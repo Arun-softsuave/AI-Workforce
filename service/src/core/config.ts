@@ -112,7 +112,9 @@ export interface ProjectConfig {
   figma?: { fileKeys?: string[] };
   notion?: { pageIds?: string[] };
   /** PR screenshots of a frontend (on by default when the repository has a web app and Playwright). */
-  screenshots?: { enabled?: boolean; buildCommand?: string; startCommand?: string; port?: number };
+  screenshots?: { enabled?: boolean; buildCommand?: string; startCommand?: string; port?: number;
+    /** 1.3: per-project screen sizes (else desktop 1440, tablet 820, phone 390 – engine/viewports.ts) */
+    viewports?: Partial<Record<"desktop" | "tablet" | "phone", { width?: number; height?: number }>> };
   /** QA engineer: a test command that works on this computer (e.g. against the test containers), when local.testCommand can't. */
   qa?: { testCommand?: string; backendStartCommand?: string; profile?: Record<string, any> };   // profile: overrides of the detected test profile
   status?: "active" | "needs-attention" | "paused";
