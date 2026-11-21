@@ -22,13 +22,36 @@ each situation and what you can say).
    the matching Figma frame; one plan (one part per repository) with a reuse list; one plan approval.
 4. **Builds and tests** – in a separate worktree, with environments built from the branch's lockfiles; targeted tests,
    then one early run of the full CI on this computer; code, security and QA reviews; a design check against the frame.
+   **Then it checks the change like a reviewer would (1.3):** the contract against the other repositories and the
+   related tickets, a live click-through with both branches running (save, then read back), phone / tablet / desktop
+   widths, evidence for every acceptance criterion, admitted gaps, money and number handling, and the tests compared
+   with the base branch. It writes a **self-review report** – what was tested, what was NOT tested, findings with
+   evidence, the criteria table and the fixes in order – and shows it when it asks to raise the PR.
 5. **Raises the PR** – after your PR approval: one normal PR per repository, linked, merge order in each, screenshots of
    the live local app and a "Design vs app" table for frontends, a PDF report in Teams.
 6. **Keeps the PR healthy** – CI failures fixed and pushed without asking, review comments fixed (shown first),
    conflicts brought in without force-push, stacked PRs rebased when their parent moves, closed out when merged.
 7. **Learns** – each run's lessons go into the project's Handbook and are shown to the next planners and reviewers.
 
-## Key features (1.2)
+## Key features (1.3)
+
+- **Build it right** – the plugin now produces the reviewer's report itself before a PR is proposed:
+  - **Contracts across repositories and tickets** (`cross_contract_check`) – routes, fields and events compared with
+    the other repositories AND the related tickets in the paired repositories, without a model; every finding quotes
+    both sides' file:line. Our side is fixed; theirs gets a request or one question to you.
+  - **Live check with both branches** (`live_verify`) – the frontend branch against the paired backend branch on a
+    temporary database: click, type, save, then **read back** through the API. Plus a **responsive check** at phone,
+    tablet and desktop widths (clipped tables, overflow, controls that disappear).
+  - **Evidence per acceptance criterion** (`criteria_verify`) – `met` only with a passed test or live step. Gaps the
+    agents admit in their own summaries wait for **"fix gaps KAN-12"** or **"accept gaps KAN-12"** – in auto mode too.
+  - **Quality scans** – money and numbers kept as floats, edge cases and concurrency, and a **test baseline**: tests
+    that already fail on the base branch (or are flaky) are named, not blamed on the change.
+  - **Self-review report** (`self_review`) – verdict, how it was tested, **Not tested**, what works, findings with
+    evidence, the criteria table and the fixes in order; saved as `reports/<ref>-review.md`, shown at "Raise PR?",
+    added to the PR body and the knowledge page. While it is not *ready* the ticket shows **In review**, auto mode does
+    not raise a PR with blockers, and Jira is not moved to done.
+
+Still in 1.3, from 1.2:
 
 - **Auto mode** – the plugin decides plans, PRs, conflicts and fixes itself and tells you each decision with "undo
   KAN-12". Credentials, already-built tickets, budget, destructive changes, starting tickets and merging stay yours.
@@ -138,6 +161,7 @@ With the personal Teams bot as the primary channel, Teams is where you work. Wri
 | `undo KAN-42` | Take back auto mode's latest decision on that ticket |
 | `resume KAN-42` | Continue a paused ticket; after a big-conflict offer it means "go ahead and resolve it" |
 | `fix design KAN-42` / `accept design KAN-42` | After the design check: one more fix round, or go on (differences listed in the PR) |
+| `fix gaps KAN-42` / `accept gaps KAN-42` | Gaps the change admits (criteria without evidence, "only on desktop"…): fix them, or go on with them listed in the PR |
 | `accept results KAN-42@backend <check>` | Accept new recorded results (e.g. an eval baseline) – the repo's own accept command runs |
 | `screenshots KAN-42@frontend` / `skip screenshots KAN-42@frontend` | Take the PR screenshots again now / raise the PR without them |
 | `design file for web-app is <figma link>` | Set the project's Figma file |

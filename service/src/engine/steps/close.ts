@@ -18,6 +18,7 @@ import { endCiWatch } from "./ci_watch.js";
 import type { StepCtx, StepResult } from "../steps.js";
 import { prOf, refOf } from "./common.js";
 import { verifyLessons } from "../../brain/lessons.js";
+import { reviewHold } from "./selfReview.js";
 
 const FINISHED = ["MERGED", "DONE", "CANCELLED"];
 
@@ -121,7 +122,12 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     // a two-repo ticket moves once ALL its parts are merged (never on the first one)
     const lead = it.data.leadId as string | undefined;
     const openParts = lead ? (db().prepare("SELECT COUNT(*) AS n FROM tasks WHERE id<>? AND json_extract(data,'$.leadId')=? AND state NOT IN ('MERGED','DONE','CANCELLED','CLOSED')").get(it.id, lead) as any).n : 0;
-    if (moveTo && it.source === "jira" && pr && jiraKey(it) && !(it.data as any).jiraMoved && !openParts) {
+    // 1.3 F5: never moved on while the ticket's self-review still lists blockers (said once instead)
+    const hold = reviewHold(it);
+    if (moveTo && hold?.verdict === "blocked" && it.source === "jira" && pr && jiraKey(it) && !(it.data as any).jiraMoved) {
+      await notify({ kind: "info", taskId: it.id, taskRef: it.source_ref ?? undefined, dedupeKey: `jira-move-held:${it.id}`, title: `${jiraKey(it)}: not moved to "${moveTo}" in Jira`,
+        body: `The self-review before the PR listed ${hold.blockers} blocker${hold.blockers === 1 ? "" : "s"} (${hold.path}). Move it yourself when they are handled.` }).catch(() => {});
+    } else if (moveTo && it.source === "jira" && pr && jiraKey(it) && !(it.data as any).jiraMoved && !openParts) {
       try {
         const r = await clients.jira()?.moveTo?.(jiraKey(it), moveTo);
         if (r?.moved) { mergeData(it.id, { jiraMoved: r.status }); audit("service", "jira.moved", it.id, { to: r.status }); }

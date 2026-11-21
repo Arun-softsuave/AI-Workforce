@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from app import totp
+from app import records, totp
 from app.db import engine
 
 app = FastAPI(title="sample-notes API")
@@ -228,4 +228,5 @@ def stats() -> dict:
     return {**STATS, "throttle_left": THROTTLE["left"]}
 
 
+api.include_router(records.router)
 app.include_router(api)

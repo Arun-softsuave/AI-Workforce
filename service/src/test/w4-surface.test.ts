@@ -76,10 +76,16 @@ test("w4-surface: README daily use has no draft PRs and lists the new commands",
   assert.ok(daily.length > 100);
   assert.doesNotMatch(daily, /draft/i);
   for (const c of ["aiw-explain", "aiw-rules", "aiw-doctor", "aiw-bench", "aiw-adopt", "aiw-dashboard"]) assert.ok(daily.includes(c), c);
-  // 21 Nov: the docs describe 1.2 (the per-version "what's new" lives in the plugin handbook, built from the git log)
-  assert.match(readme, /## Key features \(1\.2\)/);
+  // the docs describe 1.3 (the per-version "what's new" lives in the plugin handbook, built from the git log)
+  assert.match(readme, /## Key features \(1\.3\)/);
   assert.match(read("QUICKSTART.md"), /## 5\. Readiness report/);
-  assert.match(read("ARCHITECTURE.md"), /^# AI Workforce – Architecture \(1\.2\)/);
+  assert.match(read("ARCHITECTURE.md"), /^# AI Workforce – Architecture \(1\.3\)/);
+  // 1.3: the new steps and replies are described for people (and so in the plugin handbook the Teams assistant reads)
+  for (const doc of ["README.md", "ARCHITECTURE.md"]) {
+    for (const step of ["cross_contract_check", "live_verify", "criteria_verify", "self_review"]) assert.ok(read(doc).includes(step), `${doc} names ${step}`);
+  }
+  for (const doc of ["README.md", "SITUATIONS.md", "QUICKSTART.md"]) assert.match(read(doc), /accept gaps KAN-\d+/, `${doc} names "accept gaps"`);
+  assert.match(read("SITUATIONS.md"), /Not tested/);
 });
 
 test("w4-surface: the onboarding skill covers team, preferences, ready check, environment doctor, Figma token first and dashboard", () => {
