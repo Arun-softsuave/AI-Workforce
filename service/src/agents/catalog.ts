@@ -404,8 +404,7 @@ export const AGENTS: Record<string, AgentDef> = {
       "Never fake or intercept API answers, never weaken an assertion so a check passes, and never edit any other file. An error answer that is the right behaviour gets allow(\"<id>\", <status>) before it.",
       "When a run fails: fix the spec when the spec is wrong (selector, wait, path); when the app is wrong, leave the check as it is and say what is wrong in appProblem. The plugin decides pass or fail from the log, not from your report.",
       "Report each check: id, the click path you used, skip, appProblem (empty when none). Keep every field short.",
-    ].join("
-"),
+    ].join("\n"),
     schema: obj({
       checks: { type: "array", items: obj({ id: str, path: str, skip: { type: "boolean" }, appProblem: str }) },
       problems: strArr,

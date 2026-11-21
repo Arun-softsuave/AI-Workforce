@@ -37,7 +37,7 @@ import { liveStackFor, backendOf, withBrowserLock, LIVE_INSTRUCTIONS, type Live,
 import { classifySignIn, CAUSE_TEXT } from "../cloudKeys.js";
 import { scanRepo, changedRoutes, diffHunks, pathsMatch, resourceOf, MUTATING, type Route, type HttpMethod } from "../contractScan.js";
 import type { Evidence } from "../evidence.js";
-import type { RelatedHit } from "../overlap.js";
+import { relatedAcross, type RelatedHit } from "../overlap.js";
 import type { PrTarget } from "../targets.js";
 import { machine, GB } from "../machine.js";
 import type { StepCtx, StepResult } from "../steps.js";
@@ -133,7 +133,7 @@ export async function backendPairing(task: Task, frontend: ProjectConfig, deps: 
   };
   // 2. a related ticket in the backend repository (1.3 F1)
   let hits: RelatedHit[] = [];
-  try { hits = deps.related ? await deps.related(task) : (await import("../overlap.js")).relatedAcross(task); } catch (e: any) { logger.warn("live verify: related tickets not read", { item: task.id, error: e.message }); }
+  try { hits = deps.related ? await deps.related(task) : relatedAcross(task); } catch (e: any) { logger.warn("live verify: related tickets not read", { item: task.id, error: e.message }); }
   for (const hit of hits.filter((h) => h.projectId === backend.id)) {
     if (okWt(hit.worktree) && G.isGitRepo(hit.worktree)) return { backend, sha: G.headSha(hit.worktree), how: "related", dir: hit.worktree, baseSha: hit.baseSha, note: `${hit.ref} (related ticket, its folder)` };
     const num = hit.pr?.number ?? (await ticketPrs(hit.key)).find((p) => p.project.id === backend.id)?.num;
@@ -388,7 +388,7 @@ export async function liveVerifyStep(ctx: StepCtx, deps: LiveVerifyDeps = defaul
   const S = await import("../steps.js");
   const lead = t.playbook === "dev-lead";
   if (lead) {
-    const sup = await (S as any).superviseParts(ctx);
+    const sup = await S.superviseParts(ctx);
     if (sup.status !== "ok") return sup;
   }
   const prior: LiveVerify | undefined = t.data.liveVerify;
@@ -535,7 +535,7 @@ async function after(ctx: StepCtx, t: Task, lead: boolean, fe: { task: Task; pro
   if (rounds < MAX_LIVE_ROUNDS) {
     ctx.save({ liveVerifyRounds: rounds + 1 });
     const lines = failing.map((c) => `${c.criterion}${c.path ? ` (click path: ${c.path})` : ""}: ${c.detail}${c.net.length ? ` [requests: ${c.net.slice(0, 6).map((n) => `${n.method} ${n.url} ${n.status}`).join(", ")}]` : ""}`);
-    const S = await import("../steps.js") as any;
+    const S = await import("../steps.js");
     if (lead) {
       const backendSide = failing.some((c) => /read-back|answered 5|\b5\d\d\b|backend change is on|matches no route/.test(c.detail));
       let sent = 0;
