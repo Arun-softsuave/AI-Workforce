@@ -47,15 +47,20 @@ export const isBuildJob = (j: Pick<Job, "type">): boolean => BUILD_JOB_TYPES.inc
  * builds after the plan is approved, and while it publishes (screenshots). Reading, planning, questions, the final-check
  * hand-off, approvals and the report use the model, not this computer.
  */
-const CLAUDE_LIGHT_STEPS = new Set(["claude_setup", "claude_handback", "integration_check", "request_approval", "ticket_report", "record_memory"]);
+/**
+ * Claude-led tickets run like separate Claude Code terminals (21 Nov): each has its own folders, so they don't wait
+ * for each other. The lead session (reading, planning, building, reviewing) and its folder setup are never held by
+ * the memory rule, area locks or the repo limit – only a slot. What stays heavy is the final full test suite before the
+ * PR (claude-part-finish: prepublish) and publishing (screenshots): two full suites on one test database would clash.
+ */
+const CLAUDE_LEAD_HEAVY_STEPS = new Set(["publish_parts"]);
 export function thinkingOnly(it: SchedItem | undefined): boolean {
   const r = it as any;
+  if (r?.playbook === "claude-part-ws") return true;
   if (r?.playbook !== "dev-claude" || typeof r.step_index !== "number") return false;
   try {
     const step = getPlaybook("dev-claude").steps[r.step_index]?.name;
-    if (!step) return false;
-    if (CLAUDE_LIGHT_STEPS.has(step)) return true;
-    return step === "claude_lead" && r.data?.lead?.phase !== "build";
+    return !!step && !CLAUDE_LEAD_HEAVY_STEPS.has(step);
   } catch { return false; }
 }
 /** A build job that really builds right now (see thinkingOnly). */

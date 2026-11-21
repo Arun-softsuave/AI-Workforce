@@ -43,17 +43,18 @@ test("abortLead is a no-op when no session runs", () => {
   assert.equal(abortLead("nothing-running"), false);
 });
 
-test("low-memory rule (bug #10): a Claude-led ticket is light while it reads, plans or waits", async () => {
+test("Claude-led tickets run like separate terminals: only the final suite and publishing are heavy", async () => {
   const { thinkingOnly } = await import("../kernel/scheduler.js");
   const pb = getPlaybook(CLAUDE_PLAYBOOK);
   const at = (name: string) => stepIndex(pb, name);
   const item = (step: string, phase?: string) => ({ id: "x", project_id: "p", state: "RUNNING", priority: "medium", due: null, areas: [], playbook: CLAUDE_PLAYBOOK, step_index: at(step), data: { lead: phase ? { phase } : undefined } }) as any;
   assert.equal(thinkingOnly(item("claude_setup")), true);
   assert.equal(thinkingOnly(item("claude_lead")), true, "understanding / planning");
-  assert.equal(thinkingOnly(item("claude_lead", "plan")), true);
-  assert.equal(thinkingOnly(item("claude_lead", "build")), false, "building after the plan approval is heavy");
-  assert.equal(thinkingOnly(item("publish_parts")), false, "publishing takes screenshots");
+  assert.equal(thinkingOnly(item("claude_lead", "build")), true, "the lead session builds in its own folders, like a terminal");
   assert.equal(thinkingOnly(item("request_approval")), true);
+  assert.equal(thinkingOnly(item("publish_parts")), false, "publishing takes screenshots");
+  assert.equal(thinkingOnly({ id: "p", project_id: "p", state: "QUEUED", priority: "medium", due: null, areas: [], playbook: "claude-part-ws", step_index: 0 } as any), true, "folder setup never waits");
+  assert.equal(thinkingOnly({ id: "p", project_id: "p", state: "QUEUED", priority: "medium", due: null, areas: [], playbook: "claude-part-finish", step_index: 0 } as any), false, "the final full test suite keeps the repo limit");
   assert.equal(thinkingOnly({ ...item("claude_lead"), playbook: "dev-lead" }), false, "the fixed pipeline keeps today's rule");
 });
 
