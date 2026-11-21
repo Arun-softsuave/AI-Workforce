@@ -42,6 +42,9 @@ export interface AskCtx {
   scope?: DecisionScope;
   /** options to offer if it reaches you, recommended first */
   options?: string[];
+  /** F4: a product question's impact – "high" changes the API shape, stored data or what the user sees (auto mode asks);
+   *  "low" takes the recommended option in auto mode, recorded as an assumption */
+  impact?: "high" | "low";
 }
 
 export interface AskDeps { runner?: Runner }
@@ -260,10 +263,10 @@ export async function ask(question: string, ctx: AskCtx = {}, deps: AskDeps = {}
   // 21 Nov (Phase D): auto mode answers like no_questions, EXCEPT a product decision with low confidence (the entries
   // carry kind + confidence, no impact – so "product and low" is the still-ask class)
   const autoTakes = !noQuestions && !!ctx.itemId && !!recommended
-    && decide("question", ctx.itemId, { questionKind: a.kind, confidence: a.confidence === "high" ? 0.9 : a.confidence === "medium" ? 0.6 : 0.2 }).auto;
+    && decide("question", ctx.itemId, { questionKind: a.kind, confidence: a.confidence === "high" ? 0.9 : a.confidence === "medium" ? 0.6 : 0.2, impact: ctx.impact }).auto;
   if ((noQuestions || autoTakes) && recommended) {
     const decision = recordFor(ctx.itemId, "item", { question: q, answer: recommended, source: "assumed", confidence: "medium", evidence });
-    if (autoTakes) { const { recordAutoDecision } = await import("../policy/autoMode.js"); await recordAutoDecision(ctx.itemId!, "question", "it is the recommended answer and not a product decision I am unsure about", { what: `answered "${truncate(q, 80)}" with "${truncate(recommended, 80)}"`, sha: qk, quiet: true }); }
+    if (autoTakes) { const { recordAutoDecision } = await import("../policy/autoMode.js"); await recordAutoDecision(ctx.itemId!, "question", ctx.impact === "low" ? "a low-impact product detail – the recommended answer, recorded as an assumption" : "it is the recommended answer and not a product decision I am unsure about", { what: `answered "${truncate(q, 80)}" with "${truncate(recommended, 80)}"`, sha: qk, quiet: true }); }
     return { question: q, answer: recommended, confidence: "medium", kind: a.kind, evidence, via: "assumed", route: "assumption", tokens, decision };
   }
   const queued = ctx.itemId ? queueQuestion(ctx.itemId, { question: q, options: a.options.length ? a.options : ctx.options ?? [], recommended: recommended || undefined, why: a.answer || undefined, evidence }) : undefined;
