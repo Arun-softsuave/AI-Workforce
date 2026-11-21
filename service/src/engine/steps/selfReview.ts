@@ -27,6 +27,7 @@ import { getProject } from "../../core/config.js";
 import { getTask, partsOf, mergeData, type Task } from "../tasks.js";
 import { criteriaStatus } from "../evidence.js";
 import { fixHint } from "./crossContract.js";
+import { gapId, reviewGapText, sameCriterion } from "../../policy/evidenceGate.js";
 import type { StepCtx, StepResult } from "../steps.js";
 
 export type Verdict = "ready" | "blocked" | "needs_you";
@@ -85,6 +86,13 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
   const works: string[] = [];
   const how: string[] = [];
   const missing = (text: string, essential: boolean) => { notTested.push(text); if (essential) essentialMissing.push(text); };
+  // what you accepted at "fix or accept the gaps?" (F2): gaps (a review finding is a gap of source "review"), criteria, a failed live check
+  const allGaps = arr(pick(task, parts, "gaps"));
+  const acceptedReview = new Set(allGaps.filter((g) => g?.accepted && g.source === "review").map((g) => String(g.id)));
+  const acceptedReviewText = allGaps.filter((g) => g?.accepted && g.source === "review").map((g) => String(g.text ?? ""));
+  const cvData = pick(task, parts, "criteriaVerify") ?? {};
+  const acceptedCriteria: string[] = arr(cvData.accepted).map(String);
+  const prefixOf = (s: ReviewTask) => (parts.length && s !== task ? `${label(s)}: ` : "");
 
   // ---------------------------------------------------------------- tests (per repository)
   for (const s of sides) {
@@ -110,7 +118,7 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
     for (const [k, v] of Object.entries(sd.reviews ?? {}) as [string, any][]) if (v?.pass) works.push(`${who}${k} review passed`);
     const numeric = sd.scans?.numeric;
     if (!sd.scans) missing(`${who}number and money handling was not scanned`, false);
-    else for (const x of arr(numeric)) findings.push({ severity: x.severity ? sev(x.severity) : "major", finding: `${who}${short(x.detail, 240)}`, evidence: `${short(x.file, 160)}${x.line ? `:${x.line}` : ""}`, fix: "Use exact decimal types for money and quantities", topic: "money", repo: s.project_id });
+    else for (const x of arr(numeric).filter((n) => !acceptedReviewText.some((g) => n?.detail && g.includes(String(n.detail).slice(0, 80))))) findings.push({ severity: x.severity ? sev(x.severity) : "major", finding: `${who}${short(x.detail, 240)}`, evidence: `${short(x.file, 160)}${x.line ? `:${x.line}` : ""}`, fix: "Use exact decimal types for money and quantities", topic: "money", repo: s.project_id });
     // the responsive check's blockers join the design gate as "Responsive › <view>" – they are listed from data.responsive
     if (sd.designGate?.blockers?.length && !sd.designAccepted) for (const b of arr(sd.designGate.blockers).filter((x) => !RESPONSIVE_AREA.test(String(x)))) findings.push({ severity: "major", finding: `${who}design differs: ${short(b, 220)}`, evidence: "design check (Figma frame vs app)", fix: "Match the design or accept it (\"accept design\")", topic: "design", repo: s.project_id });
     if (sd.designAccepted?.blockers?.length) notTested.push(`${who}design differences accepted by ${short(sd.designAccepted.by ?? "you", 60)}: ${arr(sd.designAccepted.blockers).length} (listed in the PR)`);
@@ -121,6 +129,7 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
     const who = parts.length && s !== task ? `${label(s)}: ` : "";
     for (const x of arr(s.data?.unresolvedIssues)) {
       if (OWN_SECTION.has(String(x?.reviewer)) || (x?.reviewer === "design" && RESPONSIVE_AREA.test(String(x.file ?? "")))) continue;
+      if (acceptedReview.has(gapId("review", `${prefixOf(s)}${reviewGapText(x)}`)) || acceptedReview.has(gapId("review", reviewGapText(x)))) continue;
       const text = short(x.description, 300);
       if (!text) continue;
       findings.push({ severity: sev(x.severity), finding: `${who}${text}`, evidence: `${x.reviewer ?? "review"} review${x.file ? ` – ${short(x.file, 120)}` : ""}`, fix: short(x.fix ?? `Fix: ${text}`, 240), topic: topicOf(text, x.reviewer === "contract" ? "contract" : "review"), repo: s === task && parts.length ? undefined : s.project_id });
@@ -162,10 +171,11 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
 
   // ---------------------------------------------------------------- live click-through with both branches (F3)
   const lv = pick(task, parts, "liveVerify");
+  const liveAccepted = !!cvData.liveAccepted;
   // the live step's convention: ran=false + ok=true → not applicable (e.g. no web frontend); ran=false + ok=false → could not run
   if (!lv) missing("the live click-through (both branches running, save and read back) did not run", true);
   else if (!lv.ran && lv.ok) how.push(`live click-through: not applicable${lv.skipped ? ` (${short(lv.skipped, 200)})` : ""}`);
-  else if (!lv.ran) missing(`the live click-through could not run${lv.cause ? ` (${short(lv.cause, 200)})` : ""} – the criteria stay unverified by it`, true);
+  else if (!lv.ran) missing(`the live click-through could not run${lv.cause ? ` (${short(lv.cause, 200)})` : ""} – the criteria stay unverified by it${liveAccepted ? " (you accepted this)" : ""}`, !liveAccepted);
   else {
     const pr = lv.pairing;
     if (pr) how.push(`live: frontend at ${String(pr.frontendSha ?? "?").slice(0, 7)}${pr.backendProject ? ` with ${pr.backendProject}` : ""}${pr.backendSha ? ` at ${String(pr.backendSha).slice(0, 7)}` : ""}${pr.how ? ` (${short(pr.how, 120)})` : ""}`);
@@ -177,9 +187,10 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
       const rb = c.readBack ? ` read back ${c.readBack.path}: ${c.readBack.ok ? "ok" : short(c.readBack.detail, 120)}` : "";
       const ev = short(`${c.path ?? ""}${net ? ` – ${net}` : ""}${rb ? `;${rb}` : ""}`, 300);
       if (c.ok && (!c.readBack || c.readBack.ok)) works.push(`live: ${short(c.criterion ?? c.path, 160)} (${ev})`);
+      else if (liveAccepted) notTested.push(`live check failure you accepted: ${short(c.criterion ?? c.path, 160)} – ${short(c.readBack && !c.readBack.ok ? c.readBack.detail : c.detail, 160)}`);
       else findings.push({ severity: "blocker", finding: `live check failed: ${short(c.criterion ?? c.path, 160)} – ${short(c.readBack && !c.readBack.ok ? c.readBack.detail : c.detail, 200)}`, evidence: ev || "live check", fix: "Make the screen's action reach the route that holds the logic and save what it reads back", topic: topicOf(`${c.detail ?? ""} ${c.readBack?.detail ?? ""}`, "silent") });
     }
-    if (!lv.ok && !checks.some((c: any) => !c.ok || (c.readBack && !c.readBack.ok))) findings.push({ severity: "blocker", finding: `the live click-through failed${lv.cause ? `: ${short(lv.cause, 200)}` : ""}`, evidence: "live verify", fix: "Fix what the live run reports", topic: "silent" });
+    if (!lv.ok && !liveAccepted && !checks.some((c: any) => !c.ok || (c.readBack && !c.readBack.ok))) findings.push({ severity: "blocker", finding: `the live click-through failed${lv.cause ? `: ${short(lv.cause, 200)}` : ""}`, evidence: "live verify", fix: "Fix what the live run reports", topic: "silent" });
     how.push(`live checks: ${checks.filter((c: any) => c.ok).length} of ${checks.length} passed`);
     missing("other user roles – only the test account's role was used", false);
   }
@@ -205,6 +216,7 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
     : asked.map((text) => ({ text, status: "unverified", evidence: "" }));
   if (!cs.criteria.length) missing("no acceptance criterion has evidence (the criteria check did not run)", true);
   for (const c of cs.criteria) {
+    if (c.status !== "met" && acceptedCriteria.some((a) => sameCriterion(a, c.text))) { notTested.push(`criterion you accepted without proof (${c.status}): ${short(c.text, 160)}`); continue; }
     if (c.status === "met") works.push(`criterion met: ${short(c.text, 160)}`);
     else if (c.status === "missing") findings.push({ severity: "blocker", finding: `criterion not met: ${short(c.text, 200)}`, evidence: short(c.evidence.map((e) => e.ref).join(", ") || "criteria check", 200), fix: `Build: ${short(c.text, 160)}`, topic: "criteria" });
     else if (c.status === "partial") findings.push({ severity: "major", finding: `criterion partly met: ${short(c.text, 200)}`, evidence: short(c.evidence.map((e) => `${e.ref}${e.detail ? ` (${e.detail})` : ""}`).join(", ") || "criteria check", 240), fix: `Finish: ${short(c.text, 160)}`, topic: "criteria" });
@@ -212,7 +224,9 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
   }
   const verify = pick(task, parts, "criteriaVerify");
   if (verify) how.push(`criteria checked${verify.rounds ? ` in ${verify.rounds} round${verify.rounds === 1 ? "" : "s"}` : ""}${verify.verdict ? ` – ${verify.verdict}` : ""}`);
-  for (const g of arr(pick(task, parts, "gaps")).filter((x) => x && !x.accepted)) {
+  if (allGaps.some((g) => g?.accepted)) notTested.push(`gaps you accepted: ${allGaps.filter((g) => g?.accepted).length} (listed in the PR)`);
+  // review findings are gaps too (source "review") – they are listed once, above, from the open review findings
+  for (const g of allGaps.filter((x) => x && !x.accepted && x.source !== "review")) {
     findings.push({ severity: "major", finding: `admitted gap: ${short(g.text, 220)}`, evidence: short(`${g.source ?? "summary"}${g.ref ? ` – ${g.ref}` : ""}`, 200), fix: `Fix it, or say "accept gaps ${ref}"`, topic: topicOf(String(g.text), "gap") });
   }
   const answered = (q: string) => [task, ...parts].some((s) => arr(s.data?.clarifications).some((c) => arr(c?.questions).map(String).includes(q)));

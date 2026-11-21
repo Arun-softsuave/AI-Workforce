@@ -286,7 +286,9 @@ export async function tick(): Promise<void> {
 }
 
 /** Steps that build and run things on this computer (tests, builds, the app for screenshots). Everything else only reads. */
-export const BUILD_STEPS = new Set(["implement_test", "reviews", "design_check", "prepublish", "report"]);
+export const BUILD_STEPS = new Set(["implement_test", "reviews", "design_check", "prepublish", "report",
+  // 1.3: fix rounds run the tests (contract, criteria); the live check builds and runs the app with its backend
+  "cross_contract_check", "live_verify", "criteria_verify"]);
 
 function stepOf(t: Task): string | undefined {
   try { return getPlaybook(t.playbook ?? "").steps[t.step_index]?.name; } catch { return undefined; }
@@ -528,6 +530,8 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
       : /^existing: build/.test(reason ?? "") ? `✅ Building ${r} anyway – planning it now.`
       : /^existing: close/.test(reason ?? "") ? `✅ Closing ${r} – the evidence goes on the Jira ticket; nothing is built.`
       : `${r}: "approve" could mean close it or build it – I'll ask you to pick 1, 2 or 3.`,
+    accept_gaps: /^(gaps: fix|change: )/.test(reason ?? "") ? `🔧 Fixing the gaps in ${r} – I'll check every criterion again.`
+      : `✅ Gaps accepted for ${r} – they are listed in the PR.`,
   };
   const rejectedText: Record<string, string> = {
     implement_plan: `✏️ Got it – re-planning ${r} with your feedback. The new plan comes here.`,
@@ -538,6 +542,7 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
     create_issues: `✏️ Got it – redoing the QA of ${r} with your feedback.`,
     push_rebase: `✏️ Got it – nothing pushed for ${r}. I'll redo the conflict fix with your feedback and show you again.`,
     confirm_existing: `✏️ Got it – building ${r} anyway, with your note.`,
+    accept_gaps: `🔧 Got it – fixing the gaps in ${r} with your note.`,
   };
   const action = d.approval.action;
   return { ok: true, message: decision === "approved" ? approvedText[action] ?? `Approved ${r} – publishing now.` : rejectedText[action] ?? `Rejected ${r} – will re-run with your feedback.` };
@@ -553,7 +558,7 @@ export async function applyDecision(a: Approval): Promise<void> {
     else {
       let at = 0;
       // 21 Nov (C1): a "change something" on "already built?" goes back to that step (it builds anyway, with your note)
-      const from = a.action === "confirm_existing" ? ["existing_work"] : ["plan", "implement_test", "fix_plan", "qa_plan", "review_pr"];
+      const from = a.action === "confirm_existing" ? ["existing_work"] : a.action === "accept_gaps" ? ["criteria_verify"] : ["plan", "implement_test", "fix_plan", "qa_plan", "review_pr"];
       try { const r = getRecipe(job.recipe); at = Math.max(0, from.map((n) => r.steps.findIndex((x) => x.name === n)).find((i) => i >= 0) ?? 0); } catch { /* unknown recipe: from the start */ }
       const ctxData = job.data.ctx ?? {};
       resumeJob(job.id, { approvalId: null, stepIndex: at, ctx: { ...ctxData, feedback: [...(ctxData.feedback ?? t.data.feedback ?? []), a.reason ?? "Rejected without a reason"] } });
@@ -597,6 +602,13 @@ export async function applyDecision(a: Approval): Promise<void> {
     mergeData(t.id, { feedback: [...(t.data.feedback ?? []), a.reason ?? "Build it anyway"] });
     updateTask(t.id, { step_index: Math.max(0, stepIndex(pb, "existing_work")) });
     transition(t.id, "QUEUED", "build anyway with your note");
+    return;
+  }
+  // 1.3 F2: "change something" on "fix or accept the gaps?" means fix them with your note – back to criteria_verify,
+  // which reads the decision (nothing after it has run yet)
+  if (a.action === "accept_gaps") {
+    updateTask(t.id, { step_index: Math.max(0, stepIndex(pb, "criteria_verify")) });
+    transition(t.id, "QUEUED", "fix the gaps with your note");
     return;
   }
   if (t.playbook === "dev-lead") {

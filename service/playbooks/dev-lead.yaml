@@ -14,6 +14,7 @@ steps:
   - integration_check     # reads all changes together + each repository's tests; sends fixes back to the parts
   - cross_contract_check  # 1.3: the parts against related tickets in the paired repositories (same product) – the code scan + the integration reviewer; our side is fixed here, theirs gets a request; waits for their code to move
   - live_verify           # 1.3 F3: web frontends – the change clicked through in a browser with its backend running (both branches, temporary database, spare ports); failures go back to the implementer
+  - criteria_verify       # 1.3 F2: every criterion proven across the parts; gaps go back to the parts (2 rounds) or are accepted by you
   - self_review           # 1.3 F5: the reviewer-style report for the whole ticket (code only) – shown at "Raise PRs?", in each PR body
   - request_approval: { action: create_pr }   # ONE PR approval for all repositories
   - publish_parts         # one draft PR per repository (to the base branch, never merged), linked to each other

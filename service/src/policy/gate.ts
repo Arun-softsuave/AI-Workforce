@@ -1,6 +1,7 @@
 import { loadSettings, loadProjects, type Settings, type ProjectConfig } from "../core/config.js";
 import { db } from "../core/db.js";
 import { effective, type RuleName } from "./directives.js";
+import { prEvidenceBlockers } from "./evidenceGate.js";
 
 /**
  * The policy gate (§5 5.10, §2 rule 5): every push, PR, comment, issue and Jira write asks here first.
@@ -52,7 +53,7 @@ export interface ActionFacts {
 
 export interface GateCtx { settings?: Settings; project?: ProjectConfig }
 
-type ItemRef = string | { id: string; project_id?: string; size?: string | null; owner?: string | null } | undefined | null;
+type ItemRef = string | { id: string; project_id?: string; size?: string | null; owner?: string | null; data?: Record<string, any> } | undefined | null;
 
 // ---------------------------------------------------------------------------------------------
 // Hard rails (pure)
@@ -235,12 +236,14 @@ export function canMerge(): GateResult { return checkRails("merge")!; }
  * What a step asks before it waits for you.
  *  - decided by the plugin in auto mode: plan, pr, ci_fix, comment_fix, rebase_push, big_conflict, confirm_requirements,
  *    replan, scope_creep, split, design_frame (only with confidence >= 0.7), design_blockers, question;
- *  - ALWAYS yours (both modes): credentials, confirm_existing, budget, destructive, start, review_post, merge.
+ *  - ALWAYS yours (both modes): credentials, confirm_existing, accept_gaps, budget, destructive, start, review_post, merge.
+ *  - 1.3 F2: "pr" also asks (both modes) while evidence is open – unproven criteria, admitted gaps not accepted, open
+ *    blocker/major findings, a live check that failed (policy/evidenceGate.ts).
  */
 export type DecideKind =
   | "plan" | "pr" | "ci_fix" | "comment_fix" | "rebase_push" | "big_conflict" | "confirm_requirements" | "replan"
   | "scope_creep" | "split" | "design_frame" | "design_blockers" | "question"
-  | "credentials" | "confirm_existing" | "budget" | "destructive" | "start" | "review_post" | "merge";
+  | "credentials" | "confirm_existing" | "accept_gaps" | "budget" | "destructive" | "start" | "review_post" | "merge";
 
 export interface Decision {
   /** true: go on without waiting for you */
@@ -271,6 +274,7 @@ export interface DecideCtx extends GateCtx {
 const ALWAYS_ASK: Partial<Record<DecideKind, string>> = {
   credentials: "it needs your login or access",
   confirm_existing: "the ticket may already be built – that is always your call",
+  accept_gaps: "gaps the change admits are yours to fix or accept",
   budget: "the budget is used up – that is always your call",
   destructive: "the change deletes data – that is always your call",
   start: "starting a ticket stays yours",
@@ -294,6 +298,17 @@ const AUTO_WHY: Partial<Record<DecideKind, string>> = {
   design_blockers: "one more fix round ran; the remaining differences are listed in the PR",
   question: "the recommended answer is backed by the code and the project knowledge",
 };
+
+/** The item's data: given with the item, else read from its row (undefined when there is no item). */
+function itemData(item: ItemRef): Record<string, any> | undefined {
+  if (item && typeof item === "object" && item.data) return item.data;
+  const id = typeof item === "string" ? item : item?.id;
+  if (!id) return undefined;
+  try {
+    const row = db().prepare("SELECT data FROM tasks WHERE id=? OR source_ref=? ORDER BY created_at DESC LIMIT 1").get(id, id) as { data: string } | undefined;
+    return row?.data ? JSON.parse(row.data) : undefined;
+  } catch { return undefined; }
+}
 
 /** True when auto mode is on for this item (an item / epic / sprint / global directive, else settings.workflow.mode). */
 export function isAutoMode(item?: ItemRef, ctx: GateCtx = {}): boolean {
@@ -355,6 +370,11 @@ export function decide(kind: DecideKind, item: ItemRef, ctx: DecideCtx = {}): De
   const ask = (why: string): Decision => ({ proceed: false, why, auto: false });
   if (kind === "merge") return ask(ALWAYS_ASK.merge!);
   if (ctx.rail?.verdict === "deny") return ask(ctx.rail.reason);
+  // 1.3 F2: no PR while a criterion is unproven, a gap is unaccepted, a blocker/major is open or the live check failed
+  if (kind === "pr") {
+    const open = prEvidenceBlockers(itemData(item), ctx.settings ?? loadSettings());
+    if (open.length) return ask(open.join("; "));
+  }
   const viaSettings = (k: ApprovalKind): Decision => { const n = needsApproval(k, item, ctx); return { proceed: !n.ask, why: n.reason, auto: false }; };
   if (!isAutoMode(item, ctx)) {
     if (ctx.rail) return { proceed: ctx.rail.verdict === "allow", why: ctx.rail.reason, auto: false };

@@ -579,6 +579,13 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
       const r = choice ? await E.existingWorkReply(choice, ref, who, { numbered: /^\d$/.test(m[2]), focus: ctx.quotedItem ?? getFocus() ?? undefined }) : undefined;
       if (r) { audit(`user:${who}`, "teams.existing_work", ref, { choice }); return r; }
     } }
+  // 1.3 F2: "fix gaps KAN-5 …" / "accept gaps KAN-5" – the reply to "fix or accept the gaps?"
+  { const CV = await import("../engine/steps/criteriaVerify.js");
+    const g = CV.parseGapsReply(text);
+    if (g) {
+      const r = await CV.gapsReply(g.choice, g.ref, g.words, who, { focus: ctx.quotedItem ?? getFocus() ?? undefined });
+      if (r) { audit(`user:${who}`, "teams.gaps", g.ref, { choice: g.choice }); return r; }
+    } }
   // "1" / "yes" for something you already decided on the dashboard: say so, never act twice
   try {
     const { alreadyDecided } = await import("../api/actions.js");

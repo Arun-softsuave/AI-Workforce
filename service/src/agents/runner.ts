@@ -474,6 +474,10 @@ export class MockRunner implements Runner {
       case "design-check": return { differences: [], summary: "Matches the design (mock)." };
       // 21 Nov (C1 / C2): offline nothing is built yet, and no frame is picked
       case "existing-work": return { summary: "Not built yet (mock).", criteria: [], similar: [] };
+      // 1.3 F2: offline nothing is proven (each criterion stays unverified), no gap is mapped, one generic criterion
+      case "criteria-verifier": return { summary: "Nothing proven (mock).", criteria: [] };
+      case "gap-classifier": return { gaps: [] };
+      case "criteria-writer": return { criteria: ["Behaviour matches the ticket description"] };
       case "design-matcher": return { nodeId: "", confidence: 0, why: "mock" };
       case "knowledge": return { answer: "", confidence: "low", kind: "fact", evidence: [], options: [], recommended: "" };
       case "distiller": return { text: (/<untrusted[^>]*>([\s\S]*?)<\/untrusted>/.exec(p)?.[1] ?? p).slice(0, 2000) };

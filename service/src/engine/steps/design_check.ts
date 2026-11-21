@@ -237,11 +237,8 @@ export function acceptanceTexts(data: Record<string, any>): string[] {
   const text = (x: any): string => (typeof x === "string" ? x : x && typeof x === "object" ? String(x.text ?? x.gap ?? x.description ?? x.risk ?? JSON.stringify(x)) : "");
   const plan = data.plan ?? {};
   for (const r of [...(Array.isArray(plan.risks) ? plan.risks : []), ...((Array.isArray(plan.parts) ? plan.parts : []) as any[]).flatMap((p) => (Array.isArray(p?.risks) ? p.risks : []))]) out.push(text(r));
-  const gapLists: any[] = [data.gaps, data.gaps?.items, data.gaps?.accepted, data.acceptedGaps].filter(Array.isArray);
-  for (const list of gapLists) for (const g of list) {
-    const accepted = typeof g === "string" ? list === data.acceptedGaps || list === data.gaps?.accepted : g && (g.accepted === true || g.status === "accepted" || !!g.acceptedBy || list === data.acceptedGaps || list === data.gaps?.accepted);
-    if (accepted) out.push(text(g));
-  }
+  // the gaps you accepted ("accept gaps", F2: data.gaps[] = {id, text, source, accepted?})
+  for (const g of Array.isArray(data.gaps) ? data.gaps : []) if (g?.accepted === true) out.push(text(g));
   return out.filter(Boolean);
 }
 

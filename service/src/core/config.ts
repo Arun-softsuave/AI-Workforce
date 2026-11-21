@@ -45,6 +45,9 @@ export interface Settings {
     /** "always" (default, decided 19 Nov): every Jira ticket waits on the dashboard / in Teams until you press Start – nothing
      *  starts by itself (no AI triage either). "large": only size L asks first (the old behaviour). */
     startTickets?: "always" | "large";
+    /** 1.3 F2: "ask" (default) – unproven acceptance criteria, admitted gaps and open blocker/major findings are fixed or
+     *  accepted by you before a PR (both modes); "list" – they are only listed in the PR. */
+    evidenceGate?: "ask" | "list";
     /** Database for test suites: "env" (default, decided 16/18 Nov) the project's .env database; "temp" a temporary one. */
     testDatabase?: "env" | "temp";
     /** "primary": when the primary channel is the two-way Teams chat, approvals and answers are accepted ONLY there. "any": from anywhere. */
