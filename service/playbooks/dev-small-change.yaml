@@ -12,6 +12,7 @@ steps:
   - implement_test
   - reviews: { reviewers: [combined] }
   - design_check         # C6: frontend with Figma frames only – screenshots vs the frame, at most 2 fix rounds; skipped (no tokens) otherwise
+  - criteria_verify      # 1.3 F2: each acceptance criterion proven by a passed test / live step; gaps fixed (2 rounds) or accepted by you (both modes)
   - prepublish
   - report
   - request_approval: { action: create_pr }

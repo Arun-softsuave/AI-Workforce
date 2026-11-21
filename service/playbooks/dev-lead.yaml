@@ -12,6 +12,7 @@ steps:
   - plan_gate             # ONE plan approval for all repositories
   - run_parts             # builds each repository's part in the decided order; answers the parts' questions itself
   - integration_check     # reads all changes together + each repository's tests; sends fixes back to the parts
+  - criteria_verify       # 1.3 F2: every criterion proven across the parts; gaps go back to the parts (2 rounds) or are accepted by you
   - request_approval: { action: create_pr }   # ONE PR approval for all repositories
   - publish_parts         # one draft PR per repository (to the base branch, never merged), linked to each other
   - ticket_report         # one PDF report for the whole ticket, sent to Teams

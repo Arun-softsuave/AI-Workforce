@@ -26,6 +26,8 @@ export const APPROVAL_CHOICES: Record<string, string[]> = {
   create_issues: ["Create the issue drafts and post the QA report", "Change something (tell me what)", "Don't post anything"],
   // 21 Nov (C1): the ticket's work is already in the code – your three replies (the Teams fast path reads 1 / 2 / 3)
   confirm_existing: ["Close it – post the evidence on the Jira ticket and move it to Done", "Add tests only – prove the existing behaviour", "Build anyway – plan and build it as usual"],
+  // 1.3 F2: criteria not proven / gaps the change admits – accept them (listed in the PR) or have them fixed
+  accept_gaps: ["Accept the gaps – list them in the PR and go on", "Fix them (tell me what)", "Cancel this task"],
 };
 export const approvalChoices = (action: string) => APPROVAL_CHOICES[action] ?? ["Approve", "Change something (tell me what)", "Cancel this task"];
 

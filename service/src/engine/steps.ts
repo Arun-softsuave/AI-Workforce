@@ -24,6 +24,7 @@ import { getSecret } from "../core/secrets.js";
 import { requestApproval, latestApproval, verifyBinding, decide, approveByPolicy, pendingChanges, markChangesApplied } from "../approvals/approvals.js";
 import { needsApproval, canCreatePr, protectedHits as policyProtectedHits, decide as decideGate, isAutoMode } from "../policy/gate.js";
 import { recordAutoDecision } from "../policy/autoMode.js";
+import { prEvidenceBlockers } from "../policy/evidenceGate.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { reportDigest } from "./personCheck.js";
 import { checkBudget } from "./budget.js";
@@ -243,7 +244,7 @@ export const testCommandOf = (ctx: StepCtx) => {
 /** Which database a test suite uses: the .env one (default, your decision) or a temporary one (workflow.testDatabase: temp). */
 const testDbMode = (ctx: StepCtx): "env" | "temp" => (ctx.settings.workflow.testDatabase === "temp" ? "temp" : "env");
 /** Only a TEMPORARY test database is set up by the plugin, so then the agent must not run the suite itself. */
-const isSafeTestsOnly = (ctx: StepCtx) => testsNeedDatabase(ctx.project) && testDbMode(ctx) === "temp";
+export const isSafeTestsOnly = (ctx: StepCtx) => testsNeedDatabase(ctx.project) && testDbMode(ctx) === "temp";
 /**
  * The environment the agent's run_tests tool gets for a suite that needs a database: the .env one (quiet settings,
  * saved secrets), or – with a temporary test database – a temporary one of its own, dropped by cleanup() after the
@@ -434,7 +435,7 @@ function reportDiff(ctx: StepCtx): string {
   try { const diff = G.diffAgainst(wt, base); return diff.trim() ? `## The change (diff, may be cut)\n${untrusted("diff", truncate(diff, 12_000))}` : ""; } catch { return ""; }
 }
 
-function implementerAllow(testCmd?: string, extra: string[] = []): string[] {
+export function implementerAllow(testCmd?: string, extra: string[] = []): string[] {
   const allow = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(dir:*)"];
   if (testCmd) allow.push(`Bash(${testCmd}:*)`, `Bash(${testCmd})`);
   // R-STD / E5 / E10: the repository's own lint-fix and format commands, and its package manager (lock file kept right)
@@ -1409,7 +1410,8 @@ async function requestLeadApproval(ctx: StepCtx): Promise<StepResult> {
     const files = parts.flatMap((p) => (p.worktree && p.data.baseSha ? G.changedFiles(p.worktree, p.data.baseSha) : []));
     const g = canCreatePr(ctx.task.id, { files, base: ctx.project.github?.baseBranch }, { settings: ctx.settings, project: ctx.project });
     if (g.verdict === "deny") return { status: "fail", reason: g.reason };
-    if (g.verdict === "allow") {
+    // 1.3 F2: skipping the PR approval never skips open evidence (unproven criteria, unaccepted gaps, a failed live check)
+    if (g.verdict === "allow" && !prEvidenceBlockers(getTask(ctx.task.id)?.data ?? ctx.task.data, ctx.settings).length) {
       approveByPolicy(ap.id, g.rule ?? "pr_approval");
       return { status: "ok", note: g.by === "directive" ? "PR approval skipped by your rule" : g.by === "settings" ? "PR approval skipped by your settings" : g.reason };
     }
@@ -1441,7 +1443,7 @@ function answerPart(part: Task, questions: string[], answer: string, by: string)
 }
 
 /** Send a part back to implementing with extra instructions (integration fixes, contract changes, PR feedback). */
-function reworkPart(part: Task, instruction: string, from = "implement_test"): void {
+export function reworkPart(part: Task, instruction: string, from = "implement_test"): void {
   const at = Math.max(0, stepIndex(getPlaybook(part.playbook ?? "dev-part"), from));
   mergeData(part.id, { feedback: [...(part.data.feedback ?? []), instruction] });
   updateTask(part.id, { step_index: at, run_no: part.run_no + 1 });
@@ -1452,7 +1454,7 @@ function reworkPart(part: Task, instruction: string, from = "implement_test"): v
  * The lead looks after its parts: answers their questions (or asks the user), forwards the user's answer,
  * stops on a failed / paused part, and continues once every part is ready.
  */
-async function superviseParts(ctx: StepCtx): Promise<StepResult> {
+export async function superviseParts(ctx: StepCtx): Promise<StepResult> {
   const lead = getTask(ctx.task.id)!;
   // the user answered a question a part had asked → pass it on
   const pq = lead.data.partQuestion;
@@ -1608,6 +1610,9 @@ export const STEPS: Record<string, StepFn> = {
   },
 
   async plan(ctx) {
+    // 1.3 F2: every playbook plans against written acceptance criteria (a small change has no analyst – the ticket's
+    // bullets or the existing-work check's, else 2-6 written from the ticket); the plan maps each one to its tests
+    await (await import("./steps/criteriaVerify.js")).ensureCriteria(ctx);
     const prior = ctx.task.data.planIssues?.length ? `\n## Issues found in the previous plan (fix them)\n${json(ctx.task.data.planIssues)}` : "";
     const assumptions = ctx.task.data.assumptions?.length ? `\n\n## Unanswered questions – choose a sensible assumption for each and list it under risks\n${ctx.task.data.assumptions.map((q: string) => `- ${q}`).join("\n")}` : "";
     const areaRules = scopePrompt(scopeRules(ctx.task.id));
@@ -1629,11 +1634,15 @@ export const STEPS: Record<string, StepFn> = {
   async plan_review(ctx) {
     const lead = Array.isArray(ctx.task.data.plan?.parts);
     // the reviewer reads the design document (the source of truth) when there is one, else the JSON the steps saved
+    const { unmappedCriteria } = await import("./steps/criteriaVerify.js");
     const review = async () => {
       const doc = designDocFor(ctx.task, "plan_review");
-      return (await ctx.agent("plan-reviewer", doc
-        ? `${ticketBlock(ctx.task)}\n\n${doc}`
+      const out = (await ctx.agent("plan-reviewer", doc
+        ? `${ticketBlock(ctx.task)}\n\n${doc}${Array.isArray(ctx.task.data.plan?.criteriaMap) ? `\n\n## Criteria → tests / live map (from the plan)\n${json(ctx.task.data.plan.criteriaMap)}` : ""}`
         : `${ticketBlock(ctx.task)}\n\n## Requirements\n${json(ctx.task.data.requirements ?? {})}${ctx.task.data.contract ? `\n\n## Contract between the repositories (check every part follows it)\n${contractText(ctx.task.data.contract)}` : ""}\n\n## Plan\n${json(ctx.task.data.plan)}`)).data;
+      // 1.3 F2 (code, not the reviewer): a criterion with no test and no live check in the plan's map fails the plan
+      const unmapped = unmappedCriteria(ctx.task.data.plan, ctx.task.data.requirements?.acceptanceCriteria ?? []);
+      return unmapped.length ? { ...out, pass: false, issues: [...(Array.isArray(out?.issues) ? out.issues : []), ...unmapped] } : out;
     };
     let r = await review();
     if (!r.pass) {
@@ -1924,7 +1933,10 @@ export const STEPS: Record<string, StepFn> = {
     }
     const unresolved = Object.entries(results).flatMap(([k, r]: any) => (r.pass ? [] : r.issues.map((x: any) => ({ reviewer: k, ...x }))));
     ctx.save({ reviews: results, unresolvedIssues: unresolved });
-    return settle({ status: "ok", note: `${unresolved.length} review issues remain – flagged for the human approver` });
+    // 1.3 F2: an open blocker / major no longer passes silently – it is a gap for criteria_verify (fix or accept, one
+    // question) and the PR gate asks while it is open (policy/evidenceGate.ts), in auto mode too
+    const severe = unresolved.filter((x: any) => x.severity === "blocker" || x.severity === "major").length;
+    return settle({ status: "ok", note: severe ? `${severe} blocker/major review finding(s) remain – to fix or accept before the PR` : `${unresolved.length} minor review issue(s) remain – listed in the PR` });
   },
 
   async propose_memory(ctx) {
@@ -2077,6 +2089,8 @@ export const STEPS: Record<string, StepFn> = {
     ].filter(Boolean).join("\n\n"));
     const reviewLine = Object.entries(d.reviews ?? {}).map(([k, v]: any) => `${k} ${v.pass ? "OK" : "issues"}`).join(", ");
     const checksLine = (d.checks ?? []).length ? `**Project checks:** ${d.checks.join(" · ")} – passed` : "";
+    // 1.3 F2: each acceptance criterion with its status and evidence, and the gaps you accepted
+    const criteriaMd = (await import("./steps/criteriaVerify.js")).criteriaReportMarkdown(d);
     const appendix = [
       "", "---",
       ctx.task.source === "chat" && d.agreedRequirements ? `**Requirements (agreed before implementation):**\n${requirementsMarkdown(d.agreedRequirements)}` : `**Ticket:** ${d.ticket?.url ?? ctx.task.source_ref ?? ""}`,
@@ -2084,6 +2098,7 @@ export const STEPS: Record<string, StepFn> = {
       `**Reviews:** ${reviewLine || "n/a"}`,
       checksLine,
       d.unresolvedIssues?.length ? `**Unresolved review findings:**\n${d.unresolvedIssues.map((x: any) => `- [${x.reviewer}/${x.severity}] ${x.file}: ${x.description}`).join("\n")}` : "",
+      criteriaMd,
       d.prepublishWarnings?.length ? `**Warnings:** ${d.prepublishWarnings.join("; ")}` : "",
       d.designFrameChoice?.how === "auto-none" ? "**Design:** no Figma frame matched this ticket surely – auto mode did not guess one; the UI follows the existing screens' patterns." : "",
       (d.plan?.outsideWork ?? []).length ? `**Outside this repository (for a person):**\n${d.plan.outsideWork.map((x: string) => `- ${x}`).join("\n")}` : "",
@@ -2126,7 +2141,9 @@ export const STEPS: Record<string, StepFn> = {
       const g = canCreatePr(ctx.task.id, { branch: ctx.task.branch ?? undefined, base: ctx.project.github?.baseBranch, files,
         secrets: wt && d.baseSha ? scanDiff(G.diffAgainst(wt, d.baseSha)) : 0 }, { settings: ctx.settings, project: ctx.project });
       if (g.verdict === "deny") return { status: "fail", reason: g.reason };
-      if (g.verdict === "allow") {
+      // 1.3 F2: a rule or setting that skips the PR approval does not skip open evidence (unproven criteria, gaps, majors)
+      const openEvidence = prEvidenceBlockers(getTask(ctx.task.id)?.data ?? d, ctx.settings);
+      if (g.verdict === "allow" && !openEvidence.length) {
         approveByPolicy(ap.id, g.rule ?? "pr_approval");
         return { status: "ok", note: g.by === "directive" ? "PR approval skipped by your rule" : g.by === "settings" ? "PR approval skipped by your settings" : g.reason };
       }
@@ -2138,6 +2155,7 @@ export const STEPS: Record<string, StepFn> = {
         return { status: "ok", note: "PR approved by auto mode" };
       }
       if (isAutoMode(ctx.task, { settings: ctx.settings, project: ctx.project })) autoAsk = `🤖 Auto mode asks you because ${auto.why}.`;
+      else if (openEvidence.length) autoAsk = `⚠️ Still open: ${openEvidence.join("; ")}.`;
     }
     const facts: [string, string][] = [];
     if (d.diffStat) facts.push(["Changes", `${d.diffStat.files} files, +${d.diffStat.added}/-${d.diffStat.removed}`]);

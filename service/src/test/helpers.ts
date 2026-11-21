@@ -24,6 +24,9 @@ export const testHome = home;
 {
   const { DEFAULT_SETTINGS } = await import("../core/config.js");
   DEFAULT_SETTINGS.workflow.startTickets = "large";
+  // 1.3 F2: the mock agents prove nothing, so the flow tests list open criteria / gaps in the PR instead of asking
+  // (accept_gaps); nov22-f2.test.ts switches the default "ask" back on
+  DEFAULT_SETTINGS.workflow.evidenceGate = "list";
 }
 
 export function sh(cwd: string, ...args: string[]): string {
