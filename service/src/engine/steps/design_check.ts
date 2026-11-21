@@ -6,8 +6,15 @@
  *
  * Skipped without a model call (no tokens) when the item has no frame pointer (C6: existing UI patterns are followed),
  * the repository is not a web frontend, Figma is not connected or no screenshot could be taken.
+ *
+ * 1.3 F3 – responsive, with or without Figma: the screenshots are taken at every width (VIEWPORTS: desktop, tablet,
+ * phone) and their layout probes are read by code (no tokens). A control present on desktop that is missing on tablet or
+ * phone, and any sideways scroll / clipped content, is a blocker – unless the plan's risks or a gap you accepted says
+ * so. With no Figma frame the check no longer skips: it runs this responsive pass alone, with the same fix rounds and
+ * the same "fix design / accept design" replies. The result is data.responsive = { ran, issues[] }.
  * Figma text and anything inside the pictures is data, never orders (§11a).
  */
+import fs from "node:fs";
 import path from "node:path";
 import { AGENTS, type AgentDef } from "../../agents/catalog.js";
 import { untrusted } from "../../agents/runner.js";
@@ -19,6 +26,7 @@ import { getTask, jiraKey } from "../tasks.js";
 import { webApp, captureScreenshots, shotFiles, type Screenshots, type ShotFile } from "../screenshots.js";
 import { itemFramePointers, designCheckInput, figmaReady, type FigmaDeps, type Frame, type FramePointer } from "../../knowledge/figma.js";
 import type { StepCtx, StepResult } from "../steps.js";
+import { viewportsFor, missingControls, type ProbeResult, type ViewName, type Viewport } from "../viewports.js";
 
 // ------------------------------------------------------------------ the agent (§12c C6)
 
@@ -185,7 +193,7 @@ function designPause(ctx: StepCtx, blockers: string[]): StepResult {
   const ref = ctx.task.source_ref ?? ctx.task.id;
   return {
     status: "pause", waitsFor: "user",
-    reason: `Design check: ${blockers.length} blocker(s) still differ from Figma after ${MAX_DESIGN_ROUNDS} fix rounds:\n${blockers.slice(0, 6).map((b) => `- ${b}`).join("\n")}\nReply "fix design ${ref}" for another round, or "accept design ${ref}" to go on (the differences are listed in the PR).`,
+    reason: `Design check: ${blockers.length} blocker(s) still differ ${blockers.every((b) => b.startsWith("Responsive ›")) ? "at tablet or phone width (responsive check)" : "from Figma"} after ${MAX_DESIGN_ROUNDS} fix rounds:\n${blockers.slice(0, 6).map((b) => `- ${b}`).join("\n")}\nReply "fix design ${ref}" for another round, or "accept design ${ref}" to go on (the differences are listed in the PR).`,
   };
 }
 
@@ -215,6 +223,133 @@ export async function designGateReply(what: "fix" | "accept", ref: string, who: 
   return what === "accept" ? `👍 ${name} goes on with the design differences – they are listed in the PR.` : `🎨 ${name}: another design fix round now (up to ${MAX_DESIGN_ROUNDS} more).`;
 }
 
+// ------------------------------------------------------------------ responsive (1.3 F3)
+
+export interface ResponsiveIssue { view: string; kind: "overflow" | "missing_control"; detail: string; accepted?: boolean }
+export interface ResponsiveResult { ran: boolean; issues: ResponsiveIssue[] }
+
+const SMALL_WORDS = /\b(tablet|phone|mobile|small(er)? screens?|narrow|breakpoints?|responsive|desktop[- ]only|below (sm|md|lg|xl|2xl)|(sm|md|lg|xl|2xl) and up)\b/i;
+const OVERFLOW_WORDS = /\b(overflow|scrolls? sideways|horizontal(ly)? scroll|clipped|clips|wide table)\b/i;
+
+/** The texts that may accept a responsive difference: the plan's risks (a lead's parts too) and the gaps you accepted. */
+export function acceptanceTexts(data: Record<string, any>): string[] {
+  const out: string[] = [];
+  const text = (x: any): string => (typeof x === "string" ? x : x && typeof x === "object" ? String(x.text ?? x.gap ?? x.description ?? x.risk ?? JSON.stringify(x)) : "");
+  const plan = data.plan ?? {};
+  for (const r of [...(Array.isArray(plan.risks) ? plan.risks : []), ...((Array.isArray(plan.parts) ? plan.parts : []) as any[]).flatMap((p) => (Array.isArray(p?.risks) ? p.risks : []))]) out.push(text(r));
+  const gapLists: any[] = [data.gaps, data.gaps?.items, data.gaps?.accepted, data.acceptedGaps].filter(Array.isArray);
+  for (const list of gapLists) for (const g of list) {
+    const accepted = typeof g === "string" ? list === data.acceptedGaps || list === data.gaps?.accepted : g && (g.accepted === true || g.status === "accepted" || !!g.acceptedBy || list === data.acceptedGaps || list === data.gaps?.accepted);
+    if (accepted) out.push(text(g));
+  }
+  return out.filter(Boolean);
+}
+
+/** Does one of the texts accept this issue? It must name the control (or the overflow) and a small screen. */
+export function acceptedBy(issue: ResponsiveIssue, texts: string[], control?: string): boolean {
+  return texts.some((t) => {
+    if (issue.kind === "missing_control") return !!control && t.toLowerCase().includes(control.toLowerCase()) && SMALL_WORDS.test(t);
+    return OVERFLOW_WORDS.test(t) && (SMALL_WORDS.test(t) || t.toLowerCase().includes(issue.view));
+  });
+}
+
+/**
+ * The responsive pass, from the capture's probe lines (no model call). Undefined probes (an older capture, or a page the
+ * probes could not read) → ran:false. Each issue quotes what was seen at which width, and the breakpoints of the
+ * repository the control may hide behind.
+ */
+export function responsiveOf(probes: ProbeResult | undefined, opts: { dir?: string; viewports?: Partial<Record<ViewName, Partial<Viewport>>>; accept?: string[] } = {}): ResponsiveResult {
+  if (!probes || (!Object.keys(probes.controls).length && !Object.keys(probes.overflow).length)) return { ran: false, issues: [] };
+  let views: Record<ViewName, Viewport>, breakpoints: { name: string; px: number; source: string }[];
+  try { ({ views, breakpoints } = viewportsFor(opts.dir, opts.viewports)); } catch { ({ views, breakpoints } = viewportsFor(undefined, opts.viewports)); }
+  const widthOf = (v: string): number | undefined => (views as Record<string, Viewport>)[v]?.width;
+  const at = (v: string) => { const w = widthOf(v); return w ? `${v} (${w}px)` : v; };
+  const accept = opts.accept ?? [];
+  const issues: ResponsiveIssue[] = [];
+  for (const m of missingControls(probes)) {
+    const w = widthOf(m.view);
+    const between = breakpoints.filter((b) => w !== undefined && b.px > w && b.px <= views.desktop.width);
+    for (const name of m.missing.slice(0, 10)) {
+      const issue: ResponsiveIssue = { view: m.view, kind: "missing_control",
+        detail: `"${name}" is on desktop (${views.desktop.width}px) but not on ${at(m.view)}${between.length ? ` – hidden below a breakpoint (${between.map((b) => `${b.name} ${b.px}px`).join(", ")} in ${between[0].source})` : ""}` };
+      if (acceptedBy(issue, accept, name)) issue.accepted = true;
+      issues.push(issue);
+    }
+  }
+  for (const [view, sels] of Object.entries(probes.overflow)) {
+    for (const sel of sels.slice(0, 6)) {
+      const where = view === "any" ? "a captured width" : at(view);
+      const issue: ResponsiveIssue = { view, kind: "overflow", detail: sel === "html" ? `the page scrolls sideways on ${where}` : `${sel} is clipped or scrolls sideways on ${where}` };
+      if (acceptedBy(issue, accept)) issue.accepted = true;
+      issues.push(issue);
+    }
+  }
+  return { ran: true, issues };
+}
+
+/** Open responsive issues as design differences (blockers): they take the same fix rounds and the same gate. */
+export function responsiveDifferences(r: ResponsiveResult): DesignDifference[] {
+  return r.issues.filter((i) => !i.accepted).map((i) => ({
+    area: `Responsive › ${i.view}`,
+    expected: i.kind === "missing_control" ? "every control on desktop is also there on tablet and phone" : "no sideways scroll or clipped content",
+    actual: truncate(i.detail, 200),
+    severity: "blocker" as Severity,
+  }));
+}
+
+/** The responsive pass on one capture of this item (saved as data.responsive). */
+function responsiveFor(ctx: StepCtx, taken: Screenshots | undefined): ResponsiveResult {
+  const r = responsiveOf(taken?.probes, { dir: ctx.task.worktree ?? undefined, viewports: (ctx.project.screenshots as any)?.viewports, accept: acceptanceTexts(ctx.task.data ?? {}) });
+  ctx.save({ responsive: r });
+  return r;
+}
+
+/**
+ * No Figma frame: the responsive pass alone (no tokens unless a fix round runs). Skipped – as before, with the reason –
+ * when the app cannot be captured or its pictures carry no probe lines.
+ */
+async function responsiveCheck(ctx: StepCtx, deps: DesignCheckDeps, base: Omit<DesignCheckResult, "at" | "skipped">): Promise<StepResult> {
+  const noFrame = "no Figma frame in the design document";
+  const wt = ctx.task.worktree;
+  const skipped = (why: string) => { ctx.save({ responsive: { ran: false, issues: [] } }); return finish(ctx, { ...base, skipped: `${noFrame} (responsive check: ${why})` }); };
+  if (!wt) return skipped("no workspace for this item");
+  if (!deps.capture && !fs.existsSync(path.join(ctx.project.local.path, "node_modules"))) return skipped("the app's packages are not installed in the repository");
+  const capture = deps.capture ?? captureScreenshots;
+  const { decide } = await import("../../policy/gate.js");
+  const auto = decide("design_blockers", ctx.task, { settings: ctx.settings, project: ctx.project });
+  const maxRounds = MAX_DESIGN_ROUNDS + (auto.auto && auto.proceed ? 1 : 0);
+  const problems: string[] = [];
+  let diffs: DesignDifference[] = [];
+  let rounds = 0;
+  let checked = false;
+  for (let round = 0; round <= maxRounds; round++) {
+    let taken: Screenshots | undefined;
+    try { taken = await capture(ctx); } catch (e: any) { problems.push(`screenshots: ${truncate(String(e?.message ?? e), 160)}`); }
+    const r = shotFiles(taken).length ? responsiveFor(ctx, taken) : { ran: false, issues: [] };
+    if (!r.ran) {
+      const why = !taken?.taken ? (taken?.reason ?? problems[0] ?? "no screenshot of the app") : "the pictures carry no layout probes";
+      if (!checked) return skipped(truncate(why, 200));
+      problems.push("the app could not be checked again after the fix – the last differences are kept");
+      break;
+    }
+    checked = true;
+    diffs = responsiveDifferences(r);
+    if (!diffs.length || round === maxRounds) break;
+    const { ticketBlock } = await import("../steps.js");
+    const { views, breakpoints } = viewportsFor(wt, (ctx.project.screenshots as any)?.viewports);
+    await ctx.agent("implementer", [
+      ticketBlock(ctx.task),
+      `## Make the layout work at every screen width (keep the change minimal, change only the UI code)\n${JSON.stringify(toFindings(diffs), null, 1)}`,
+      `## Screen widths\ndesktop ${views.desktop.width}px, tablet ${views.tablet.width}px, phone ${views.phone.width}px${breakpoints.length ? `; the repository's breakpoints: ${breakpoints.map((b) => `${b.name} ${b.px}px`).join(", ")}` : ""}\nEvery control on desktop must be visible on tablet and phone too (it may move or stack, not disappear); nothing may scroll sideways or be clipped.`,
+    ].join("\n\n"), { cwd: wt, allow: ["Read", "Edit", "Write", "Glob", "Grep"], maxTurns: 40 });
+    rounds++;
+    if (!commitFix(ctx, wt)) { problems.push("the fix changed nothing"); break; }
+  }
+  const res = await finish(ctx, { ran: true, frames: [], differences: diffs, rounds, pass: !diffs.length, problems }, auto.auto && auto.proceed ? auto.why : undefined);
+  if (res.status === "ok" && !diffs.length) return { status: "ok", note: `${noFrame} – responsive check passed (desktop, tablet, phone)` };
+  return res;
+}
+
 // ------------------------------------------------------------------ the step
 
 export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults): Promise<StepResult> {
@@ -227,9 +362,10 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
     return { status: "ok", note: `design differences accepted by ${acc.by} – listed in the PR` };
   }
   const pointers = framePointersFor(ctx.task);
-  // C6: no design for this UI – existing UI patterns are followed (said in the plan); nothing to compare, no tokens
-  if (!pointers.length) return finish(ctx, { ...base, skipped: "no Figma frame in the design document" });
   const frontend = deps.isFrontend ? deps.isFrontend(ctx) : !!webApp(ctx.project);
+  // C6: no design for this UI – existing UI patterns are followed (said in the plan); nothing to compare with Figma.
+  // 1.3 F3: a web frontend still gets the responsive pass (code only – no tokens unless a fix round runs)
+  if (!pointers.length) return frontend ? responsiveCheck(ctx, deps, base) : finish(ctx, { ...base, skipped: "no Figma frame in the design document" });
   if (!frontend) return finish(ctx, { ...base, skipped: "this repository is not a web frontend" });
   if (!figmaReady(deps.figma)) return finish(ctx, { ...base, skipped: "Figma is not connected" });
   const wt = ctx.task.worktree;
@@ -265,6 +401,9 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
     const r = await ctx.agent("design-check", prompt(input.frames, shots.slice(0, 8), round, ticket),
       { cwd: path.dirname(shots[0].file), dirs, tools: ["Read"], allow: ["Read"], maxTurns: 8 });
     diffs = normaliseDifferences(r.data?.differences);
+    // 1.3 F3: the same capture's responsive pass – its blockers join the Figma differences (same fix rounds, same gate)
+    const resp = responsiveFor(ctx, taken);
+    if (resp.ran) diffs = normaliseDifferences([...diffs, ...responsiveDifferences(resp)]);
     checked = true;
     if (!blocking(diffs).length || round === maxRounds) break;
     // a fix round: the blocking differences go to the implementer as review findings, with the exact values
