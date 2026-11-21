@@ -15,6 +15,7 @@ import { lessonsBlock, lessonsFromConflict, lessonsFromEnvironment, lessonsFromF
 import { loadCodeMap } from "../brain/codemap.js";
 import * as G from "../git/git.js";
 import { scanDiff } from "../git/secretScan.js";
+import { scanMoney, numericFindingText } from "../git/numericScan.js";
 import { clients } from "../connectors/registry.js";
 import { failingSection } from "../connectors/github.js";
 import { figmaFileSummary, figmaKeyFromText, figmaFramesFor, notionLinksIn, notionPageText } from "../connectors/docs.js";
@@ -262,7 +263,7 @@ export async function agentTestEnv(ctx: StepCtx, wt: string): Promise<{ ok: bool
  * Run the project's tests. For a Python backend every database variable points at a TEMPORARY database (local
  * PostgreSQL first, Docker second) that is dropped afterwards – never the .env one. envError: no safe database.
  */
-export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all"): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string }> {
+export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string }> {
   // the tests for the change (changed test files + tests named after the changed modules); the whole suite only when none
   // match – a backend's full suite can take most of an hour, and CI runs it anyway. `only`: just these test files (the
   // re-run of the ones that failed).
@@ -292,7 +293,7 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
   };
   const r = await once(files);
   // the runner found none of the named files (not its tests): that is not a failure of the code – run its whole suite
-  if (files.length && r.code !== 0 && !("envError" in r && r.envError) && NO_TESTS_FOUND.test(r.output)) {
+  if (!opts.noFallback && files.length && r.code !== 0 && !("envError" in r && r.envError) && NO_TESTS_FOUND.test(r.output)) {
     audit("service", "tests.untargeted", ctx.task.id, { files: files.slice(0, 10), why: "the runner found no tests in the named files" });
     return once([]);
   }
@@ -352,7 +353,7 @@ export function markUntested(ctx: StepCtx, reason: string, fix?: string): void {
 /** The tests line for Teams messages. */
 function testsLine(d: Record<string, any>): string {
   if (d.testsUnavailable) return `⚠️ NOT run on this computer – ${d.testsUnavailable.reason}. The change and its tests were checked by reading only; the PR's CI must pass before merging.${d.testsUnavailable.fix ? `\nTo test locally: ${d.testsUnavailable.fix}` : ""}`;
-  return d.tests?.ran ? (d.tests.passed ? `✅ passed${d.tests.attempts ? ` (attempt ${d.tests.attempts})` : ""}${d.tests.scope ? ` – ${d.tests.scope}` : ""}${d.tests.where ? ` on ${d.tests.where.replace(/^the /, "the ")}` : ""}${d.tests.flaky ? ", one flaky run" : ""}` : "❌ failing") : "no test command in this repo";
+  return d.tests?.ran ? (d.tests.passed ? `✅ passed${d.tests.attempts ? ` (attempt ${d.tests.attempts})` : ""}${d.tests.scope ? ` – ${d.tests.scope}` : ""}${d.tests.where ? ` on ${d.tests.where.replace(/^the /, "the ")}` : ""}${d.tests.flaky ? ", one flaky run" : ""}${d.tests.preexisting ? `, ${d.tests.preexisting} already failing on the base (not this change)` : ""}` : "❌ failing") : "no test command in this repo";
 }
 /**
  * E13: an agent is stuck after its round limit. The item pauses (not fails – "resume" retries from here) with
@@ -525,6 +526,52 @@ async function sourceConflictQuestions(ctx: StepCtx, claims: unknown): Promise<{
   }).filter((q) => !asked.has(q.question.toLowerCase()));
   if (out.length) ctx.save({ sourceConflicts: out.map((q) => q.question) });
   return out;
+}
+
+/**
+ * F4: behaviour the acceptance criteria leave open (the analyst's specGaps) → product questions through the ask-desk.
+ * High impact = the answer changes the API shape, the stored data or what the user sees. Normal mode asks them (up to
+ * `slots`, high impact first); auto mode asks only the high-impact ones – once, with the step's other questions – and
+ * takes the recommended answer for the rest, recorded as an assumption. Gaps are asked once per item: after that the
+ * recorded answer, else the recommended one, is used. Saves data.specGaps = [{question, impact, answer?}].
+ */
+export async function routeSpecGaps(ctx: StepCtx, raw: unknown, slots: number): Promise<{ questions: Question[]; assumed: string[] }> {
+  const gaps = (Array.isArray(raw) ? raw : [])
+    .filter((g: any) => g && typeof g.question === "string" && g.question.trim())
+    .map((g: any) => ({ question: String(g.question).trim(), impact: (g.impact === "high" ? "high" : "low") as "high" | "low", recommended: typeof g.recommended === "string" ? g.recommended.trim() : "" }))
+    .sort((a, b) => (a.impact === b.impact ? 0 : a.impact === "high" ? -1 : 1))
+    .slice(0, 5);
+  if (!gaps.length) return { questions: [], assumed: [] };
+  const { ask } = await import("../knowledge/askDesk.js");
+  const { findDecision } = await import("../knowledge/decisions.js");
+  const canAsk = !ctx.task.data.specGapsAsked && clarifyRoundsLeft(ctx.task, ctx.settings) > 0;
+  const questions: Question[] = [];
+  const assumed: string[] = [];
+  const saved: { question: string; impact: "high" | "low"; answer?: string }[] = [];
+  let left = slots;
+  for (const g of gaps) {
+    const options = g.recommended ? [g.recommended] : [];
+    if (canAsk && left > 0) {
+      const r = await ask(g.question, { itemId: ctx.task.id, projectId: ctx.project.id, kind: "product", impact: g.impact, options });
+      if (r.route === "ask_user") {
+        left--;
+        questions.push({ question: g.question, options: (r.queued?.options?.length ? r.queued.options : options).slice(0, 4) });
+        saved.push({ question: g.question, impact: g.impact });
+        continue;
+      }
+      saved.push({ question: g.question, impact: g.impact, ...(r.answer ? { answer: r.answer } : {}) });
+      if (r.route === "assumption" && r.answer) assumed.push(`${g.question} – assumed: ${r.answer}`);
+      continue;
+    }
+    // asked once already, no question rounds left, or no room in this message: the earlier answer, else the recommended one
+    const d = findDecision(ctx.task.id, g.question);
+    const answer = d?.answer || g.recommended;
+    saved.push({ question: g.question, impact: g.impact, ...(answer ? { answer } : {}) });
+    if (!d && answer) assumed.push(`${g.question} – assumed: ${answer}`);
+  }
+  ctx.save({ specGaps: saved, ...(questions.length ? { specGapsAsked: true } : {}) });
+  if (questions.length || assumed.length) audit("service", "analyse.spec_gaps", ctx.task.id, { asked: questions.length, assumed: assumed.length, high: gaps.filter((g) => g.impact === "high").length });
+  return { questions, assumed };
 }
 
 /**
@@ -880,31 +927,50 @@ function baseLabel(ctx: StepCtx): string {
  * so it costs time only the first time. Undefined when it can't be told (an earlier step fails there, nothing readable).
  */
 const WHOLE_STEP = "the whole step (no test names to compare)";
-async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; fixable?: string; steps: { command: string; env: Record<string, string> }[]; env: Record<string, string> }, upTo: number, wt?: string): Promise<string[] | undefined> {
-  const repo = ctx.project.local.path;
+/**
+ * The commit this work is actually BUILT ON (where it left its base branch), not the branch's latest: stacked work sits
+ * on an older commit of its parent until the final rebase – the parent's later fixes must not count as this change's
+ * failures (20 Nov: KAN-54 fixed its E2E test after KAN-56 was built on it). Undefined when the base can't be found.
+ */
+function baseCommitOf(ctx: StepCtx, wt?: string): string | undefined {
   let base: { sha: string };
-  try { base = G.resolveBase(repo, baseBranchOf(ctx)); } catch { return undefined; }
-  // the commit this work is actually BUILT ON (where it left that branch), not the branch's latest: stacked work sits on
-  // an older commit of its parent until the final rebase – the parent's later fixes must not count as this change's
-  // failures (20 Nov: KAN-54 fixed its E2E test after KAN-56 was built on it)
+  try { base = G.resolveBase(ctx.project.local.path, baseBranchOf(ctx)); } catch { return undefined; }
   if (wt) { const mb = G.git(wt, ["merge-base", "HEAD", base.sha], { allowFail: true }).trim(); if (/^[0-9a-f]{40}$/.test(mb)) base = { sha: mb }; }
+  return base.sha;
+}
+
+/**
+ * A separate folder of the base commit with its own packages (made once per commit; a few per project, the oldest go) –
+ * where the CI jobs and the project's tests are run to tell old failures from new ones. Throws when git can't make it.
+ */
+async function baseFolder(ctx: StepCtx, sha: string): Promise<string> {
+  const repo = ctx.project.local.path;
+  const root = ensureDir(path.join(paths.worktrees(), ".base"));
+  const dir = path.join(root, `${ctx.project.id}-${sha.slice(0, 10)}`);
+  if (!fs.existsSync(dir)) {
+    // a few folders per project (the base branch and the branches stacked work is built on); the oldest go
+    const mine = fs.readdirSync(root).filter((d) => d.startsWith(`${ctx.project.id}-`) && path.join(root, d) !== dir)
+      .map((d) => ({ d, at: (() => { try { return fs.statSync(path.join(root, d)).mtimeMs; } catch { return 0; } })() }))
+      .sort((a, b) => b.at - a.at);
+    for (const { d: old } of mine.slice(2)) { try { G.removeWorktree(repo, path.join(root, old)); } catch { /* best effort */ } fs.rmSync(path.join(root, old), { recursive: true, force: true }); }
+    G.git(repo, ["worktree", "add", "--detach", dir, sha]);
+    for (const f of fs.readdirSync(repo).filter((n) => /^\.env(\..+)?$/.test(n))) { try { fs.copyFileSync(path.join(repo, f), path.join(dir, f)); } catch { /* optional */ } }
+    await ensureNodePackages(dir, repo);            // 21 Nov (B7): the lockfile's shared packages, async
+  }
+  return dir;
+}
+
+async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; fixable?: string; steps: { command: string; env: Record<string, string> }[]; env: Record<string, string> }, upTo: number, wt?: string): Promise<string[] | undefined> {
+  const sha = baseCommitOf(ctx, wt);
+  if (!sha) return undefined;
+  const base = { sha };
   const step = job.steps[upTo];
   const key = `cibase:${ctx.project.id}:${base.sha}:${sha256(`${job.job}|${job.steps.slice(0, upTo + 1).map((x) => x.command).join("|")}`).slice(0, 16)}`;
   const cached = getMeta(key);
   if (cached) { try { return JSON.parse(cached); } catch { /* run again */ } }
-  const root = ensureDir(path.join(paths.worktrees(), ".base"));
-  const dir = path.join(root, `${ctx.project.id}-${base.sha.slice(0, 10)}`);
+  let dir = "";
   try {
-    if (!fs.existsSync(dir)) {
-      // a few folders per project (the base branch and the branches stacked work is built on); the oldest go
-      const mine = fs.readdirSync(root).filter((d) => d.startsWith(`${ctx.project.id}-`) && path.join(root, d) !== dir)
-        .map((d) => ({ d, at: (() => { try { return fs.statSync(path.join(root, d)).mtimeMs; } catch { return 0; } })() }))
-        .sort((a, b) => b.at - a.at);
-      for (const { d: old } of mine.slice(2)) { try { G.removeWorktree(repo, path.join(root, old)); } catch { /* best effort */ } fs.rmSync(path.join(root, old), { recursive: true, force: true }); }
-      G.git(repo, ["worktree", "add", "--detach", dir, base.sha]);
-      for (const f of fs.readdirSync(repo).filter((n) => /^\.env(\..+)?$/.test(n))) { try { fs.copyFileSync(path.join(repo, f), path.join(dir, f)); } catch { /* optional */ } }
-      await ensureNodePackages(dir, repo);            // 21 Nov (B7): the lockfile's shared packages, async
-    }
+    dir = await baseFolder(ctx, base.sha);
     G.cleanCheckOutputs(dir);
     audit("service", "ci.base_compare", ctx.task.id, { job: job.job, base: base.sha.slice(0, 10), command: step.command });
     let out: { code: number; output: string } = { code: 0, output: "" };
@@ -919,7 +985,61 @@ async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; 
   } catch (e: any) {
     logger.warn("base comparison failed", { project: ctx.project.id, job: job.job, error: e.message });
     return undefined;
-  } finally { try { G.cleanCheckOutputs(dir); } catch { /* gone */ } }
+  } finally { try { if (dir) G.cleanCheckOutputs(dir); } catch { /* gone */ } }
+}
+
+/**
+ * F4: the project's own test command, compared with the base like the CI jobs are. The tests that failed here (at most
+ * 30, from test files the output names) are run on the base commit this work is built on; the ones that fail there too
+ * are pre-existing – they never block the change or are blamed on it. Cached per base commit and test files. Undefined
+ * when it can't be told (too many failures, no test files named, the base run could not run or says nothing).
+ */
+export async function compareTestsWithBase(ctx: StepCtx, cmd: string, wt: string, run: { code: number; output: string }): Promise<{ preexisting: string[]; newOnes: string[]; base: string } | undefined> {
+  const mine = failingTestIds(run.output);
+  if (!mine.length || mine.length > 30) return undefined;
+  const files = failedTestFiles(run.output, run.code, wt);
+  if (!files?.length) return undefined;
+  const sha = baseCommitOf(ctx, wt);
+  if (!sha) return undefined;
+  // the same test (its line may have moved): file + name, without the line number
+  const idKey = (s: string) => s.replace(/:\d+(?=\s)/, "");
+  let theirs: string[] | undefined;
+  const key = `testbase:${ctx.project.id}:${sha}:${sha256(`${cmd}|${[...files].sort().join("|")}`).slice(0, 16)}`;
+  const cached = getMeta(key);
+  if (cached) { try { theirs = JSON.parse(cached); } catch { /* run again */ } }
+  if (!theirs) {
+    try {
+      const dir = await baseFolder(ctx, sha);
+      // a test file the base does not have is new with this change: its failures are new by definition
+      const onBase = files.filter((f) => fs.existsSync(path.join(dir, f)));
+      audit("service", "tests.base_compare", ctx.task.id, { base: sha.slice(0, 10), files: onBase.slice(0, 10), failing: mine.length });
+      if (onBase.length) {
+        const out = await runTests(ctx, cmd, dir, onBase, { noFallback: true });   // never the whole suite on the base
+        if (out.envError || (out.code !== 0 && environmentFailure(out.output))) return undefined;
+        theirs = out.code === 0 ? [] : failingTestIds(out.output);
+        if (out.code !== 0 && !theirs.length) return undefined;
+      } else theirs = [];
+      setMeta(key, JSON.stringify(theirs));
+    } catch (e: any) {
+      logger.warn("test base comparison failed", { project: ctx.project.id, error: e.message });
+      return undefined;
+    }
+  }
+  const old = new Set(theirs.map(idKey));
+  return { preexisting: mine.filter((m) => old.has(idKey(m))), newOnes: mine.filter((m) => !old.has(idKey(m))), base: sha.slice(0, 10) };
+}
+
+/** The ids of a run's failures that passed on the re-run (the failed test files when no names can be read). */
+function flakyIds(output: string, files: string[] | undefined): string[] {
+  const ids = failingTestIds(output);
+  return ids.length ? ids.slice(0, 30) : (files ?? []);
+}
+
+/** Pre-existing and flaky test ids of this work (data.testBaseline), merged and kept short. */
+function noteTestBaseline(ctx: StepCtx, add: { preexisting?: string[]; flaky?: string[] }): void {
+  const cur = ctx.task.data.testBaseline ?? {};
+  const merge = (a: unknown, b?: string[]) => [...new Set([...(Array.isArray(a) ? a : []), ...(b ?? [])])].slice(-50);
+  ctx.save({ testBaseline: { preexisting: merge(cur.preexisting, add.preexisting), flaky: merge(cur.flaky, add.flaky) } });
 }
 
 /**
@@ -990,6 +1110,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     if (!checks.ok && checks.needsPerson) return endWith({ ok: false as const, failure: checks.output, rounds: round, needsPerson: checks.needsPerson, personOutput: checks.personOutput, personReport: checks.personReport });
     let flaky = false;
     let untested: string | undefined;
+    const oldTests: string[] = [];
     if (!checks.ok) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${checks.output}`;
     else if (testCmd) {
       const t = await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);
@@ -998,14 +1119,23 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       else if (t.code !== 0) {
         const rerun = failedTestFiles(t.output, t.code, wt);
         const again = await runTests(ctx, testCmd, wt, rerun);
-        if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); }
+        if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
         else {
-          const c = compactOutput(again.output, again.code);
-          failure = `Tests fail:\n${c.failures.length ? c.text : truncate(failingSection(again.output), 4000)}`;
+          // F4: failures the base has too are not this change's – they never block it (like the CI jobs' comparison)
+          const cmp = await compareTestsWithBase(ctx, testCmd, wt, again);
+          if (cmp?.preexisting.length) {
+            noteTestBaseline(ctx, { preexisting: cmp.preexisting });
+            oldTests.push(`the project's tests: ${cmp.preexisting.length} failing on ${baseLabel(ctx)} too – not caused by this change (${cmp.preexisting.slice(0, 3).join("; ")}${cmp.preexisting.length > 3 ? "; …" : ""})`);
+          }
+          if (!cmp || cmp.newOnes.length) {
+            const c = compactOutput(again.output, again.code);
+            const fresh = cmp?.preexisting.length ? `New failures (they pass on ${baseLabel(ctx)}; leave the others alone):\n${cmp.newOnes.slice(0, 20).join("\n")}\n\n` : "";
+            failure = `Tests fail:\n${fresh}${c.failures.length ? c.text : truncate(failingSection(again.output), 4000)}`;
+          }
         }
       }
     }
-    if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: checks.preexisting });
+    if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: oldTests.length ? [...(checks.preexisting ?? []), ...oldTests] : checks.preexisting });
     if (round >= rounds) return endWith({ ok: false as const, failure, rounds: round });
     audit("service", "build.fix_round", ctx.task.id, { when, round: round + 1, failure: truncate(failure, 400) });
     // B2: the same failure as the round before → the strongest model, thinking harder
@@ -1617,8 +1747,15 @@ export const STEPS: Record<string, StepFn> = {
     // C5: the ticket, PRD and Figma disagree – one question per topic, the recommended source first (askDesk rules)
     const conflictQs = await sourceConflictQuestions(ctx, r.data.sourceClaims);
     const open = normaliseQuestions([...conflictQs, ...(r.data.openQuestions ?? [])], 3);
-    if (open.length && clarifyRoundsLeft(ctx.task, ctx.settings) > 0) return { status: "need_info", questions: open, context: "While analysing the requirements" };
-    if (open.length) ctx.save({ assumptions: questionTexts(open) });   // cap reached: proceed, but say so in the plan
+    // F4: behaviour the criteria leave open → product questions (high impact first); the rest are assumptions
+    const gaps = await routeSpecGaps(ctx, r.data.specGaps, Math.max(0, 5 - open.length));
+    const toAsk = [...open, ...gaps.questions.filter((g) => !open.some((q) => q.question === g.question))];
+    if (toAsk.length && clarifyRoundsLeft(ctx.task, ctx.settings) > 0) {
+      if (gaps.assumed.length) ctx.save({ assumptions: [...new Set([...(ctx.task.data.assumptions ?? []), ...gaps.assumed])] });
+      return { status: "need_info", questions: toAsk, context: "While analysing the requirements" };
+    }
+    if (open.length) ctx.save({ assumptions: [...questionTexts(open), ...gaps.assumed] });   // cap reached: proceed, but say so in the plan
+    else if (gaps.assumed.length) ctx.save({ assumptions: [...new Set([...(ctx.task.data.assumptions ?? []), ...gaps.assumed])] });
     return { status: "ok" };
   },
 
@@ -1857,7 +1994,8 @@ export const STEPS: Record<string, StepFn> = {
         return done({ implementation: r.data, tests: { ran: false, ...(u ? { unavailable: u.reason } : {}) }, checks: checks.ran }, u ? `not tested on this computer: ${u.reason}` : "no test command");
       }
       const t = await runTests(ctx, testCmd, wt);
-      let green: { flaky?: boolean; where?: string; scope?: string } | undefined = t.code === 0 ? { scope: t.scope, where: t.where } : undefined;
+      let green: { flaky?: boolean; where?: string; scope?: string; preexisting?: number } | undefined = t.code === 0 ? { scope: t.scope, where: t.where } : undefined;
+      let fresh = "";
       if (!green) {
         // The test command itself could not run here (missing Python, database or Docker…): that says nothing about the code.
         const env = t.envError ? `no safe test database – ${t.envError}` : environmentFailure(t.output);
@@ -1869,7 +2007,14 @@ export const STEPS: Record<string, StepFn> = {
         // all 14 files cost another 20 minutes); everything when the failures can't be read from the output
         const rerun = failedTestFiles(t.output, t.code, wt);
         const again = await runTests(ctx, testCmd, wt, rerun);
-        if (again.code === 0) { green = { flaky: true, where: again.where }; noteFlaky(ctx, rerun); }
+        if (again.code === 0) { green = { flaky: true, where: again.where }; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
+        else {
+          // F4: failures the base commit has too are not this change's – they never cost an AI round
+          const cmp = await compareTestsWithBase(ctx, testCmd, wt, again);
+          if (cmp?.preexisting.length) noteTestBaseline(ctx, { preexisting: cmp.preexisting });
+          if (cmp && !cmp.newOnes.length) green = { scope: t.scope, where: again.where, preexisting: cmp.preexisting.length };
+          else if (cmp?.preexisting.length) fresh = `New failures (they pass on ${baseLabel(ctx)}; leave the others alone):\n${cmp.newOnes.slice(0, 20).join("\n")}\n\n`;
+        }
       }
       if (green) {
         // B3: before the step is done, the latest base and the full CI once – lint / E2E problems surface here, not at
@@ -1878,11 +2023,13 @@ export const STEPS: Record<string, StepFn> = {
         if (ci) { const stop = failed(i, ci, { before, summary }); if (stop) return stop; continue; }
         return green.flaky
           ? done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, flaky: true, where: green.where }, checks: checks.ran }, "tests passed on re-run (flaky)")
-          : done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, scope: green.scope, where: green.where }, checks: checks.ran }, `tests passed (attempt ${i}, ${green.scope})`);
+          : green.preexisting
+            ? done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, scope: green.scope, where: green.where, preexisting: green.preexisting }, checks: checks.ran }, `tests pass except ${green.preexisting} that fail on ${baseLabel(ctx)} too (attempt ${i})`)
+            : done({ implementation: r.data, tests: { ran: true, passed: true, attempts: i, scope: green.scope, where: green.where }, checks: checks.ran }, `tests passed (attempt ${i}, ${green.scope})`);
       }
       // only the failures with file:line (about 1.5 KB) when the output is recognised; else the failing section
       const c = compactOutput(t.output, t.code);
-      const stop = failed(i, c.failures.length ? c.text : truncate(failingSection(t.output), 4000), { before, summary });
+      const stop = failed(i, `${fresh}${c.failures.length ? c.text : truncate(failingSection(t.output), 4000)}`, { before, summary });
       if (stop) return stop;
     }
     return giveUp(`${loops} attempts to make the tests and checks pass`);
@@ -1894,7 +2041,7 @@ export const STEPS: Record<string, StepFn> = {
     const kinds: string[] = ctx.params.reviewers ?? ["code", "security", "qa"];
     const focus: Record<string, string> = {
       // 21 Nov (C1): the existing pieces found before planning are in the design document's Decisions
-      code: "Focus: correctness, readability, adherence to project standards, unnecessary complexity. New code that duplicates an existing helper, component or endpoint listed in the design document (\"Existing code to reuse\") is a finding (major) – it should reuse or extend it.",
+      code: "Focus: correctness, readability, adherence to project standards, unnecessary complexity. New code that duplicates an existing helper, component or endpoint listed in the design document (\"Existing code to reuse\") is a finding (major) – it should reuse or extend it. Silent no-op (major): an equality / \"same edit\" / dedupe short-circuit that ignores a field the request carries (a reason, notes, metadata) – quote the comparison and the ignored field. Unused path (major): new behaviour added on a route or handler that the callers in this diff or the contract do not use.",
       security: "Focus: input validation, authz, injection, secrets, unsafe data handling, money/PII handling.",
       qa: "Focus: are all acceptance criteria implemented and tested? Missing edge cases?",
       combined: "Check correctness, security and whether the ticket is fully implemented and tested.",
@@ -1918,11 +2065,14 @@ export const STEPS: Record<string, StepFn> = {
     const contract = `${leadTask?.data.contract ? `\n\n## Contract with the other repositories (this repository's side must match it)\n${contractText(leadTask.data.contract)}` : ""}${untested}`;
     // 21 Nov (lessons): the reviewers see what earlier work in this repository taught (they do not get the context pack)
     const lessons = lessonsBlock(ctx.project);
+    // F4: money held as a float in the diff goes to the code reviewer as findings to confirm (with their evidence)
+    let money = "";
+    try { const m = scanMoney(G.diffAgainst(wt, ctx.task.data.baseSha), wt, ctx.task.data.baseSha); if (m.findings.length) money = `\n\n## Money scan of the diff (confirm each; a major one must be fixed)\n${m.findings.slice(0, 15).map(numericFindingText).join("\n")}`; } catch { /* a scan never breaks the review */ }
     for (let round = 0; round <= rounds; round++) {
       const diff = truncate(G.diffAgainst(wt, ctx.task.data.baseSha), 30_000);
       const doc = designDocFor(ctx.task, "reviews");
       const out = await Promise.all(pending.map((k) => ctx.agent(`reviewer:${k}`,
-        `${focus[k] ?? ""}\n\n${rulesBlock(ctx.project, 3000)}${lessons ? `\n\n${lessons}` : ""}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}`)));
+        `${focus[k] ?? ""}${k === "code" ? money : ""}\n\n${rulesBlock(ctx.project, 3000)}${lessons ? `\n\n${lessons}` : ""}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}`)));
       pending.forEach((k, i) => (results[k] = out[i].data));
       // 21 Nov (lessons): the first round's findings are counted per repository; one that comes back on a 2nd ticket becomes a lesson
       if (round === 0) { try { noteReviewFindings(ctx.project, ctx.task.source_ref ?? ctx.task.id, Object.fromEntries(pending.map((k) => [k, results[k] ?? {}]))); } catch { /* best effort */ } }
@@ -2021,10 +2171,22 @@ export const STEPS: Record<string, StepFn> = {
     if (attributionHits(log).length) return { status: "fail", reason: `Hard rule: a commit message or author mentions Claude/AI (${attributionHits(log).join(", ")})` };
     const secrets = scanDiff(diff);
     if (secrets.length) return { status: "fail", reason: `Possible secrets in the change: ${secrets.map((s) => `${s.rule} in ${s.file}`).join(", ")}` };
+    // F4: money held as a float – major (an unresolved finding) when the repo already keeps money exactly, else a warning
+    const money = scanMoney(diff, wt, ctx.task.data.baseSha);
+    ctx.save({ scans: { ...(ctx.task.data.scans ?? {}), numeric: money.findings.map(({ file, line, detail, severity }) => ({ file, line, detail, severity })) } });
+    { const majors = money.findings.filter((f) => f.severity === "major");
+      const others = (ctx.task.data.unresolvedIssues ?? []).filter((x: any) => x?.reviewer !== "money-scan");
+      if (majors.length || others.length !== (ctx.task.data.unresolvedIssues ?? []).length) ctx.save({ unresolvedIssues: [...others, ...majors.map((f) => ({ reviewer: "money-scan", severity: "major", file: `${f.file}:${f.line}`, description: f.detail }))] }); }
     const stat = G.diffStat(wt, ctx.task.data.baseSha);
     const files = G.changedFiles(wt, ctx.task.data.baseSha);
     const protectedHits = policyProtectedHits(files);
     const warnings: string[] = [];
+    if (money.findings.length) {
+      const list = money.findings.slice(0, 5).map((f) => `${f.file}:${f.line} (${f.detail.split(": `")[0]})`).join("; ");
+      warnings.push(money.convention
+        ? `Money stored as a float (${money.findings.length}) – the repo keeps money exactly (${money.convention}): ${list}`
+        : `Money stored as a float (${money.findings.length}) – worth a look: ${list}`);
+    }
     // E9: a very large change – suggest splitting it along the plan's parts (one PR each is easier to review)
     if (stat.added + stat.removed > ctx.settings.limits.maxDiffLines) {
       const parts = (ctx.task.data.plan?.steps ?? []).filter((s: string) => /^Part \d+/i.test(String(s))).length;

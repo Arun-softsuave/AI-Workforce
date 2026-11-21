@@ -7,6 +7,7 @@ import { clients } from "../connectors/registry.js";
 import type { PrReviewInfo } from "../connectors/github.js";
 import * as G from "../git/git.js";
 import { scanDiff } from "../git/secretScan.js";
+import { scanMoney } from "../git/numericScan.js";
 import { buildContextPack } from "../brain/brain.js";
 import { lessonFromCiFix, verifyLessons } from "../brain/lessons.js";
 import { stripAttribution, attributionHits, attributionInDiff } from "../core/attribution.js";
@@ -576,6 +577,11 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       if (!g.ok) return stuckResult(ctx, { step: "fix_gate", failed: failureSummary(g.failure), tried: `${g.rounds} fix rounds on every CI check and the whole suite` });
       ctx.save({ fixVerifiedHead: G.headSha(wt), fixCheckNotes: [...stillRed, ...(g.preexisting ?? []).map((p) => `Already failing on the base branch: ${p}`), ...(g.notRun ?? []).map((n) => `Not run here: ${n}`), ...(g.flaky ? ["A test failed once and passed on the re-run (flaky)"] : [])] });
     }
+    // F4: money held as a float in the fix – shown with the fix before you approve the push (major when the repo keeps money exactly)
+    if (G.headSha(wt) !== ctx.task.data.baseSha) {
+      const money = scanMoney(G.diffAgainst(wt, ctx.task.data.baseSha), wt, ctx.task.data.baseSha);
+      ctx.save({ scans: { ...(ctx.task.data.scans ?? {}), numeric: money.findings.map(({ file, line, detail, severity }) => ({ file, line, detail, severity })) } });
+    }
     const d = ctx.task.data;
     const binding = { repo: d.fix.repo, branch: d.prHeadRef, baseSha: d.baseSha, headSha: G.headSha(wt), diffHash: G.diffHash(wt, d.baseSha) };
     const ap = requestApproval(ctx.task.id, "push_fixes", binding);
@@ -649,6 +655,8 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       if (attributionHits(log).length) return { status: "fail", reason: "Hard rule: a commit message mentions Claude/AI" };
       const secrets = scanDiff(diff);
       if (secrets.length) return { status: "fail", reason: `Possible secrets in the change: ${secrets.map((s) => `${s.rule} in ${s.file}`).join(", ")}` };
+      // F4: money as a float never blocks a push you approved (it was shown before) – it is recorded with its evidence
+      { const money = scanMoney(diff, wt, d.baseSha).findings; if (money.length) audit("service", "scan.numeric", ctx.task.id, { findings: money.slice(0, 10) }); }
       try { G.git(wt, ["push", "--quiet", url, `HEAD:refs/heads/${d.prHeadRef}`], { extraHeader: gh.gitAuthHeader() }); }   // never forced
       catch (e: any) { const refused = G.pushRefusal(e, d.fix.repo, d.prHeadRef); if (!refused) throw e; return { status: "pause", reason: refused }; }
       pushedSha = G.headSha(wt);
@@ -817,7 +825,9 @@ export function fixPreview(t: Task): string {
   const tests = d.testsUnavailable ? `⚠️ not run on this computer – ${d.testsUnavailable.reason}` : d.tests?.ran ? (d.tests.passed ? "✅ passed" : "❌ failing") : d.implementation ? "no test command" : "no code change";
   const reviews = Object.entries(d.reviews ?? {}).map(([k, v]: any) => `${k} ${v.pass ? "✅" : "⚠️"}`).join(" · ");
   const ci = d.fixVerifiedHead ? `✅ every CI check and the whole test suite passed on this computer${(d.fixCheckNotes ?? []).length ? `\n${(d.fixCheckNotes as string[]).map((x) => `  - ${x}`).join("\n")}` : ""}` : "";
-  blocks.push(`**🔎 Checks**\n- **Tests:** ${tests}${ci ? `\n- **CI before pushing:** ${ci}` : ""}${reviews ? `\n- **Review:** ${reviews}` : ""}`);
+  const money: any[] = d.scans?.numeric ?? [];
+  const moneyLine = money.length ? `\n- **Money as a float:** ${money.slice(0, 5).map((f) => `[${f.severity}] ${f.file}:${f.line} – ${f.detail}`).join("; ")}${money.length > 5 ? ` (+${money.length - 5} more)` : ""}` : "";
+  blocks.push(`**🔎 Checks**\n- **Tests:** ${tests}${ci ? `\n- **CI before pushing:** ${ci}` : ""}${reviews ? `\n- **Review:** ${reviews}` : ""}${moneyLine}`);
   if ((d.ciPending ?? []).length) blocks.push(`⏳ **Still running on GitHub:** ${d.ciPending.join(", ")} – checked again after the push.`);
   const onlyCi = items.every((i) => i.kind === "check");
   blocks.push(onlyCi

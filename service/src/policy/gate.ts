@@ -262,6 +262,9 @@ export interface DecideCtx extends GateCtx {
   confidence?: number;
   /** a question: "product" decisions with low confidence stay with you */
   questionKind?: "fact" | "product";
+  /** F4: a product question's impact – "high" (API shape, stored data, what the user sees) always asks; "low" is
+   *  decided with the recommended answer (an assumption) */
+  impact?: "high" | "low";
 }
 
 /** Kinds auto mode never decides (Phase D, agreed with the user). */
@@ -375,6 +378,7 @@ export function decide(kind: DecideKind, item: ItemRef, ctx: DecideCtx = {}): De
     if (row?.u && JSON.parse(row.u)?.[kind]) return ask("you took this decision back earlier, so I ask you");
   } catch { /* no item */ }
   if (kind === "design_frame" && !(Number(ctx.confidence ?? 0) >= 0.7)) return ask("the matcher was not sure enough (below 0.7)");
-  if (kind === "question" && ctx.questionKind === "product" && Number(ctx.confidence ?? 0) < 0.5) return ask("a product decision I am not sure about");
+  if (kind === "question" && ctx.questionKind === "product" && ctx.impact === "high") return ask("a product decision that changes the API, the stored data or what users see");
+  if (kind === "question" && ctx.questionKind === "product" && ctx.impact !== "low" && Number(ctx.confidence ?? 0) < 0.5) return ask("a product decision I am not sure about");
   return { proceed: true, why: AUTO_WHY[kind] ?? "auto mode", auto: true };
 }
