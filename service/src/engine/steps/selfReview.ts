@@ -24,8 +24,9 @@ import { audit } from "../../core/db.js";
 import { truncate } from "../../core/util.js";
 import * as G from "../../git/git.js";
 import { getProject } from "../../core/config.js";
-import { getTask, partsOf, type Task } from "../tasks.js";
+import { getTask, partsOf, mergeData, type Task } from "../tasks.js";
 import { criteriaStatus } from "../evidence.js";
+import { fixHint } from "./crossContract.js";
 import type { StepCtx, StepResult } from "../steps.js";
 
 export type Verdict = "ready" | "blocked" | "needs_you";
@@ -52,6 +53,10 @@ const short = (s: unknown, max = 200) => truncate(String(s ?? "").replace(/\s+/g
 const sev = (s: unknown): Severity => { const v = String(s ?? "").toLowerCase(); return v === "blocker" || v === "critical" || v === "high" ? "blocker" : v === "major" || v === "medium" ? "major" : "minor"; };
 const arr = (x: unknown): any[] => (Array.isArray(x) ? x : []);
 const label = (t: ReviewTask) => t.project_id ?? t.id;
+/** Review entries whose checks have their own section (money scan → data.scans, live check → data.liveVerify) – listed once. */
+const OWN_SECTION = new Set(["money-scan", "live"]);
+/** The design gate's area for a responsive blocker (design_check.ts responsiveDifferences). */
+const RESPONSIVE_AREA = /^Responsive ›/;
 
 /** The words in a finding that say what kind of mistake it is (generic; the topic picks the lesson). */
 function topicOf(text: string, fallback: Topic): Topic {
@@ -106,13 +111,16 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
     const numeric = sd.scans?.numeric;
     if (!sd.scans) missing(`${who}number and money handling was not scanned`, false);
     else for (const x of arr(numeric)) findings.push({ severity: x.severity ? sev(x.severity) : "major", finding: `${who}${short(x.detail, 240)}`, evidence: `${short(x.file, 160)}${x.line ? `:${x.line}` : ""}`, fix: "Use exact decimal types for money and quantities", topic: "money", repo: s.project_id });
-    if (sd.designGate?.blockers?.length && !sd.designAccepted) for (const b of arr(sd.designGate.blockers)) findings.push({ severity: "major", finding: `${who}design differs: ${short(b, 220)}`, evidence: "design check (Figma frame vs app)", fix: "Match the design or accept it (\"accept design\")", topic: "design", repo: s.project_id });
+    // the responsive check's blockers join the design gate as "Responsive › <view>" – they are listed from data.responsive
+    if (sd.designGate?.blockers?.length && !sd.designAccepted) for (const b of arr(sd.designGate.blockers).filter((x) => !RESPONSIVE_AREA.test(String(x)))) findings.push({ severity: "major", finding: `${who}design differs: ${short(b, 220)}`, evidence: "design check (Figma frame vs app)", fix: "Match the design or accept it (\"accept design\")", topic: "design", repo: s.project_id });
+    if (sd.designAccepted?.blockers?.length) notTested.push(`${who}design differences accepted by ${short(sd.designAccepted.by ?? "you", 60)}: ${arr(sd.designAccepted.blockers).length} (listed in the PR)`);
     if (sd.baseSha || opts.heads?.[label(s)]) how.push(`${who}branch ${s.branch ?? "(local)"}${opts.heads?.[label(s)] ? ` at ${opts.heads[label(s)].slice(0, 7)}` : ""}${sd.baseSha ? `, base ${String(sd.baseSha).slice(0, 7)}` : ""}`);
   }
   // open review findings: each repository's, and the lead's own (contract issues that could not be fixed are kept there)
   for (const s of parts.length ? [task, ...parts] : [task]) {
     const who = parts.length && s !== task ? `${label(s)}: ` : "";
     for (const x of arr(s.data?.unresolvedIssues)) {
+      if (OWN_SECTION.has(String(x?.reviewer)) || (x?.reviewer === "design" && RESPONSIVE_AREA.test(String(x.file ?? "")))) continue;
       const text = short(x.description, 300);
       if (!text) continue;
       findings.push({ severity: sev(x.severity), finding: `${who}${text}`, evidence: `${x.reviewer ?? "review"} review${x.file ? ` – ${short(x.file, 120)}` : ""}`, fix: short(x.fix ?? `Fix: ${text}`, 240), topic: topicOf(text, x.reviewer === "contract" ? "contract" : "review"), repo: s === task && parts.length ? undefined : s.project_id });
@@ -146,7 +154,7 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
       // our own side's leftovers are also kept as unresolved issues (reviewer "contract") – listed once
       if (!text || findings.some((f) => f.finding.endsWith(text))) continue;
       findings.push({ severity: sev(x.severity), finding: `${text}${x.with ? ` (with ${x.with})` : ""}`, evidence: short(arr(x.evidence).join(" | ") || x.consumerRef || x.producerRef || "contract scan", 260),
-        fix: short(x.fix ?? `${x.repo ? `${x.repo} must change: ` : ""}make both sides use the same route, fields and events`, 240), topic: topicOf(text, "contract"), repo: x.repo });
+        fix: short(x.fix ?? `${x.repo ? `${x.repo} must change: ` : ""}${(x.kind && x.name ? fixHint(x) : undefined) ?? "make both sides use the same route, fields and events"}`, 240), topic: topicOf(text, "contract"), repo: x.repo });
     }
     if (arr(cc.accepted).length) notTested.push(`contract differences you accepted: ${arr(cc.accepted).length}`);
     if (!related.length) works.push("no related tickets in the paired repositories");
@@ -154,8 +162,10 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
 
   // ---------------------------------------------------------------- live click-through with both branches (F3)
   const lv = pick(task, parts, "liveVerify");
+  // the live step's convention: ran=false + ok=true → not applicable (e.g. no web frontend); ran=false + ok=false → could not run
   if (!lv) missing("the live click-through (both branches running, save and read back) did not run", true);
-  else if (lv.skipped || !lv.ran) missing(`the live click-through was skipped${lv.cause ? ` (${short(lv.cause, 200)})` : ""}`, false);
+  else if (!lv.ran && lv.ok) how.push(`live click-through: not applicable${lv.skipped ? ` (${short(lv.skipped, 200)})` : ""}`);
+  else if (!lv.ran) missing(`the live click-through could not run${lv.cause ? ` (${short(lv.cause, 200)})` : ""} – the criteria stay unverified by it`, true);
   else {
     const pr = lv.pairing;
     if (pr) how.push(`live: frontend at ${String(pr.frontendSha ?? "?").slice(0, 7)}${pr.backendProject ? ` with ${pr.backendProject}` : ""}${pr.backendSha ? ` at ${String(pr.backendSha).slice(0, 7)}` : ""}${pr.how ? ` (${short(pr.how, 120)})` : ""}`);
@@ -176,11 +186,14 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
   missing("real concurrency (two people saving the same thing at once) was not exercised", false);
 
   // ---------------------------------------------------------------- screen widths (F3)
+  // data.responsive = { ran, issues[{view, kind: "missing_control" | "overflow", detail, accepted?}] } (design_check.ts); every
+  // open issue is a blocker there too (same gate). Accepted: by the plan's risks or an accepted gap, or "accept design".
   const rs = pick(task, parts, "responsive");
+  const designAccepted = !!(d.designAccepted ?? sides.find((s) => s.data?.designAccepted)?.data?.designAccepted);
   if (!rs || !rs.ran) missing("screen widths (phone, tablet, desktop) were not checked", false);
   else {
-    const open = arr(rs.issues).filter((x) => !x.accepted);
-    for (const x of open) findings.push({ severity: /control|missing|hidden/i.test(String(x.kind)) ? "blocker" : "major", finding: `${short(x.view, 40)}: ${short(x.kind, 40)} – ${short(x.detail, 200)}`, evidence: `responsive check at ${short(x.view, 40)}`, fix: "Make the layout work at that width (wrap, scroll or stack; keep every control)", topic: "responsive" });
+    const open = designAccepted ? [] : arr(rs.issues).filter((x) => !x.accepted);
+    for (const x of open) findings.push({ severity: "blocker", finding: `${short(x.view, 40)}: ${short(x.kind, 40)} – ${short(x.detail, 200)}`, evidence: `responsive check at ${short(x.view, 40)}`, fix: "Make the layout work at that width (wrap, scroll or stack; keep every control)", topic: "responsive" });
     if (!open.length) works.push("no overflow or missing controls at the checked widths");
   }
 
@@ -202,7 +215,8 @@ export function buildSelfReview(task: ReviewTask, parts: ReviewTask[] = [], opts
   for (const g of arr(pick(task, parts, "gaps")).filter((x) => x && !x.accepted)) {
     findings.push({ severity: "major", finding: `admitted gap: ${short(g.text, 220)}`, evidence: short(`${g.source ?? "summary"}${g.ref ? ` – ${g.ref}` : ""}`, 200), fix: `Fix it, or say "accept gaps ${ref}"`, topic: topicOf(String(g.text), "gap") });
   }
-  for (const q of arr(pick(task, parts, "specGaps")).filter((x) => x && !x.answer)) {
+  const answered = (q: string) => [task, ...parts].some((s) => arr(s.data?.clarifications).some((c) => arr(c?.questions).map(String).includes(q)));
+  for (const q of arr(pick(task, parts, "specGaps")).filter((x) => x && !x.answer && !answered(String(x.question)))) {
     findings.push({ severity: "major", finding: `open question: ${short(q.question, 220)}`, evidence: short(q.impact ?? "not in the ticket", 200), fix: "Answer it, or decide the behaviour", topic: "question" });
   }
 
@@ -281,6 +295,16 @@ export async function selfReviewStep(ctx: StepCtx): Promise<StepResult> {
   for (const s of sides) {
     if (!s.worktree || !fs.existsSync(s.worktree)) continue;
     try { heads[s.project_id] = G.headSha(s.worktree); } catch { /* not a repository */ }
+    // the money scan runs at prepublish too (after this step) – scan here when nothing recorded it yet, so it is not "not scanned"
+    if (!s.data.scans && s.data.baseSha) {
+      try {
+        const { scanMoney } = await import("../../git/numericScan.js");
+        const m = scanMoney(G.diffAgainst(s.worktree, s.data.baseSha), s.worktree, s.data.baseSha);
+        const scans = { numeric: m.findings.map(({ file, line, detail, severity }) => ({ file, line, detail, severity })) };
+        if (s.id === t.id) ctx.save({ scans }); else mergeData(s.id, { scans });
+        s.data = { ...s.data, scans };
+      } catch { /* a scan never breaks the step */ }
+    }
     try {
       const { ciNotCheckedLocally, detectCiPipeline } = await import("../../brain/ciPipeline.js");
       const changed = s.data.baseSha ? G.changedFiles(s.worktree, s.data.baseSha) : undefined;

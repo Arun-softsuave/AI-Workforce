@@ -131,12 +131,12 @@ test("needsConcurrencyTest: criteria about concurrency, queues, conflicts, versi
 
 // ================================================================ the project's test failures compared with the base
 
-/** A tiny test runner: each tests/*.test.js line "name PASS|FAIL"; prints pytest-style FAILED lines. */
+/** A tiny test runner: each tests/*.test.js line "name PASS|FAIL"; prints pytest-style FAILED lines (CRLF-safe: git may check files out with core.autocrlf). */
 const RUNNER = `const fs = require("fs"), path = require("path");
 let files = process.argv.slice(2).filter((a) => a !== "--");
 if (!files.length) files = fs.readdirSync("tests").filter((f) => f.endsWith(".test.js")).map((f) => "tests/" + f);
 let failed = 0, passed = 0;
-for (const f of files) for (const l of fs.readFileSync(f, "utf8").split("\\n").filter(Boolean)) {
+for (const f of files) for (const l of fs.readFileSync(f, "utf8").split(/\\r?\\n/).filter(Boolean)) {
   const [name, verdict] = l.split(" ");
   if (verdict === "FAIL") { failed++; console.log("FAILED " + f + "::" + name + " - AssertionError: boom"); } else passed++;
 }

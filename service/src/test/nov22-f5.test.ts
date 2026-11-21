@@ -58,9 +58,12 @@ test("F5: absent data – everything is under Not tested and the verdict is not 
   for (const re of [/no test run is recorded/, /live click-through .* did not run/, /related tickets .* not compared/, /screen widths/, /real concurrency/, /no acceptance criterion has evidence/, /not compared with the base branch/, /money handling was not scanned/]) assert.match(nt, re);
   assert.match(r.markdown, /\| 1 \| Users can export a list \| unverified \| none \|/, "criteria without evidence are shown as unverified");
   assert.ok(r.fixes.some((f) => /^Test it: .*live click-through/.test(f)));
-  // a skipped live run says why, and is not tested
-  const s = buildSelfReview({ id: "t3", data: { liveVerify: { ran: false, ok: false, skipped: true, cause: "no frontend in this ticket", checks: [] } } });
-  assert.ok(s.notTested.some((x) => /skipped \(no frontend in this ticket\)/.test(x)));
+  // the live step's convention (liveVerify.ts): ran=false + ok=true is "not applicable", ran=false + ok=false "could not run"
+  const s = buildSelfReview({ id: "t3", data: { liveVerify: { ran: false, ok: true, skipped: "no web frontend in this ticket", checks: [] } } });
+  assert.ok(!s.notTested.some((x) => /live click-through/.test(x)), "not applicable is not 'not tested'");
+  assert.ok(s.markdown.includes("live click-through: not applicable (no web frontend in this ticket)"));
+  const c = buildSelfReview({ id: "t3b", data: { liveVerify: { ran: false, ok: false, cause: "the backend did not start", checks: [] } } });
+  assert.ok(c.essentialMissing.some((x) => /could not run \(the backend did not start\)/.test(x)), "could not run is essential");
 });
 
 test("F5: blockers – a failed read-back, a contract mismatch, a missing control and a missing criterion make it blocked", () => {
@@ -68,7 +71,7 @@ test("F5: blockers – a failed read-back, a contract mismatch, a missing contro
     ...FULL,
     liveVerify: { ...FULL.liveVerify, ok: false, checks: [{ criterion: "Every correction appears in the history", path: "/records", ok: true, detail: "saved", net: [{ method: "PATCH", url: "/api/records/1", status: 200 }], readBack: { path: "/api/records/1/history", ok: false, detail: "no new history entry after the save" } }] },
     crossContract: { related: [], open: [{ kind: "route", severity: "blocker", name: "PATCH /records/{}", message: "The screen calls PATCH /api/records/{id}, but the new logic is only on POST /api/records/{id}/correct.", evidence: ["web:public/records.js:14", "api:app/records.py:112"], repo: "web", with: "KAN-2" }] },
-    responsive: { ran: true, issues: [{ view: "390", kind: "missing-control", detail: "Edit button is outside the visible area" }, { view: "768", kind: "overflow", detail: "table wider than the screen", accepted: true }] },
+    responsive: { ran: true, issues: [{ view: "390", kind: "missing_control", detail: "Edit button is outside the visible area" }, { view: "768", kind: "overflow", detail: "table wider than the screen", accepted: true }] },
     criteria: [{ text: "Every correction appears in the history", status: "missing", evidence: [] }],
     gaps: [{ id: "g2", text: "History only written on the action route", source: "implementer summary" }],
     scans: { numeric: [{ file: "app/models.py", line: 12, detail: "money stored as float", severity: "major" }] },
@@ -169,4 +172,25 @@ test("F6: the sample app has the two-route resource, the PATCH-calling screen, t
   assert.match(html, /overflow: hidden/);
   assert.match(html, /min-width: 860px/, "wider than a 390px phone");
   assert.match(fs.readFileSync(path.join(dir, "frontend", "src", "server.mjs"), "utf8"), /for await \(const c of req\)/, "saves pass their body on");
+});
+
+test("F5: checks with their own section are listed once (money scan, live check, responsive in the design gate)", () => {
+  const r = buildSelfReview({ id: "t9", data: {
+    ...FULL,
+    scans: { numeric: [{ file: "app/models.py", line: 3, detail: "price held as a float", severity: "major" }] },
+    responsive: { ran: true, issues: [{ view: "phone", kind: "overflow", detail: "table scrolls sideways" }] },
+    designGate: { blockers: ["Responsive › phone: expected no sideways scroll or clipped content, the app shows table scrolls sideways"] },
+    unresolvedIssues: [
+      { reviewer: "money-scan", severity: "major", file: "app/models.py:3", description: "price held as a float" },
+      { reviewer: "live", severity: "blocker", file: "/records", description: "save – 500" },
+      { reviewer: "design", severity: "blocker", file: "Responsive › phone", description: "expected no sideways scroll" },
+    ],
+  } });
+  assert.equal(r.findings.filter((f) => /float/.test(f.finding)).length, 1);
+  assert.equal(r.findings.filter((f) => /sideways/.test(f.finding)).length, 1);
+  assert.ok(!r.findings.some((f) => /save – 500/.test(f.finding)), "live entries come from data.liveVerify");
+  assert.ok(r.findings.some((f) => f.topic === "responsive" && f.severity === "blocker"), "an overflow is a blocker, as in the design gate");
+  const acc = buildSelfReview({ id: "t10", data: { ...FULL, responsive: { ran: true, issues: [{ view: "phone", kind: "overflow", detail: "x" }] }, designAccepted: { by: "auto mode", blockers: ["Responsive › phone: x"] } } });
+  assert.ok(!acc.findings.some((f) => f.topic === "responsive"), "accepted design differences are not findings");
+  assert.ok(acc.notTested.some((x) => /design differences accepted by auto mode: 1/.test(x)));
 });
