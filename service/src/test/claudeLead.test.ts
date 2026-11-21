@@ -82,3 +82,13 @@ test("leadOf finds the lead from the lead or a part, only when it has a session"
   assert.equal(leadOf("CL-3")?.id, lead.id);
   assert.equal(leadOf(part.id)?.id, lead.id, "a part's PR finds its lead");
 });
+
+test("L1 / L16 / L15: the lead keeps going while it waits for helpers, stops on a usage limit, and may read its temp output", async () => {
+  const { LEAD_CONTINUATIONS, CONTINUE_LEAD, USAGE_LIMIT, LEAD_TEMP_DIR } = await import("../engine/steps/claudeLead.js");
+  assert.ok(LEAD_CONTINUATIONS >= 20, "more than 2 nudges");
+  assert.match(CONTINUE_LEAD, /not a request to stop/);
+  assert.ok(USAGE_LIMIT.test("You've hit your 5-hour limit · resets 9pm (Asia/Kolkata)"));
+  assert.ok(USAGE_LIMIT.test("rate_limit_error"));
+  assert.ok(!USAGE_LIMIT.test("The backend tests passed"));
+  assert.ok(LEAD_TEMP_DIR.endsWith("claude"));
+});

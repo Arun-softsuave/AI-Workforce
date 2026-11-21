@@ -12,13 +12,14 @@
  * session (data.lead.sessionId) with what happened while it waited.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { loadSettings, getProject, type ProjectConfig } from "../../core/config.js";
 import { serviceRoot } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
 import * as G from "../../git/git.js";
-import { agentEnv, agentWatchdog, modelFor, splitUsage, untrusted, UNTRUSTED_RULE, MAX_CONTINUATIONS } from "../../agents/runner.js";
+import { agentEnv, agentWatchdog, modelFor, splitUsage, untrusted, UNTRUSTED_RULE } from "../../agents/runner.js";
 import { activityFromSdkMessage, recordActivity } from "../../live/activity.js";
 import { pendingChanges, markChangesApplied, latestApproval } from "../../approvals/approvals.js";
 import { addUsage, createTask, getTask, jiraKey, mergeData, partsOf, transition, updateTask, type Task } from "../tasks.js";
@@ -65,6 +66,14 @@ How you work:
 
 Never: push, open pull requests, merge, run gh, change branches, or write outside the given repository folders – the system does publishing after the user approves. Never mention AI, Claude or any assistant in code, comments, commits or docs.
 Report progress with report_progress at each milestone (understood, planned, building, reviewing, verifying).`;
+
+/** L1: how often a lead that ended its turn without an outcome is told to carry on (it waits for its helpers). */
+export const LEAD_CONTINUATIONS = 25;
+export const CONTINUE_LEAD = "Carry on with the ticket. If your helpers are still working, wait for their results (read their reports or the test output), then continue. Call ask_user or request_plan_approval only if you need the user; call finish only when everything is built, reviewed and verified. This is not a request to stop.";
+/** A Claude usage / rate limit – continuing would only fail again. */
+export const USAGE_LIMIT = /hit your .{0,20}limit|usage limit|rate.?limit|resets \d/i;
+/** Where Claude Code writes background-task output (L15). */
+export const LEAD_TEMP_DIR = path.join(os.tmpdir(), "claude");
 
 /** Lookup calls one lead turn may make (the broker's default of 40 is sized for one small agent). */
 export const LEAD_LOOKUP_CALLS = 400;
@@ -218,7 +227,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         options: {
           model: modelFor("large"),
           cwd: dirs[0],
-          additionalDirectories: dirs.slice(1),
+          // L15: Claude Code writes background-task output under the temp folder – the lead must be able to read its own
+          // test results there (writes outside the worktrees stay blocked by the hooks)
+          additionalDirectories: [...dirs.slice(1), LEAD_TEMP_DIR],
           systemPrompt: `${LEAD_SYSTEM}\n\n${LT.LEAD_TOOLS_RULE}\n\n${MODE_RULE[mode]}\n\n${NO_ATTRIBUTION_RULE}\n\n${UNTRUSTED_RULE}`,
           agents,
           mcpServers,
@@ -260,8 +271,10 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   try {
     let run = await once(prompt, resume);
     // no outcome yet and the session can continue (ran out of turns / ended early): nudge it on, at most twice
-    for (let more = 0; mode !== "chat" && more < MAX_CONTINUATIONS && !holder.outcome && run.sessionId && !ctrl.signal.aborted; more++) {
-      run = await once("Continue exactly where you stopped. When you need the user call ask_user or request_plan_approval; when the work is complete and verified call finish.", run.sessionId);
+    // L1: a lead that sent helpers off ends its turn to wait for them – keep it going (up to LEAD_CONTINUATIONS) while it
+    // works; a usage limit or an error ends the run (the step reports it, "resume" continues the same session)
+    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !ctrl.signal.aborted && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+      run = await once(CONTINUE_LEAD, run.sessionId);
     }
     return run;
   } finally {
