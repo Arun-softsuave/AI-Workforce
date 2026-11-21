@@ -23,7 +23,7 @@ import { readDoc, writeDoc, type Fact } from "./handbook.js";
  * Every hook is wrapped so a lesson can never break the step that learned it.
  */
 
-export type LessonKind = "integration" | "ci" | "accepted_results" | "conflict" | "screenshots" | "environment" | "flaky_test" | "review";
+export type LessonKind = "integration" | "ci" | "accepted_results" | "conflict" | "screenshots" | "environment" | "flaky_test" | "review" | "self_review";
 export interface LessonInput {
   kind: LessonKind;
   /** One plain-English sentence, generic ("In this repo, …"); cut to 300 characters, secrets hidden. */
@@ -212,6 +212,37 @@ export function lessonsFromIntegration(projectIds: string[], issues: { repo?: st
         evidence: x.fix, source, key: `integration:${normText(desc).slice(0, 120)}` })) n++;
     }
   }
+  return n;
+}
+
+/** What to do next time, per kind of self-review finding (1.3 F5); other kinds are not kept as lessons. */
+const SELF_REVIEW_ADVICE: Record<string, string> = {
+  contract: "keep fields, events and types identical on every side and check the other repository's code before the PR",
+  route: "find which route the screen really calls and put the new logic there (or move the screen to the new route)",
+  responsive: "check phone and tablet widths too – no clipped tables, every control reachable",
+  silent: "an action that changes nothing must say so – never drop a save silently; read the result back",
+  money: "keep money and quantities in exact decimal types, never floats",
+};
+
+/**
+ * (9) 1.3 F5: findings of the self-review before the PR. One the plugin had to fix (the check passes now) is a verified
+ * lesson; one still open is kept unverified (the next ticket's planners see both). Only contract, route, screen-width,
+ * silent no-op and money findings – the mistakes that pass each repository's own tests.
+ */
+export function lessonsFromSelfReview(projectIds: string[], open: { severity?: string; finding?: string; evidence?: string; topic?: string; repo?: string }[], source: string,
+  fixed: { severity?: string; finding?: string; evidence?: string; topic?: string; repo?: string }[] = []): number {
+  let n = 0;
+  const one = (x: { severity?: string; finding?: string; evidence?: string; topic?: string; repo?: string }, verified: boolean) => {
+    const advice = SELF_REVIEW_ADVICE[String(x.topic)];
+    if (!advice || !x.finding || x.severity === "minor") return;
+    const desc = lessonSafe(String(x.finding), 150).replace(/\.$/, "");
+    for (const id of x.repo && projectIds.includes(x.repo) ? [x.repo] : projectIds) {
+      if (recordLesson(id, { kind: "self_review", source, verified, evidence: x.evidence, key: `self_review:${x.topic}:${normText(desc).slice(0, 110)}`,
+        text: `In this repo, the self-review before the PR found: ${desc} – ${advice}.` })) n++;
+    }
+  };
+  for (const x of fixed.slice(0, 5)) one(x, true);
+  for (const x of open.slice(0, 5)) one(x, false);
   return n;
 }
 

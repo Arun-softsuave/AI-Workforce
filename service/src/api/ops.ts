@@ -42,6 +42,7 @@ const STEP_LABEL: Record<string, string> = {
   lead_plan: "planning every repository", run_parts: "building the repositories", integration_check: "checking the repositories fit together",
   publish_parts: "raising the PRs", part_ready: "done – waiting for the other repositories",
   existing_work: "checking whether it is already in the code",
+  self_review: "writing the self-review report",
 };
 
 /** Plain-language "where is it now" for one task – used by Claude Code (MCP), the Teams chat and the daily check-up. */

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Records</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+    header { background: #2f4b7c; color: #fff; padding: 16px 24px; }
+    main { max-width: 960px; margin: 24px auto; padding: 0 16px; }
+    /* on purpose: a wide table in a box that hides what does not fit – at 390px the Edit column is cut off */
+    .table-box { overflow: hidden; }
+    table { min-width: 860px; border-collapse: collapse; background: #fff; }
+    th, td { padding: 8px 12px; border-bottom: 1px solid #e3e6ec; text-align: left; white-space: nowrap; }
+    .muted { color: #687083; }
+  </style>
+</head>
+<body>
+  <header><h1>Records</h1></header>
+  <main>
+    <p id="state" class="muted">Loading…</p>
+    <div class="table-box">
+      <table aria-label="records">
+        <thead><tr><th>Name</th><th>Value</th><th>Reason</th><th>Updated</th><th>Updated by</th><th>Edit</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </main>
+  <script src="/records.js"></script>
+</body>
+</html>

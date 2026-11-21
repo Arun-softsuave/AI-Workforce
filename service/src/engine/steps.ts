@@ -42,6 +42,7 @@ import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
 import { ensureProfile, profileOf } from "./testProfile.js";
 import { writePlan, writeUnderstanding, writeContract, docBlock } from "./steps/design_doc.js";
+import { selfReviewSection, selfReviewAppendix, reviewHold } from "./steps/selfReview.js";
 import { readDoc as readDesignDoc } from "../knowledge/designDoc.js";
 const docVersion = (id: string) => { try { return readDesignDoc(id)?.version ?? 0; } catch { return 0; } };
 import { writeCodeNote } from "../knowledge/codeNote.js";
@@ -1223,6 +1224,8 @@ export function resultMessage(t: Task): string {
   const d = t.data;
   const sections: string[] = [];
   sections.push(d.implementation?.summary ?? d.report?.title ?? t.title ?? "");
+  // 1.3 F5: the plugin's own review first – verdict, the fixes in order and where the full report is
+  if (d.selfReview) sections.push(selfReviewSection(d.selfReview, d.selfReview.fixes ?? []));
   if (d.changedFiles?.length) sections.push(section(`📄 Changed files (${d.changedFiles.length}${d.diffStat ? `, +${d.diffStat.added}/-${d.diffStat.removed}` : ""})`, bullets(d.changedFiles, 20)));
   if (d.implementation?.testsAdded?.length) sections.push(section("🧪 Tests added", bullets(d.implementation.testsAdded)));
   const tests = testsLine(d);
@@ -1392,6 +1395,12 @@ export function leadResultMessage(lead: Task): string {
     const missing = (i.criteria ?? []).filter((c: any) => !c.covered);
     if (missing.length) sections.push(section("⚠️ Acceptance criteria not covered", bullets(missing.map((c: any) => c.criterion))));
   }
+  // 1.3 F5: the self-review of the whole ticket (the parts' own warnings follow per repository)
+  const sr = lead.data.selfReview;
+  if (sr) {
+    sections.push(selfReviewSection(sr, sr.fixes ?? []));
+    if (sr.notTested?.length) sections.push(section("🔍 Not tested", bullets(sr.notTested, 10)));
+  }
   for (const p of parts) sections.push(`📦 **${p.project_id}**`, resultMessage(p));
   sections.push(`💰 ${costText(lead)}`);
   return sections.filter(Boolean).join("\n\n");
@@ -1416,6 +1425,9 @@ async function requestLeadApproval(ctx: StepCtx): Promise<StepResult> {
     // 21 Nov (Phase D): auto mode raises every repository's PR itself – protected paths and destructive migrations still ask
     const diff = parts.map((p) => (p.worktree && p.data.baseSha ? G.diffAgainst(p.worktree, p.data.baseSha) : "")).join("\n");
     const auto = decideGate("pr", ctx.task, { settings: ctx.settings, project: ctx.project, rail: g, diff });
+    // 1.3 F5: blockers in the self-review – auto mode asks you instead of raising the PRs
+    const held = reviewHold(getTask(ctx.task.id) ?? ctx.task);
+    if (auto.auto && auto.proceed && held?.verdict === "blocked") { auto.proceed = false; auto.why = `the self-review found ${held.blockers} blocker${held.blockers === 1 ? "" : "s"}`; }
     if (auto.auto && auto.proceed) {
       approveByPolicy(ap.id, "auto_mode");
       await recordAutoDecision(ctx.task, "pr", auto.why, { approvalId: ap.id, action: "create_pr", what: `raising the PR${parts.length > 1 ? "s" : ""}` });
@@ -1426,7 +1438,10 @@ async function requestLeadApproval(ctx: StepCtx): Promise<StepResult> {
   await notify({
     kind: "approval_needed", taskId: ctx.task.id, taskRef: ref, approvalId: ap.id, approvalAction: "create_pr", dedupeKey: ap.id,
     facts: [["Commits", bindings.map((b) => `${b.project} ${b.headSha.slice(0, 7)}`).join(" · ")]],
-    title: `✅ ${ref} Built and tested${parts.length > 1 ? ` in ${parts.length} repositories` : ""} – raise the PR${parts.length > 1 ? "s" : ""}?`,
+    // 1.3 F5: blockers in the self-review are in the title (a "needs you" verdict is in the message body)
+    title: (() => { const h = reviewHold(getTask(ctx.task.id) ?? ctx.task); const prs = `the PR${parts.length > 1 ? "s" : ""}`;
+      return h?.verdict === "blocked" ? `⚠️ ${ref} Built${parts.length > 1 ? ` in ${parts.length} repositories` : ""} – self-review found ${h.blockers} blocker${h.blockers === 1 ? "" : "s"} – raise ${prs} anyway?`
+        : `✅ ${ref} Built and tested${parts.length > 1 ? ` in ${parts.length} repositories` : ""} – raise ${prs}?`; })(),
     body: leadResultMessage(getTask(ctx.task.id) ?? ctx.task),
     url: ctx.task.data.ticket?.url,
   });
@@ -2053,6 +2068,9 @@ export const STEPS: Record<string, StepFn> = {
     if (ctx.task.data.testsUnavailable) warnings.push(`Not tested on this computer: ${ctx.task.data.testsUnavailable.reason}`);
     if (stray.length) warnings.push(`Left out of the PR: ${stray.map((x) => `${x.file} (${x.why})`).join("; ")}`);
     if (outOfScope.length) warnings.push(`Put back as they were (outside your rules): ${outOfScope.map((v) => `${v.file} – ${v.why}`).join("; ")}`);
+    // 1.3 F5: what the self-review found did not run (the tests-not-run line above already says that part)
+    { const nt: string[] = (ctx.task.data.selfReview?.notTested ?? []).filter((x: string) => !(ctx.task.data.testsUnavailable && /could not run on this computer/.test(x)));
+      if (nt.length) warnings.push(`Not tested: ${nt.join("; ")}`); }
     ctx.save({ diffStat: g.rounds ? G.diffStat(wt, ctx.task.data.baseSha) : stat, changedFiles: g.rounds ? G.changedFiles(wt, ctx.task.data.baseSha) : files, prepublishWarnings: warnings });
     return { status: "ok", note: warnings.join("; ") || "clean" };
   },
@@ -2096,7 +2114,9 @@ export const STEPS: Record<string, StepFn> = {
     // the reporter sometimes starts the title with the key already ("KAN-52: KAN-52: …" otherwise)
     const bare = String(r.data.title ?? "").replace(key ? new RegExp(`^\\s*\\[?${key}\\]?\\s*[:\\-–]?\\s*`, "i") : /^$/, "");
     const title = stripAttribution(`${key ? `${key}: ` : ""}${bare}`).slice(0, 120);
-    const body = stripAttribution(`${r.data.body}\n${appendix}`);
+    // 1.3 F5: the ticket's self-review lines (a part's PR gets its lead's when the PRs are raised – publish_parts)
+    const withReview = (b: string) => (ctx.task.kind === "part" || ctx.task.data.leadId ? b : selfReviewAppendix(b, ctx.task));
+    const body = stripAttribution(withReview(`${r.data.body}\n${appendix}`));
     const file = path.join(reportsDir(ctx.project.id), `${ctx.task.source_ref ?? ctx.task.id}.md`);
     fs.writeFileSync(file, `# ${title}\n\n${body}\n`);
     ctx.save({ report: { title, body, file } });
@@ -2132,6 +2152,9 @@ export const STEPS: Record<string, StepFn> = {
       }
       // 21 Nov (Phase D): auto mode raises the PR itself – protected paths and destructive migrations still ask
       const auto = decideGate("pr", ctx.task, { settings: ctx.settings, project: ctx.project, rail: g, diff: wt && d.baseSha ? G.diffAgainst(wt, d.baseSha) : undefined });
+      // 1.3 F5: blockers in the self-review – auto mode asks you instead of raising the PR
+      const held = reviewHold(getTask(ctx.task.id) ?? ctx.task);
+      if (auto.auto && auto.proceed && held?.verdict === "blocked") { auto.proceed = false; auto.why = `the self-review found ${held.blockers} blocker${held.blockers === 1 ? "" : "s"}`; }
       if (auto.auto && auto.proceed) {
         approveByPolicy(ap.id, "auto_mode");
         await recordAutoDecision(ctx.task, "pr", auto.why, { approvalId: ap.id, action: "create_pr", what: "raising the PR", sha: binding.headSha });
@@ -2145,7 +2168,9 @@ export const STEPS: Record<string, StepFn> = {
     if (d.reviews) facts.push(["Reviews", Object.entries(d.reviews).map(([k, v]: any) => `${k} ${v.pass ? "OK" : "issues"}`).join(", ")]);
     if (binding.headSha) facts.push(["Commit", binding.headSha.slice(0, 7)]);
     if (d.unresolvedIssues?.length) facts.push(["Needs attention", `${d.unresolvedIssues.length} unresolved review findings`]);
-    const what = ctx.task.data.reapprove ? `${ctx.task.data.reapprove} – please look again` : action === "create_pr" ? "Built and tested – raise the PR?" : action === "post_jira_comment" ? "Ready – post to Jira?" : "Approval needed";
+    const hold = action === "create_pr" ? reviewHold(getTask(ctx.task.id) ?? ctx.task) : undefined;
+    // 1.3 F5: blockers in the self-review are in the title (a "needs you" verdict is in the message body)
+    const what = ctx.task.data.reapprove ? `${ctx.task.data.reapprove} – please look again` : action === "create_pr" ? (hold?.verdict === "blocked" ? `Built – self-review found ${hold.blockers} blocker${hold.blockers === 1 ? "" : "s"} – raise the PR anyway?` : "Built and tested – raise the PR?") : action === "post_jira_comment" ? "Ready – post to Jira?" : "Approval needed";
     if (ctx.task.data.reapprove) ctx.save({ reapprove: null });
     const body = action === "create_pr"
       ? `${autoAsk ? `${autoAsk}\n\n` : ""}${resultMessage(getTask(ctx.task.id) ?? ctx.task)}`
@@ -2504,6 +2529,7 @@ export const STEPS: Record<string, StepFn> = {
       const report = { title: stripAttribution(raw.title ?? ""), body: stripAttribution(raw.body ?? "") };
       if (attributionHits(`${report.title}\n${report.body}`).length) return { status: "fail", reason: `Hard rule: the ${part.project_id} PR text still mentions Claude/AI` };
       report.body = withScreenshots(getTask(part.id) ?? part, project, report.body, gh.gitAuthHeader());   // fresh: the screenshots were just taken
+      report.body = stripAttribution(selfReviewAppendix(report.body, getTask(ctx.task.id) ?? ctx.task));   // 1.3 F5: the ticket's self-review
       const existingPr = await gh.findOpenPr(repo, part.branch!);
       const pr = existingPr
         ? await gh.updatePr(repo, existingPr.number, { title: report.title, body: report.body })

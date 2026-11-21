@@ -25,7 +25,11 @@ const handler = async (req, res) => {
   try {
     if (req.url.startsWith("/api/")) {
       const token = cookie(req, ACCESS_TOKEN_COOKIE);
-      const r = await fetch(`${backend}${req.url}`, { method: req.method, headers: { Accept: "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+      // a save (PATCH / POST / PUT) passes its JSON body on as it came
+      const chunks = [];
+      if (!["GET", "HEAD"].includes(req.method)) for await (const c of req) chunks.push(c);
+      const body = chunks.length ? Buffer.concat(chunks) : undefined;
+      const r = await fetch(`${backend}${req.url}`, { method: req.method, body, headers: { Accept: "application/json", ...(body ? { "Content-Type": req.headers["content-type"] || "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
       res.writeHead(r.status, { "Content-Type": r.headers.get("content-type") || "application/json" });
       res.end(Buffer.from(await r.arrayBuffer()));
       return;

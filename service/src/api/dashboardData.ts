@@ -56,6 +56,7 @@ const STEP_STAGE: Record<string, StageKey> = {
   integration_check: "review", fix_review: "review", fix_gate: "review", review_pr: "review", review_gate: "review",
   qa_triage: "review", qa_gate: "review", part_ready: "review",
   publish: "pr", publish_parts: "pr", fix_publish: "pr", post_review: "pr", qa_publish: "pr", ticket_report: "pr", record_memory: "pr",
+  self_review: "review",
 };
 
 const STEP_TEXT: Record<string, string> = {
@@ -71,6 +72,7 @@ const STEP_TEXT: Record<string, string> = {
   qa_prepare: "Got the PR ready to test", qa_plan: "Wrote the test plan", qa_run: "Ran the tests", qa_triage: "Sorted the findings",
   qa_gate: "QA result shown to you", qa_publish: "Posted the QA result", fetch_pr: "Read the PR", review_pr: "Reviewed the PR",
   review_gate: "Review shown to you", post_review: "Posted the review", existing_work: "Checked what is already built",
+  self_review: "Wrote the self-review",
 };
 
 /** The agent that usually does a step (steps.agent is only filled when the step ends). */
@@ -124,11 +126,26 @@ function steps(t: Task): string[] {
 const currentStep = (t: Task) => steps(t)[t.step_index];
 
 export function stateLabel(t: Pick<Task, "state" | "data">): string {
+  const held = reviewHeld(t);
+  if (held) return held;
   if (t.state === "DONE" && hasOpenPr(t)) return STATE_LABEL.PR_OPEN;
   if (t.state === "PAUSED" && t.data?.stuck) return "Stuck";                // E13: an agent hit its round limit
   return STATE_LABEL[t.state] ?? t.state.toLowerCase().replace(/_/g, " ");
 }
-export const stateTone = (t: Pick<Task, "state">): Tone => TONE[t.state] ?? "wait";
+export const stateTone = (t: Pick<Task, "state" | "data">): Tone => (reviewHeld(t) ? (t.data?.selfReview?.verdict === "blocked" ? "bad" : "you") : TONE[t.state] ?? "wait");
+
+/**
+ * 1.3 F5 – honest status: while the self-review (data.selfReview) is not "ready", a ticket waiting for the PR approval
+ * or with its PR open is shown "In review" with its blockers – never "Done" or plain "PR open".
+ */
+export function reviewHeld(t: Pick<Task, "state" | "data">): string | undefined {
+  const r = t.data?.selfReview;
+  if (!r?.verdict || r.verdict === "ready" || t.data?.merged || t.data?.prMerged) return undefined;
+  if (!["AWAITING_APPROVAL", "PUBLISHING", "PR_OPEN", "DONE", "STALE", "FAILED_PUBLISH"].includes(t.state)) return undefined;
+  if (t.state === "DONE" && !hasOpenPr(t)) return undefined;
+  const n = Number(r.blockers) || 0;
+  return r.verdict === "blocked" ? `In review – ${n} blocker${n === 1 ? "" : "s"}` : "In review – needs you";
+}
 
 function prUrls(t: Pick<Task, "data">): string[] {
   return [t.data.pr?.url, ...(Array.isArray(t.data.prs) ? t.data.prs.map((x: any) => x?.url) : [])].filter((x): x is string => typeof x === "string" && !!x);
@@ -284,7 +301,7 @@ export function boardCard(t: Task): BoardCard {
     id: t.id, ref: refOf(t), title: t.title ?? "", size: t.size, state: t.state,
     // the lead says what its parts wait for ("Waiting for KAN-54@nue-backend"), a free slot only when that is the reason
     label: wait ?? (partsWait ? (parts.map((p) => slotWait(p)).find((w) => w && w !== "Waiting for a free slot") ?? "Waiting for a free slot") : stateLabel(t)),
-    tone: done ? "ok" : wait || partsWait ? "wait" : stateTone(t), stage: stageOf(t), now: nowText(t),
+    tone: done && !reviewHeld(t) ? "ok" : wait || partsWait ? "wait" : stateTone(t), stage: stageOf(t), now: nowText(t),
     parts: parts.length ? parts.map((p) => ({ repo: p.project_id, pct: pctOf(p), state: slotWait(p) ?? stateLabel(p) }))
       : t.playbook === "dev-lead" && Array.isArray(t.data.targets) ? t.data.targets.map((r: string) => ({ repo: r, pct: 0, state: "Not started" }))
       : [{ repo: t.project_id, pct: pctOf(t), state: stateLabel(t) }],
@@ -426,7 +443,7 @@ function scopeCard(t: Task, wave?: number): ScopeCard {
   const prs = prUrls(t);
   const stack = t.data.stackBase;
   return {
-    id: t.id, ref: refOf(t), title: t.title ?? "", state: t.state, label: isMergedRow(t) ? "Merged" : stateLabel(t), tone: isMergedRow(t) || t.state === "DONE" ? "ok" : stateTone(t),
+    id: t.id, ref: refOf(t), title: t.title ?? "", state: t.state, label: isMergedRow(t) ? "Merged" : stateLabel(t), tone: isMergedRow(t) || (t.state === "DONE" && !reviewHeld(t)) ? "ok" : stateTone(t),
     repo: t.project_id, pr: prs[0] ? prLabel(prs[0]) : undefined, prUrl: prs[0], stackedOn: stack ? (stack.pr ? `#${stack.pr}` : stack.parentRef) : undefined,
     merge: t.data.mergePos ? `${t.data.mergePos.n} of ${t.data.mergePos.of}` : undefined, wave,
   };
@@ -514,7 +531,7 @@ export function scopes(f: ScopeFilter = {}, doneDays = 14) {
     const stacked = kids.filter((k) => k.data.stackBase).map((k) => ({ ref: refOf(k), pr: prUrls(k)[0] ? prLabel(prUrls(k)[0]) : undefined, on: k.data.stackBase.parentRef, onPr: k.data.stackBase.pr ? `#${k.data.stackBase.pr}` : undefined, branch: k.data.stackBase.branch }));
     const done = kids.filter((k) => isMergedRow(k) || k.state === "DONE").length;
     out.push({
-      id: c.id, ref: refOf(c), title: c.title ?? refOf(c), level, levelLabel: LEVEL_NAME[level] ?? level, state: c.state, label: stateLabel(c), tone: c.state === "DONE" ? "ok" : stateTone(c),
+      id: c.id, ref: refOf(c), title: c.title ?? refOf(c), level, levelLabel: LEVEL_NAME[level] ?? level, state: c.state, label: stateLabel(c), tone: c.state === "DONE" && !reviewHeld(c) ? "ok" : stateTone(c),
       now: taskNow(c).now, done, total: kids.length || (sc.issues ?? []).length, pct: kids.length ? Math.round((done / kids.length) * 100) : 0,
       waves, mergeOrder, stacked, edges: edgesAmong(kids.map((k) => k.id)),
       repos: [...new Set(kids.length ? kids.map((k) => k.project_id) : (sc.plan?.tickets ?? []).map((t: any) => t.repo))],

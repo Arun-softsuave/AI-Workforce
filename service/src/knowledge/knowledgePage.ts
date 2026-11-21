@@ -45,7 +45,7 @@ export interface ProjectView {
   id: string; repo: string; roles: string[]; group: string; paired: string[]; baseBranch: string; figma: string;
   rules: string[]; facts: { verified: number; unverified: number; other: number }; lessons: { count: number; last: string[] };
 }
-export interface TicketView { key: string; title: string; state: string; prs: string[]; updated: string; design: string; project: string }
+export interface TicketView { key: string; title: string; state: string; prs: string[]; updated: string; design: string; project: string; /** 1.3 F5: the self-review verdict, summary only */ review?: string }
 export interface PageData {
   version: string; mode: "auto" | "normal"; whatsNew: WhatsNew[]; explain: { title: string; text: string }[];
   projects: ProjectView[]; tickets: TicketView[]; connections: { name: string; status: string }[];
@@ -99,10 +99,19 @@ function recentTasks(): Task[] {
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id)).slice(0, MAX_TICKETS);
 }
 
+/** 1.3 F5: "Self-review: blocked – 2 blockers, 1 major, 4 not tested" – the summary only, never the report's details. */
+function reviewLine(t: Task): string {
+  const r = t.data?.selfReview;
+  if (!r?.verdict) return "";
+  return safe(`Self-review: ${r.verdict === "ready" ? "ready" : r.summary ?? String(r.verdict).replace("_", " ")}`, 160);
+}
+
 function ticketView(t: Task): TicketView {
+  const review = reviewLine(t);
   return {
     key: safe(t.source_ref ?? t.id, 80), title: safe(t.title ?? "", 160), state: t.state, prs: prsOf(t).map((u) => safe(u, 200)),
     updated: t.updated_at.slice(0, 16).replace("T", " ") + " UTC", design: designLine(t), project: safe(t.project_id, 80),
+    ...(review ? { review } : {}),
   };
 }
 
@@ -157,13 +166,17 @@ const FLOW = `flowchart TD
   E --> F["Early CI run"]
   F --> G["Reviews"]
   G --> H["Design check (Figma)"]
-  H --> I["Final checks"]
+  H --> H1["Contracts across repositories and related tickets"]
+  H1 --> H2["Live check with both branches, screen widths"]
+  H2 --> H3["Criteria evidence and admitted gaps"]
+  H3 --> H4["Self-review report"]
+  H4 --> I["Final checks"]
   I --> J["Screenshots"]
   J --> K{"PR approval"}
   K --> L["Pull request"]
   L --> M["CI watch and fix"]
   M --> N["Merge (by your team)"]`;
-const FLOW_STEPS = ["Ticket", "Existing-work check", "Understand and plan", "Plan approval (auto mode decides)", "Build and tests", "Early CI run", "Reviews", "Design check (Figma)", "Final checks", "Screenshots", "PR approval", "Pull request", "CI watch and fix", "Merge"];
+const FLOW_STEPS = ["Ticket", "Existing-work check", "Understand and plan", "Plan approval (auto mode decides)", "Build and tests", "Early CI run", "Reviews", "Design check (Figma)", "Contracts across repositories and related tickets", "Live check with both branches, screen widths", "Criteria evidence and admitted gaps", "Self-review report", "Final checks", "Screenshots", "PR approval", "Pull request", "CI watch and fix", "Merge"];
 
 function pill(state: string): string {
   const s = state.toUpperCase();
@@ -257,7 +270,7 @@ ${p.rules.length ? `<p class="muted">Rules card:</p><ul class="plain">${p.rules.
 
 function ticketsHtml(d: PageData): string {
   if (!d.tickets.length) return `<p class="empty">No tickets yet.</p>`;
-  const rows = d.tickets.map((t) => `<tr><td class="mono">${esc(t.key)}<div class="sub">${esc(t.project)}</div></td><td>${esc(t.title)}${t.design ? `<div class="sub">${esc(t.design)}</div>` : ""}</td><td>${pill(t.state)}</td><td>${t.prs.length ? t.prs.map((u) => `<a href="${esc(u)}">${esc(u.replace(/^https:\/\/(www\.)?github\.com\//, ""))}</a>`).join("<br>") : `<span class="muted">–</span>`}</td><td class="num">${esc(t.updated)}</td></tr>`).join("\n");
+  const rows = d.tickets.map((t) => `<tr><td class="mono">${esc(t.key)}<div class="sub">${esc(t.project)}</div></td><td>${esc(t.title)}${t.design ? `<div class="sub">${esc(t.design)}</div>` : ""}${t.review ? `<div class="sub">${esc(t.review)}</div>` : ""}</td><td>${pill(t.state)}</td><td>${t.prs.length ? t.prs.map((u) => `<a href="${esc(u)}">${esc(u.replace(/^https:\/\/(www\.)?github\.com\//, ""))}</a>`).join("<br>") : `<span class="muted">–</span>`}</td><td class="num">${esc(t.updated)}</td></tr>`).join("\n");
   return `<div class="table-wrap"><table><thead><tr><th scope="col">Ticket</th><th scope="col">Title</th><th scope="col">State</th><th scope="col">Pull requests</th><th scope="col">Last update</th></tr></thead><tbody>
 ${rows}
 </tbody></table></div>`;

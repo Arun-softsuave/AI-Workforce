@@ -15,6 +15,7 @@ steps:
   - reviews: { reviewers: [code, security, qa] }
   - design_check         # C6: frontend with Figma frames only – screenshots vs the frame, at most 2 fix rounds; skipped (no tokens) otherwise
   - propose_memory       # proposed Handbook facts travel inside the PR for team review
+  - self_review          # 1.3 F5: the reviewer-style report from what ran (code only) – shown at "Raise PR?", in the PR body; blockers keep it "In review"
   - prepublish
   - report
   - request_approval: { action: create_pr }

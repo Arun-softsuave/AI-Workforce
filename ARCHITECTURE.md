@@ -1,4 +1,4 @@
-# AI Workforce – Architecture (1.2)
+# AI Workforce – Architecture (1.3)
 
 How the plugin is built: what runs where, how a ticket moves, what keeps it safe, what keeps it cheap and what it
 learns. Code references are under `service/src`. The design history is in `IMPLEMENTATION-PLAN.md` and `DESIGN-*.md`;
@@ -103,7 +103,11 @@ flowchart TD
   end
 
   RP --> IC[integration_check<br/>all diffs + contract + each repo's tests]
-  IC --> RA{{request_approval<br/>decision gate}}
+  IC --> XC[cross_contract_check<br/>routes, fields, events vs related tickets]
+  XC --> LV[live_verify<br/>both branches running: click, save, read back;<br/>screen widths]
+  LV --> CV[criteria_verify<br/>evidence per criterion, admitted gaps]
+  CV --> SR[self_review<br/>the reviewer's report, from what ran]
+  SR --> RA{{request_approval<br/>decision gate}}
   RA --> PB[publish_parts<br/>one PR per repo, linked; screenshots]
   PB --> TR[ticket_report<br/>PDF to Teams]
   TR --> RM[record_memory<br/>diary, lessons, Handbook]
@@ -148,6 +152,28 @@ What each step adds now:
 - **design_check** – frontend parts with a frame only: screenshots of the built app against the frame, at most 2 fix
   rounds. Blockers left after that are a gate: **"fix design KAN-12"** (another round) or **"accept design KAN-12"**
   (go on; the differences are listed in the PR). Skipped without a model call when there is no frame.
+- **Build it right (1.3)** – before the PR is proposed, the plugin checks what each repository's own tests cannot:
+  - **cross_contract_check** – a static scan (no model) of the routes each repository declares and the calls, fields
+    and events the other side uses, compared across the repositories of this ticket AND the related tickets in the
+    paired repositories (their PR, branch or folder). A screen that calls `PATCH` while the new logic is on an action
+    route, a field the frontend reads that nothing produces, an event nobody sends – each finding quotes both sides'
+    file:line. Our side is fixed here; their side gets a request (the plugin's own ticket) or one question to you.
+  - **live_verify** – the frontend branch runs against the paired backend branch (the right backend, by its routes),
+    on a temporary database: each criterion is clicked through (click, type, save), the network calls are recorded and
+    the result is **read back through the API**. A save that changes nothing, or writes no history, fails here.
+    **Responsive check:** phone, tablet and desktop widths – clipped tables, overflow and controls that disappear.
+  - **criteria_verify** – every acceptance criterion gets a status with evidence: `met` only with a passed test or
+    live step; a claim without one is `unverified`. Gaps the agents admit in their own summaries ("only on xl") are
+    collected; a PR with open gaps waits for **"fix gaps KAN-12"** or **"accept gaps KAN-12"**, in auto mode too.
+  - **Quality scans** – money and numbers kept as floats, missing edge cases and concurrency, and a **test baseline**:
+    the project's own test command is also run on the base branch, so tests that already failed there (or are flaky)
+    are named as such instead of blamed on the change.
+  - **self_review** (`engine/steps/selfReview.ts`, code only) – writes the reviewer's report from what ran:
+    verdict, how it was tested (stacks, commits, database), **Not tested** (everything that did not run), what works,
+    a findings table (severity, finding, evidence), the acceptance-criteria table and the fixes in order. Saved to
+    `reports/<ref>-review.md`, summarised at "Raise PR?", added to the PR body and the knowledge page. While the
+    verdict is not *ready* the ticket shows **In review** on the dashboard, auto mode asks instead of raising a PR
+    with blockers, and no Jira move to done is made. The findings it had to fix become lessons (§8).
 - **prepublish** – brings in the latest base. A small conflict is resolved by the coding agent and tested. A **big
   conflict before the PR** (nothing pushed yet) stops once and offers to resolve it; your **"resume"** means go ahead
   (resolved, tests run, the PR approval still follows). In auto mode it is resolved straight away. Conflicts in lock
@@ -273,7 +299,7 @@ You get one short Teams note per pause. Old pauses without a tag count as `user`
   rules card of the team's conventions, FTS search, task diaries.
 - **Lessons** – what each run learned is written into the project's Brain Handbook automatically: integration
   mismatches, CI fixes, recorded results, conflicts, screenshot causes, environment fixes, flaky tests, repeated
-  review findings. A lesson starts unverified and is marked verified when proven (CI green, PR merged…). Planners,
+  review findings, and the self-review's contract, route, screen-width, silent no-op and money findings (1.3). A lesson starts unverified and is marked verified when proven (CI green, PR merged…). Planners,
   implementers and reviewers see the lessons of their project. `aiw lessons <project>` lists them.
 - **Plugin handbook** – the plugin's own handbook, built from these documents, the skills, the CLI and Teams commands
   and the version history. The Teams assistant uses it to explain what the plugin does and how to ask for things.
@@ -337,7 +363,7 @@ through the same gate as Teams and are echoed there.
   aiw.db                      items, jobs, events, steps, approvals, decisions, directives, docs, chat log
   items/<item>/design.md      design document per item (never pushed)
   config/settings.yaml        settings (workflow.mode, limits, …)   config/projects.yaml  projects, groups, Figma files
-  projects/<id>/              code map, graph, test profile, diaries, reports
+  projects/<id>/              code map, graph, test profile, diaries, reports (reports/<ref>-review.md: self-review)
   worktrees/<project>/<item>/ one git worktree per item – your own checkout is never touched
   envs/py-<key>, envs/node-<key>  environments built from lockfiles
   knowledge/page.html         the knowledge page

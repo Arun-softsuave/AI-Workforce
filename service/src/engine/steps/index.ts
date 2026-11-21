@@ -21,6 +21,7 @@ import { CLOSE_OUT_LEARNING_STEPS, REVIEW_LEARNER } from "./close_out.js";
 import { DOC_READINESS_STEPS } from "./doc_readiness.js";
 import { DESIGN_CHECK_STEPS, DESIGN_CHECK_AGENT } from "./design_check.js";
 import { EXISTING_WORK_STEPS, EXISTING_WORK_AGENT } from "./existingWork.js";
+import { SELF_REVIEW_STEPS } from "./selfReview.js";
 import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
 import { GOLDFISH_AGENTS } from "../../knowledge/goldfish.js";
 import { KNOWLEDGE_AGENT } from "../../knowledge/askDesk.js";
@@ -54,6 +55,8 @@ export const AFTER_PR_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
   ...DOC_READINESS_STEPS,
   ...DESIGN_CHECK_STEPS,
   ...EXISTING_WORK_STEPS,
+  // 1.3 F5: the self-review report before the PR approval (code only, no agent)
+  ...SELF_REVIEW_STEPS,
 };
 
-export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS, EXISTING_WORK_STEPS };
+export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS, EXISTING_WORK_STEPS, SELF_REVIEW_STEPS };

@@ -12,6 +12,7 @@ steps:
   - plan_gate             # ONE plan approval for all repositories
   - run_parts             # builds each repository's part in the decided order; answers the parts' questions itself
   - integration_check     # reads all changes together + each repository's tests; sends fixes back to the parts
+  - self_review           # 1.3 F5: the reviewer-style report for the whole ticket (code only) – shown at "Raise PRs?", in each PR body
   - request_approval: { action: create_pr }   # ONE PR approval for all repositories
   - publish_parts         # one draft PR per repository (to the base branch, never merged), linked to each other
   - ticket_report         # one PDF report for the whole ticket, sent to Teams

@@ -120,8 +120,15 @@ links and saved sign-ins stop working.
 | `screenshots KAN-42@frontend` | Take the PR screenshots again now |
 | `accept results KAN-42@backend <check>` | Accept new recorded results of a check (eval baseline, regression replay) |
 | `fix design KAN-42` / `accept design KAN-42` | After the design check: one more round / go on with the differences listed |
+| `fix gaps KAN-42` / `accept gaps KAN-42` | Gaps the change admits (a criterion without evidence, "only on desktop"): one more round / go on with them listed |
 | `pause everything until Monday` / `resume` | Holiday mode |
 | `status of KAN-42?` / `details KAN-42` / `why did you …?` | Where it is, the long version, the reasons |
+
+**Before "raise the PR?"** (1.3) the plugin checks the contract with the other repositories and related tickets, runs
+a live click-through with both branches (save, then read back), checks phone / tablet / desktop widths, needs
+evidence for every acceptance criterion, and writes a **self-review report** (`reports/<ticket>-review.md`): what was
+tested, what was **not** tested, findings with evidence and the fixes in order. The "raise the PR?" message starts with
+its verdict; while it is not *ready* the dashboard shows the ticket as **In review**.
 
 **Auto mode** decides plans, PRs, conflict pushes, CI and comment fixes, requirement confirmations, re-plans, design
 rounds and Figma frames it is sure about. Each decision comes as one Teams note with "undo KAN-42". It **always asks**

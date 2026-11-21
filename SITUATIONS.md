@@ -3,7 +3,7 @@
 Two parts:
 1. **Common situations today** – what the plugin does and what you can say (Teams unless noted).
 2. **The full list** – every situation from the requirements (16 Nov 2026), with its status in the current version
-   (1.2, updated 20 Nov 2026). Most rows are covered by scenario tests in `service/src/test/situations/` and
+   (1.3, updated 21 Nov 2026). Most rows are covered by scenario tests in `service/src/test/situations/` and
    `service/src/test/nov21-*.test.ts`.
 
 Words used below: a *work item* is anything the plugin works on (epic, ticket, a part per repository, a PR job). A
@@ -118,12 +118,40 @@ sizes.
 
 ### P12. What did the plugin learn?
 **What it does:** lessons from each run (integration mismatches, CI fixes, recorded results, conflicts, screenshot
-causes, environment fixes, flaky tests, repeated review findings) go into the project's Brain Handbook, are marked
+causes, environment fixes, flaky tests, repeated review findings, and the self-review's contract, route, screen-width,
+silent no-op and money findings) go into the project's Brain Handbook, are marked
 verified when proven (CI green, PR merged), and are shown to the next planners, implementers and reviewers. The
 knowledge page (`<plugin home>/knowledge/page.html`) is published privately to claude.ai by Claude Code when it
 changed.
 **You can say / run:** `aiw lessons <project>`, `aiw knowledge status`, or ask in Teams "what have you learned about
 the backend?".
+
+### P13. Each repository passes on its own, but together they don't
+**What the plugin does (1.3):** before it asks to raise the PR it compares the routes, fields and events of this
+change with the other repositories and with the related tickets in the paired repositories (`cross_contract_check`,
+no model). A screen that calls `PATCH` while the new logic is on an action route, or reads a field nothing produces,
+is a finding with both sides' file:line. Our side is fixed here; a teammate's ticket gets one question to you (wait,
+change it on our side, or accept). Then `live_verify` runs the frontend branch against the paired backend branch:
+click, save, and read the result back through the API – a save that writes nothing fails here. Phone, tablet and
+desktop widths are checked for clipped tables and missing controls.
+**You can say:** "accept" or "change it on our side" when asked about another ticket's contract.
+
+### P14. The change admits gaps
+**What the plugin does:** every acceptance criterion needs evidence (a passed test or live step); a claim without one
+is "unverified". Gaps an agent wrote in its own summary ("only on desktop", "history not written for edits") are
+collected, and the PR waits for you – in auto mode too.
+**You can say:** "fix gaps KAN-12" (another round on them) or "accept gaps KAN-12" (go on; they are listed in the PR).
+
+### P15. The self-review says "blocked" or "needs you"
+**What the plugin does:** the `self_review` step writes the reviewer's report from what ran: verdict, how it was
+tested (branches, commits, database), **Not tested** (everything that did not run – CI-only jobs, the full suite,
+other roles, real concurrency, screen widths, the live check, related tickets), what works, findings with evidence,
+the criteria table and the fixes in order. It is saved as `<plugin home>/projects/<project>/reports/<ticket>-review.md`,
+summarised in the "Raise PR?" message and added to the PR body. While it is not *ready* the dashboard shows
+**In review** (never Done), auto mode asks you instead of raising a PR with blockers, and the ticket is not moved to
+done in Jira.
+**You can say:** "reject KAN-12 fix the blockers" (another round with the report's fixes), or approve the PR anyway –
+the report goes with it.
 
 ---
 
@@ -238,6 +266,9 @@ Status: ✅ handled · 🟡 partly handled · ❌ not handled.
 | F7 | Two repos | lead | Two PRs linked, one message | ✅ |
 | F8 | Depends on an unmerged PR | B8 | Stacked PR on the parent branch; rebased when the parent moves; re-targeted after it merges | ✅ |
 | F9 | Push not allowed | push fails | Clear message naming the missing access | ✅ |
+| F10 | Two repos or two tickets that don't join up | 1.3 | Contract compared across repositories and related tickets; live click-through with both branches and read-back | ✅ |
+| F11 | Gaps admitted in the change's own summary | 1.3 | PR waits for "fix gaps" / "accept gaps", in auto mode too | ✅ |
+| F12 | What was not tested | 1.3 | Self-review report: Not tested list, findings with evidence, criteria table; ticket shown "In review" while blockers remain | ✅ |
 
 ## G. After the PR (until it is merged)
 
