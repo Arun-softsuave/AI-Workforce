@@ -107,7 +107,16 @@ function checkSegment(words0: string[], ctx: LeadGuardCtx): GuardResult {
   if (!g) return ALLOW;
   const { sub, args } = g;
   if (sub === "push") return deny("git push is not allowed: commit locally and call finish – the service pushes after approval.");
-  if (sub === "merge") return deny("git merge is not allowed – merging is the team's job. To update your branch use git fetch + git rebase origin/<base>.");
+  if (sub === "merge") {
+    // 23 Nov: bringing the base (or the PR head) INTO the ticket's own branch is how a published branch is updated
+    // without a force-push – allowed. The lead can never be on a protected branch (checkout is refused), so a merge
+    // here never lands in dev/main. Merging a LOCAL branch in, or anything without a remote-tracking source, stays refused.
+    const flags = args.filter((a) => a.startsWith("-"));
+    if (flags.some((f) => f === "--abort" || f === "--continue" || f === "--quit")) return ALLOW;
+    const sources = args.filter((a, i) => !a.startsWith("-") && !/^(-m|--message|-F|--file|-s|--strategy|-X|--strategy-option)$/.test(args[i - 1] ?? ""));
+    if (sources.length && sources.every((s) => /^(origin\/|refs\/remotes\/origin\/|FETCH_HEAD$)/.test(s))) return ALLOW;
+    return deny("Only update your own branch from the remote: git fetch origin, then git merge origin/<base> (or origin/<your PR branch>). Merging other local branches is not allowed – merging into the team's branches is the team's job.");
+  }
   if (sub === "pull" && !args.some((a) => a === "--rebase" || a === "-r" || a.startsWith("--rebase="))) return deny("git pull (a merge) is not allowed – use git fetch + git rebase origin/<base>.");
   if (sub === "checkout" || sub === "switch") {
     const target = checkoutTarget(args);

@@ -248,3 +248,34 @@ Each bug lists:
 - **Impact:** medium. Nobody can tell what failed without re-running the full suite.
 - **Fix:** build the failure summary from the end of the output and pick the `FAILED` / `ERROR` lines and the `N failed, M passed` line (any runner: pytest `-rfE`, jest/vitest `✕` / `FAIL` lines). Keep the last 200 lines of the run in the item's folder.
 - **Status:** open.
+
+## L22. "retake screenshots" re-uploads the old pictures when the code didn't change
+- **Seen (23 Nov, 14:40 IST, KAN-79 PR #134):**
+  - `retake screenshots KAN-79@nue-frontend` finished in minutes with "1 page added to PR #134".
+  - The picture was byte-identical to the first one (127312 bytes), still showing "QA Demo (AI Workforce)" and "not assessed". The new setup note and the account-rename rule were never applied.
+- **Cause (confirmed):** `captureScreenshots` (`engine/screenshots.ts` ~233) returns the saved screenshots when `prev.head === head`. An explicit retake doesn't bypass that.
+- **Fix:** an explicit retake (Teams/dashboard) sets a flag that skips the reuse once. Done by hand for KAN-79 (saved screenshot record cleared), code fix pending.
+- **Status:** open.
+
+## L23. The plugin's own test account carried an AI name into PR screenshots
+- **Seen (23 Nov, PR #134):** the account made by `createDemoAccount` was named "QA Demo (AI Workforce)" (`engine/qaSession.ts` `fieldValue`). The name was visible in the PR screenshot, which breaks the no-AI-attribution rule.
+- **Fix:** `9f36486`. New accounts are named "QA Demo", and the live rules tell the screenshot agent to rename an existing account with an AI name through the app's profile before any picture. The first image stays in the history of the `pr-screenshots/KAN-79` branch.
+- **Status:** fixed in the code. The KAN-79 pictures are being retaken.
+
+## L24. After a restart, a final-check step can hang with no process and no activity
+- **Seen (23 Nov, 14:39 to 16:52 IST, KAN-80@nue-backend):** its `claude-part-finish` job was "running" at `prepublish`, but `activity_at` had not changed since 09:09 UTC and no test process was running in its worktree. A normal `aiw service restart` waited for it indefinitely; `--now` re-queued it.
+- **Cause:** not confirmed. Most likely the job was taken over during a restart and its in-memory run was lost, while the row stayed "running". `recoverJobs` only runs at service start.
+- **Fix:** a watchdog for running jobs. When a job is "running" with no activity for more than N minutes and no live process, re-queue it at its step (the stale-job sweep should cover kernel jobs). A normal restart should not wait for a job that has no live work.
+- **Status:** open.
+
+## L25. Rebase / conflict jobs start from the PR's GitHub head and miss the ticket's local commits
+- **Seen (23 Nov, 17:05–17:40 IST, KAN-79):**
+  - The ticket's session committed the review fixes locally (backend 426f331, frontend cdce586 + a80b710).
+  - The plugin's rebase jobs checked out the PR heads from GitHub (`refs/aiw/rebase/<n>`) into separate folders, merged dev and pushed. Frontend #134 got only the dev merge (79c763f) without the fixes, and its green CI tested the old code.
+  - On the backend the tests failed after the merge, so nothing was pushed.
+- **Cause (confirmed):** `rebase_prepare` works from the PR head, not from the ticket's part worktree. Commits made after the PR was raised (by the lead's fix turn, or by hand) are never published by this path.
+- **Fix:**
+  1. Before a rebase, compare the part worktree with the PR head. If the worktree is ahead, rebase or merge from the worktree branch (or push it first through the fix-publish path, with its checks).
+  2. A lead fix turn on an open PR always ends with the fix-publish step (checks, then push).
+- **Also seen:** a "rebase …" request worded without a command word went to the ticket's session chat (L9), and the conductor read "fix PR 177: rebase…" as a comment fix. The deterministic path is the `fix_pr` tool with `mode: rebase`.
+- **Status:** open.
