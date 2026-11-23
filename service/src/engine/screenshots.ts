@@ -10,7 +10,7 @@ import { untrusted } from "../agents/runner.js";
 import { shareInTeams } from "../notify/files.js";
 import { jiraKey, getTask, partsOf, mergeData, listTasks, type Task } from "./tasks.js";
 import { logger } from "../core/log.js";
-import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS, withBrowserLock } from "./localStack.js";
+import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS, LIVE_DATA_RULE, withBrowserLock } from "./localStack.js";
 import { notify } from "../notify/router.js";
 import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
@@ -354,11 +354,13 @@ async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit
       `## Diff\n${untrusted("diff", diff)}`,
       `## Where things go\n- Write the spec to: ${SPEC} (the only file you may create or edit)\n- Save screenshots to: ${OUT}/<name>-desktop.png (${VIEWPORT_SIZES.desktop.width}x${VIEWPORT_SIZES.desktop.height}), ${OUT}/<name>-tablet.png (${VIEWPORT_SIZES.tablet.width}x${VIEWPORT_SIZES.tablet.height}) and ${OUT}/<name>-mobile.png (${VIEWPORT_SIZES.phone.width}x${VIEWPORT_SIZES.phone.height}) – all three widths for every page (name = short kebab-case page name)\n- Take EVERY picture with the ready helper: \`import { shot } from "./settle";\` then \`await shot(page, "${OUT}/<name>-desktop.png")\` – never page.screenshot directly. It waits for the network, the fonts and every animation to finish and turns animations off (a picture taken mid-animation comes out faded). ${SETTLE_FILE} exists already; do not edit it.\n- The app is already built. After you finish, I run \`${CAPTURE_COMMAND}\` (it starts the app on port ${port}; the base URL is set, so use page.goto("/route")) and give you its output if something fails.`,
       live ? `${LIVE_INSTRUCTIONS}
-Look at the repository's live browser tests (e.g. e2e/live) first and reuse their login helper – import it with a relative path from .aiw-shots/.` : "Look at the repository's existing browser tests (e.g. e2e/, tests/, playwright folders) first and reuse their helpers for the fake API and the fake sign-in – import them with a relative path from .aiw-shots/.",
+Look at the repository's live browser tests (e.g. e2e/live) first and reuse their login helper – import it with a relative path from .aiw-shots/.
+${LIVE_DATA_RULE}${d.screenshotSetup ? `\n## How to reach the changed screen (from the developer)\n${untrusted("screenshot-setup", String(d.screenshotSetup))}` : ""}` :"Look at the repository's existing browser tests (e.g. e2e/, tests/, playwright folders) first and reuse their helpers for the fake API and the fake sign-in – import them with a relative path from .aiw-shots/.",
       "So that failures can be fixed: in the spec, print every browser error and every API call that got no fake answer – page.on('pageerror', e => console.log('PAGEERROR', e.message)); page.on('console', m => m.type() === 'error' && console.log('CONSOLE', m.text())); and log each request to the API that your stubs did not answer as 'UNSTUBBED <method> <url>'.",
     ].join("\n\n");
     // write → run → fix from the output (at most 3 rounds), then check the pictures – the plugin runs the command itself
-    const tools = { cwd: shots, maxTurns: 30, tools: ["Read", "Grep", "Glob", "Write", "Edit"], allow: ["Read", "Grep", "Glob", "Write", "Edit"] };
+    // live mode may first create the data the screen needs (23 Nov) – more steps to read the app's flow, more time to run
+    const tools = { cwd: shots, maxTurns: live ? 60 : 30, tools: ["Read", "Grep", "Glob", "Write", "Edit"], allow: ["Read", "Grep", "Glob", "Write", "Edit"] };
     let r = await ctx.agent("screenshotter", `${base}\n\nWrite the spec now. Do not run anything.`, tools);
     const listPngs = () => (fs.existsSync(path.join(shots, OUT)) ? fs.readdirSync(path.join(shots, OUT)).filter((f) => f.endsWith(".png")) : []);
     for (let round = 1; round <= 3; round++) {
@@ -368,7 +370,7 @@ Look at the repository's live browser tests (e.g. e2e/live) first and reuse thei
       if (round > 1) await live?.renew?.();
       const logFrom = live?.log?.().length ?? 0;
       // 21 Nov (B6): one browser run at a time on this computer
-      const run = await withBrowserLock(() => G.runCommand(CAPTURE_COMMAND, shots, 12 * 60_000, live?.env ?? {}));
+      const run = await withBrowserLock(() => G.runCommand(CAPTURE_COMMAND, shots, (live ? 25 : 12) * 60_000, live?.env ?? {}));
       const got = listPngs();
       probeOutput = run.output;
       const all = live?.log?.() ?? "";

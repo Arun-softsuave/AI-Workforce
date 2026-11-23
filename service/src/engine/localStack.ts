@@ -1055,6 +1055,16 @@ export const LIVE_INSTRUCTIONS = [
   "Data you create must be clearly test data: names, titles and messages start with \"qa-demo-\". Never delete or change data you did not create. Never print a token or a password.",
 ].join("\n");
 
+/**
+ * 23 Nov: a fresh test account is empty, so a screen that needs data (a Blueprint, an order…) cannot be opened and the
+ * screenshots failed ("no Blueprint exists for this account"). In live mode the spec first CREATES what the changed
+ * screen needs through the app's own flow – real screenshots, never faked data.
+ */
+export const LIVE_DATA_RULE = [
+  "DATA FIRST: the signed-in account may be brand new and empty. If the changed screen needs data the account does not have yet (find out from the app's code and the backend's API), the spec must CREATE it first through the real app – the same API calls or UI steps a user makes (read the backend routes and the repository's live e2e tests to find them) – then open the changed screen. Never fake API answers and never write to the database directly.",
+  "Steps that wait for the app's AI (chat replies, plan or report generation) can take minutes: give the test enough time (test.setTimeout(20 * 60_000)), poll the API until the result exists instead of fixed sleeps, and reuse data an earlier run already created for this account (look it up first) so a retry does not start over.",
+].join("\n");
+
 // ------------------------------------------------------------------ which tests to run, and what a result means
 
 const TEST_FILE = /(^|\/)(tests?|__tests__|spec)\/|(^|\/)test_[^/]+\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$/i;
