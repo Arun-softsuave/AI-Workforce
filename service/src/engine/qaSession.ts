@@ -370,7 +370,7 @@ export function guessValue(name: string, s: any, v: { email: string; password: s
   if (/company|organi[sz]ation|business|^org(_|$|name|id)/.test(n)) return "qa-demo company";
   if (/first.?name/.test(n)) return "QA";
   if (/last.?name|surname/.test(n)) return "Demo";
-  if (/name/.test(n)) return "QA Demo (AI Workforce)";
+  if (/name/.test(n)) return "QA Demo";   // 23 Nov: never an AI / plugin name – it shows in PR screenshots
   return "qa-demo".padEnd(Math.max(7, typeof s.minLength === "number" ? s.minLength : 0), "x");
 }
 

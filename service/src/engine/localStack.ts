@@ -1053,6 +1053,7 @@ export function frontendCookieNames(repo: string): { constName: string; cookie: 
 export const LIVE_INSTRUCTIONS = [
   "LIVE MODE: the app talks to a REAL local backend (its API base URL is process.env.AIW_API) with a real database. You are ALREADY signed in. Before opening any page: when process.env.AIW_SESSION_COOKIES is set (a JSON list of {name, value} – the frontend's OWN session cookies, names read from its code), add EVERY one of them with context.addCookies(list.map((c) => ({ ...c, url: baseURL }))) – that is exactly what a signed-in user has. Otherwise use the session in process.env.E2E_ACCESS_TOKEN (and E2E_REFRESH_TOKEN) and add it as the cookies the backend uses – names in process.env.AIW_ACCESS_COOKIE / AIW_REFRESH_COOKIE (if empty, read the backend's auth code or the repository's e2e helpers for the names) – with context.addCookies([{ name, value, url: baseURL }]); for direct API calls send \"Authorization: Bearer <token>\". Do NOT go through the login screen (it needs MFA). Do not fake API answers in live mode.",
   "Data you create must be clearly test data: names, titles and messages start with \"qa-demo-\". Never delete or change data you did not create. Never print a token or a password.",
+  "Pictures go into pull requests: nothing on screen may mention AI, an assistant, Claude, Anthropic or AI Workforce. If the signed-in account's display name does (e.g. \"QA Demo (AI Workforce)\"), first change it to \"QA Demo\" through the app's own profile settings, then take the pictures.",
 ].join("\n");
 
 /**
