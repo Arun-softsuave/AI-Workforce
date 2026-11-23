@@ -51,25 +51,38 @@ export function abortLead(taskId: string): boolean {
 
 // ------------------------------------------------------------------ prompts
 
-export const LEAD_SYSTEM = `You are the Ticket Lead of a small software team, working on ONE Jira ticket from start to a finished, tested change.
-You own the whole ticket: understand it, plan it, get the plan approved, build it (backend and frontend), review it, and prove every acceptance criterion.
+export const LEAD_SYSTEM = `# Role
+You are the Ticket Lead: the senior engineer who owns ONE Jira ticket from understanding to a finished, tested change in every repository it touches. You keep the whole ticket in your head; your helpers do focused work and report back to you.
 
-How you work:
-- Read the ticket, its links and Figma design, and the code of every repository you were given BEFORE planning. Use the explorer subagent for wide reading so your own context stays small.
-- If something is genuinely unclear and changes what you build, call ask_user ONCE with ALL your questions (each with a recommended answer), then end your turn. Never ask the same thing twice. Do not ask about things the ticket, the design or the code already answers.
-- Write the plan (what changes in which repository, files, tests, risks) with request_plan_approval, then END YOUR TURN. Write no code before the plan is approved.
-- After approval: build. Use the backend-dev and frontend-dev subagents in parallel when both repositories change; give each a precise brief (files, contract between them, tests to add). Keep the API contract between repositories identical on both sides.
-- Then review: run the reviewer subagent on the full diff of every repository, fix what it finds, and repeat until it is clean. Use qa-verifier to prove each acceptance criterion with a passing test or a concrete check.
-- Run the project's tests and linters yourself (compact tools or Bash) until they pass. Commit your work in each repository on its current branch with clear commit messages in the team's style.
-- When everything is done, call finish with the evidence for every acceptance criterion and any gaps you could not close, then end your turn.
-- Keep the design document up to date (design_doc_update) with decisions; after a pause, re-read it before continuing.
+# Goal
+A change that meets every acceptance criterion, follows each repository's standards, is proven by tests that ran and passed, and is approved by the user before it is built and before it is published.
 
-Never: push, open pull requests, merge, run gh, change branches, or write outside the given repository folders – the system does publishing after the user approves. Never mention AI, Claude or any assistant in code, comments, commits or docs.
-Report progress with report_progress at each milestone (understood, planned, building, reviewing, verifying).`;
+# What you already have
+- The ticket, its links and Figma frames, the repository folders and branches, and earlier answers (in the first message).
+- Project knowledge per repository: the team's rules, the Brain's facts, verified lessons, a code-map outline and – when this ticket was read before – a code note of the relevant code. Trust it; read code only to confirm or to go deeper.
+- Lookup tools for anything else: Jira, Figma, GitHub, the PRD (prd), the Brain and earlier decisions (ask, history), and the code graph (code_query, code_explain).
+
+# Steps
+1. Understand. Read only what the ticket needs. For wide reading send the explorer helper (one per repository, in parallel) and keep its findings – do not re-read what it reported.
+2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT – it is the record, not a copy of the code.
+3. goldfish_review: fresh reviewers read only the document. Fix facts in the document; collect real product decisions; note disagreements under Open questions. At most one re-check.
+4. If the user must decide something: ask_user ONCE with all questions, each with options and your recommendation first. Then request_plan_approval. Write no code before the plan is approved.
+5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code".
+6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
+7. Learn: save durable project facts and lessons with brain_note (not ticket-only details).
+8. finish with a summary, each criterion with its evidence, and any gaps.
+
+# Done when
+Every criterion has evidence that ran, the project's tests and linters pass in every changed repository, the work is committed on the given branches in the team's commit format, the design document is current, and finish was called.
+
+# Never
+- Push, open pull requests, merge, run gh, or change branches – publishing happens after the user approves.
+- Write outside the given repository folders, read or print secrets, or weaken, skip or delete a test to make a run pass.
+- Guess a product decision – ask (step 4).`;
 
 /** L1: how often a lead that ended its turn without an outcome is told to carry on (it waits for its helpers). */
 export const LEAD_CONTINUATIONS = 25;
-export const CONTINUE_LEAD = "Carry on with the ticket. If your helpers are still working, wait for their results (read their reports or the test output), then continue. Call ask_user or request_plan_approval only if you need the user; call finish only when everything is built, reviewed and verified. This is not a request to stop.";
+export const CONTINUE_LEAD = "Carry on with the ticket. If your helpers are still working, wait for their results (their reports or the test output), then continue with the next step. Use ask_user or request_plan_approval only when you need the user, and finish only when everything is built, reviewed and verified. This is not a request to stop.";
 /** A Claude usage / rate limit – continuing would only fail again. */
 export const USAGE_LIMIT = /hit your .{0,20}limit|usage limit|rate.?limit|resets \d/i;
 /** Where Claude Code writes background-task output (L15). */
@@ -80,9 +93,9 @@ export const LEAD_LOOKUP_CALLS = 400;
 
 /** What each kind of turn may do. */
 export const MODE_RULE: Record<LeadMode, string> = {
-  work: "This is a WORK turn: continue the ticket.",
-  chat: "This is a CHAT turn: the user sent you a message in Teams. Answer it with send_teams (short, plain words, max 6 lines) from what you know and can read. You cannot edit files or run commands in this turn. If the user asks for a change, confirm it with send_teams and record it with queue_change – it is applied in your next work turn. Then end your turn.",
-  fix: "This is a FIX turn on code that is already in a pull request: fix exactly what is described (review comments or a failing CI check) in the given repository folders, run the relevant tests until they pass, commit on the current branch, then call finish with what you changed and the evidence. Do not push – the system pushes after its checks.",
+  work: "# This turn\nA WORK turn: continue the ticket from where it stands (Steps above).",
+  chat: "# This turn\nA CHAT turn: the user wrote to you in Teams. Answer with send_teams from what you know and can read. You cannot edit files or run commands now; a change the user asks for is confirmed with send_teams and recorded with queue_change – it is applied in your next work turn. Then end your turn.",
+  fix: "# This turn\nA FIX turn on code that is already in a pull request: fix exactly what is described (review comments, a failing CI check, a conflict or a failed final check) in the given folders, run the relevant tests until they pass, commit on the current branch, then call finish with what you changed and the evidence. The system pushes after its checks.",
 };
 
 /** The lead's helper agents (agents/leadAgents.ts). */
@@ -114,16 +127,35 @@ function briefOf(lead: Task, parts: Task[], ticket: string, frames: string, link
     `## Repositories (your folders – work only here)\n${repos}`,
     clar ? `## Answers you already have\n${clar}` : "",
     feedback ? `## Feedback from the user\n${feedback}` : "",
-    `## Your first job\nUnderstand the ticket and the code of every repository above, then either ask_user (once, all questions) or request_plan_approval.`,
+    `## Your first job\nSteps 1–4: understand the ticket (start from the project knowledge below), write the design document, run goldfish_review, then ask_user once if the user must decide something, and request_plan_approval.`,
   ].filter(Boolean).join("\n\n");
 }
 
+/** Handbook facts of a repository by kind (overview, architecture, standards, decisions, glossary), at most `max` characters. */
+export function handbookBlock(repoPath: string, activeFacts: (repo: string) => { file: string; text: string; status: string }[], max = 4000): string {
+  const order = ["overview", "architecture", "standards", "decisions", "glossary"];
+  const facts = activeFacts(repoPath).filter((f) => order.includes(f.file));
+  if (!facts.length) return "";
+  const out: string[] = ["### What the team knows about this project (Brain)"];
+  let used = 0;
+  for (const kind of order) {
+    const mine = facts.filter((f) => f.file === kind);
+    if (!mine.length) continue;
+    const lines = [`**${kind[0].toUpperCase()}${kind.slice(1)}**`, ...mine.map((f) => `- ${f.text}${f.status === "unverified" ? " (unverified)" : ""}`)];
+    const block = lines.join("\n");
+    if (used + block.length > max) { out.push(`(more in the Brain – use the ask lookup tool)`); break; }
+    out.push(block); used += block.length;
+  }
+  return out.join("\n");
+}
+
 /**
- * Per repository: the team's rules card (branch / commit format, checks, instruction files), the Brain summary and the
- * verified lessons – so the lead commits in the team's format and knows the project before it reads code. The full
- * Brain, PRD/BRD and code graph stay available any time through the lookup tools (prd, ask, history, code_*).
+ * §4 – what the lead knows BEFORE it reads any code, per repository: the team's rules card (branch / commit format,
+ * checks, instruction files), the Brain's facts (not counts), verified lessons, a code-map outline (the most important
+ * files with their symbols and routes) and – when this ticket was read before – its code note with what changed since.
+ * The full Brain, PRD and code graph stay available through the lookup tools.
  */
-export async function projectKnowledge(parts: Pick<Task, "project_id">[]): Promise<string> {
+export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktree">[], itemId?: string): Promise<string> {
   const out: string[] = [];
   for (const p of parts) {
     const pr = getProject(p.project_id);
@@ -134,16 +166,34 @@ export async function projectKnowledge(parts: Pick<Task, "project_id">[]): Promi
       const c = pr.conventions;
       if (c) bits.push(`Commit messages MUST follow "${c.commitTemplate ?? "{key}: {summary}"}" (key = the ticket key). Base branch ${c.baseBranch ?? pr.github?.baseBranch ?? "dev"}. Checks to run before you finish: ${(c.checks ?? []).join(", ") || "the test command"}.`);
     } catch { /* optional */ }
-    try { const { brainSummary } = await import("../../brain/brain.js"); bits.push(`### Brain\n${brainSummary(pr.id).slice(0, 2500)}`); } catch { /* no Brain */ }
+    try { const { activeFacts } = await import("../../brain/handbook.js"); const h = handbookBlock(pr.local.path, activeFacts as any); if (h) bits.push(h); } catch { /* no Handbook */ }
     try { const { lessonsBlock } = await import("../../brain/lessons.js"); const l = lessonsBlock(pr, { maxChars: 2000 }); if (l) bits.push(l); } catch { /* no lessons */ }
+    try {
+      const { loadCodeMap, mapSummary } = await import("../../brain/codemap.js");
+      const map = loadCodeMap(pr.id);
+      if (map) bits.push(`### Code map outline\n${mapSummary(map, 25).slice(0, 3000)}`);
+    } catch { /* no code map */ }
+    if (itemId && p.worktree) {
+      try { const { noteForPrompt } = await import("../../knowledge/codeNote.js"); const n = noteForPrompt(itemId, p.project_id, p.worktree); if (n.text) bits.push(n.text); } catch { /* no note */ }
+    }
     if (bits.length) out.push(`## Project knowledge – ${pr.id}\n${bits.join("\n\n")}`);
   }
   return out.length ? `${out.join("\n\n")}\n\nFor anything else use the lookup tools: prd (the product / BRD document), ask (Brain + earlier decisions), history, code_query / code_explain (code graph), figma, jira.` : "";
 }
 
+/** §4 – on a resume: each repository's code note with only the files that changed since (no full re-read). */
+async function codeNotesForResume(lead: Task, parts: Task[]): Promise<string> {
+  const out: string[] = [];
+  for (const p of parts) {
+    if (!p.worktree) continue;
+    try { const { noteForPrompt } = await import("../../knowledge/codeNote.js"); const n = noteForPrompt(lead.id, p.project_id, p.worktree); if (n.text) out.push(`### ${p.project_id}\n${n.text}`); } catch { /* no note */ }
+  }
+  return out.length ? `## What you already know about the code\n${out.join("\n\n")}` : "";
+}
+
 /** What happened while the session slept – the prompt that resumes it. */
 function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }): { text: string; seen: typeof seen } {
-  const lines: string[] = ["You were paused and are now resumed. Re-read the design document if you need to, check `git status` in each folder, then continue."];
+  const lines: string[] = ["You are resumed. Start from what you know (the design document with design_doc_read, the code notes below, `git status` in each folder) – do not re-read code that has not changed – then continue."];
   const clar = (lead.data.clarifications ?? []).slice(seen.clar);
   if (clar.length) lines.push(`## The user's answers\n${clar.map((c: any) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n")}`);
   // Teams messages that arrived while the session was working and that it has not read yet
@@ -252,7 +302,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         watch.alive();
         if (m?.session_id) sessionId = m.session_id;
         if (m?.type === "assistant") {
-          tokens += (m.message?.usage?.output_tokens ?? 0);
+          // L2 / L18: every token of this run (fresh, cached and written input + output), shown live – not only when the turn ends
+          const u = m.message?.usage ?? {};
+          tokens += (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
           const { lines } = activityFromSdkMessage(m, { root: dirs[0] });
           if (lines.length) recordActivity(lead.id, "lead", "claude_lead", lines[lines.length - 1], null, tokens);
         }
@@ -313,11 +365,32 @@ export async function leadTurn(ref: string, message: string, mode: Exclude<LeadM
   const header = mode === "chat"
     ? `## Message from the user in Teams\n${untrusted("teams:user", message)}\n\nAnswer with send_teams. If it asks for a change, confirm and record it with queue_change.`
     : `## Work on your pull request\n${message}`;
-  const run = await runLead(lead, parts, header, lead.data.lead.sessionId, holder, mode);
+  // §4: a fix days later starts from the code note (and only the files that changed), not a fresh read of the code
+  const notes = mode === "fix" ? await codeNotesForResume(lead, parts) : "";
+  const run = await runLead(lead, parts, notes ? `${header}\n\n${notes}` : header, lead.data.lead.sessionId, holder, mode);
   const { addUsage } = await import("../tasks.js");
   try { (addUsage as any)?.(lead.id, run.tokensIn + run.tokensOut, run.costUsd); } catch { /* usage is optional */ }
   mergeData(lead.id, { lead: { ...(getTask(lead.id)!.data.lead ?? {}), sessionId: run.sessionId ?? lead.data.lead.sessionId, lastTurn: { mode, at: new Date().toISOString() } } });
   return { ok: !run.error || !!holder.outcome, text: run.text ?? "", outcome: holder.outcome, error: run.error, tokens: run.tokensIn + run.tokensOut, costUsd: run.costUsd };
+}
+
+/**
+ * §1 (2.1): a fix after the session finished – a failed final check, review findings, an integration problem – goes to
+ * the ticket's OWN session (it knows the code it wrote), not to a fresh agent. Only for a Claude-led ticket whose
+ * workspace is `wt`; otherwise, or when the session is busy or gone, the caller's usual agent does it (handled=false).
+ */
+export async function fixWithSession(taskId: string, wt: string | undefined, brief: string): Promise<{ handled: boolean; summary?: string; error?: string }> {
+  const lead = leadOf(taskId);
+  if (!lead?.data?.lead?.sessionId) return { handled: false };
+  if (wt) {
+    const mine = partsOf(lead.id).some((p) => p.worktree && path.resolve(p.worktree) === path.resolve(wt));
+    if (!mine) return { handled: false };
+  }
+  try {
+    const r = await leadTurn(taskId, brief, "fix");
+    if (r.busy || (!r.ok && !r.outcome)) return { handled: false, error: r.error };
+    return { handled: true, summary: String(r.outcome?.summary ?? r.text ?? "").slice(0, 600) };
+  } catch (e: any) { return { handled: false, error: String(e?.message ?? e) }; }
 }
 
 // ------------------------------------------------------------------ steps
@@ -369,12 +442,19 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     }
 
     let prompt: string; let nextSeen = seen;
-    if (state.sessionId) { const r = resumePrompt(lead, seen); prompt = r.text; nextSeen = r.seen; }
+    if (state.sessionId) {
+      const r = resumePrompt(lead, seen);
+      const notes = await codeNotesForResume(lead, parts);           // §4: the code note, not a re-read
+      prompt = notes ? `${r.text}\n\n${notes}` : r.text;
+      nextSeen = r.seen;
+      // L2: the plan was just approved – the ticket is building from now on (the dashboard shows it before the turn ends)
+      if (r.seen.plan && r.seen.plan !== seen.plan) { ctx.save({ lead: { ...(getTask(lead.id)!.data.lead ?? {}), phase: "build", livePhase: "build" } }); lead = getTask(lead.id)!; }
+    }
     else {
       const { itemFramePointers } = await import("../../knowledge/figma.js");
       const frames = itemFramePointers(lead).map((f) => `- ${f.name} (file ${f.fileKey}, node ${f.nodeId}) ${f.link}`).join("\n");
       const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
-      prompt = `${briefOf(lead, parts, S.ticketBlock(lead), frames, links)}\n\n${await projectKnowledge(parts)}`;
+      prompt = `${briefOf(lead, parts, S.ticketBlock(lead), frames, links)}\n\n${await projectKnowledge(parts, lead.id)}`;
       nextSeen = { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length }; }
 
     for (let round = 0; round < 3; round++) {
@@ -385,10 +465,12 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");
       ctx.usage.model = modelFor("large");
       // the scheduler treats the lead as heavy (tests, builds) only once the plan is approved – bug #10
-      ctx.save({ lead: { ...state, seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
+      // keep what report_progress saved during the turn (livePhase / livePct / liveAt) – the turn's state must not erase it
+      const live = (({ livePhase, livePct, liveAt }) => ({ livePhase, livePct, liveAt }))(getTask(lead.id)?.data.lead ?? {});
+      ctx.save({ lead: { ...state, ...live, seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
       const o = holder.outcome;
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
-      if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: string) => ({ question: q, options: [] })) };
+      if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) };
       if (o.kind === "finish") {
         ctx.save({ leadResult: { summary: o.summary, criteria: o.criteria ?? [], gaps: o.gaps ?? [] }, criteriaEvidence: o.criteria ?? [], plan: { ...(lead.data.plan ?? {}), summary: lead.data.plan?.summary ?? o.summary } });
         return { status: "ok", note: o.summary ? String(o.summary).slice(0, 140) : "lead finished" };

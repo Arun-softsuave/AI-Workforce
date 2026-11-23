@@ -5,7 +5,7 @@ import { loadSettings } from "../core/config.js";
 import { truncate } from "../core/util.js";
 import { getTask, partsOf, type Task } from "../engine/tasks.js";
 import { leadOf, leadBusy, leadTurn } from "../engine/steps/claudeLead.js";
-import { queueLeadMessage, takeLeadInbox, leadTeamsSent, TEAMS_MAX_LINES } from "../agents/tools/leadTools.js";
+import { queueLeadMessage, takeLeadInbox, leadTeamsSent, tidyForTeams } from "../agents/tools/leadTools.js";
 import { getFocus, setFocus } from "../notify/chatLog.js";
 import { keysIn } from "./find.js";
 import { pendingItems } from "./tools.js";
@@ -72,10 +72,7 @@ function targetOf(text: string): string | undefined {
   return keys[0] ?? getFocus();
 }
 
-const short = (text: string): string => {
-  const lines = text.trim().split(/\r?\n/);
-  return lines.length > TEAMS_MAX_LINES ? `${lines.slice(0, TEAMS_MAX_LINES).join("\n")}\n…` : lines.join("\n");
-};
+const short = (text: string): string => tidyForTeams(text);
 
 /**
  * A Teams message for a ticket led by a Claude session: hand it to that session. Returns the reply to post ("" = the

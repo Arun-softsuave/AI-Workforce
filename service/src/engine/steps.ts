@@ -1144,12 +1144,20 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     const sig = failureSignature(failure);
     const escalate = sameInARow(history, sig.sig) >= 1;
     const before = G.headSha(wt);
-    const r = await ctx.agent("implementer", [
+    const fixRule = "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.";
+    // §1 (2.1): a Claude-led ticket's own session fixes it – it already knows this code; a fresh agent only otherwise
+    const viaSession = await sessionFix(ctx, wt, [
+      `## ${when} in ${ctx.project.id} (folder ${wt}): this must pass before the PR – fix it (round ${round + 1} of ${rounds})`,
+      untrusted("check-output", truncate(failure, 6000)),
+      historyBlock(history, 4000),
+      fixRule,
+    ].filter(Boolean).join("\n\n"));
+    const r = viaSession ?? await ctx.agent("implementer", [
       ticketBlock(ctx.task),
       `## ${when}: this must pass before the PR – fix it (round ${round + 1} of ${rounds})`,
       untrusted("check-output", truncate(failure, 6000)),
       historyBlock(history, 4000),
-      "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.",
+      fixRule,
       `## Plan\n${json(ctx.task.data.plan ?? {})}`,
     ].filter(Boolean).join("\n\n"), { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true,
       ...(escalate ? { tier: "large" as const, effort: "high" as Effort } : {}) });
@@ -1166,13 +1174,28 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
  */
 export async function fixFindings(ctx: StepCtx, wt: string, heading: string, findings: string[], commitSummary: string): Promise<{ changed: boolean; green: boolean; failure?: string }> {
   const before = G.headSha(wt);
-  await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## ${heading} (keep the change minimal)\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
+  const viaSession = await sessionFix(ctx, wt, `## ${heading} in ${ctx.project.id} (folder ${wt}) – keep the change minimal\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}`);
+  if (!viaSession) await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## ${heading} (keep the change minimal)\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
     { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCommandOf(ctx), extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true });
   if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) commitWithConvention(ctx, wt, commitSummary);
   const changed = G.headSha(wt) !== before;
   if (!changed) return { changed, green: true };
   const g = await greenOrFix(ctx, wt, `After the ${commitSummary}`);
   return g.ok || g.needsPerson ? { changed, green: true } : { changed, green: false, failure: failureSummary(g.failure) };
+}
+
+/**
+ * §1 (2.1): hand a fix to the ticket's own Claude session when the ticket is Claude-led and `wt` is one of its
+ * workspaces. Returns an agent-like result when the session did it, undefined when the caller's agent should.
+ */
+async function sessionFix(ctx: StepCtx, wt: string | undefined, brief: string): Promise<{ ok: true; data: { summary: string }; outOfTurns?: false } | undefined> {
+  try {
+    const { fixWithSession } = await import("./steps/claudeLead.js");
+    const r = await fixWithSession(ctx.task.id, wt || undefined, brief);
+    if (!r.handled) return undefined;
+    if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");     // its tokens are added to the ticket by the turn
+    return { ok: true, data: { summary: r.summary ?? "" } };
+  } catch { return undefined; }
 }
 
 /** `git diff --stat` of what changed since a commit (short), or "" when nothing / unknown. */
@@ -2455,7 +2478,7 @@ export const STEPS: Record<string, StepFn> = {
     const asked = existing ? [] : await requestPrReviewers(ctx.project, repo, pr.number, G.changedFiles(wt, ctx.task.data.baseSha));
     const watching = afterPrRaised(ctx.project, repo, pr.number, G.headSha(wt));
     const draft = !!ctx.settings.pr?.draft;
-    await notify({ kind: "pr_created", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined,
+    await announcePr(ctx, { kind: "pr_created", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined,
       title: `🚀 ${ctx.task.source_ref ?? ""} PR #${pr.number} ${existing ? "updated" : draft ? "raised (draft)" : "raised"}`,
       body: `${report.title ?? ""}\n\n- **Repository:** ${repo}\n- **Branch:** ${ctx.task.branch}${asked.length ? `\n- **Review requested from:** ${asked.join(", ")}` : ""}\n\n${draft ? "It is a draft – " : ""}Nothing is merged.${watching ? " I'm watching CI – if a check fails I'll fix it and tell you." : ""} I'll tell you here when someone comments or reviews it.\n\n💰 ${costText(ctx.task).replace("so far", "in total")}`, url: pr.url });
     if (ctx.settings.notifications.jiraComments && ctx.task.source === "jira" && jiraKey(ctx.task)) {
@@ -2672,6 +2695,18 @@ export const STEPS: Record<string, StepFn> = {
       ctx.save({ integration: { ...integ, pass: false, rounds } });
       return { status: "ok", note: `${blocking.length} integration issues remain – shown at the PR approval` };
     }
+    // §1 (2.1): a Claude-led ticket – its own session fixes every repository's problems (it wrote that code); then each
+    // repository's final checks run again and this check follows. Without a session, the parts are reworked as before.
+    if (ctx.task.playbook === "dev-claude") {
+      const lines = blocking.map((x: any) => `- [${x.repo || "both"}] ${x.description}${x.fix ? ` → fix: ${x.fix}` : ""}`);
+      if (failingTests.length) lines.push(...failingTests.map((p) => `- [${p.project_id}] the tests are failing – make them pass`));
+      const viaSession = await sessionFix(ctx, "", `## The integration check of ${ids.join(" and ")} found problems (round ${rounds + 1})\nFix each one on the side it names, keep the contract identical on both sides, run the tests of every repository you change, commit, then finish.\n${untrusted("integration", lines.join("\n"))}`).catch(() => undefined);
+      if (viaSession) {
+        for (const p of parts) reworkPart(p, "Re-check after the session fixed the integration problems", "prepublish");
+        ctx.save({ integrationRounds: rounds + 1, integration: { ...integ, pass: false, rounds: rounds + 1, fixedBy: "session" } });
+        return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${lines.length} integration point(s) – final checks again (round ${rounds + 1})` };
+      }
+    }
     let sent = 0;
     for (const p of parts) {
       const mine = blocking.filter((x: any) => x.repo === p.project_id || !ids.includes(x.repo));
@@ -2769,7 +2804,7 @@ export const STEPS: Record<string, StepFn> = {
       markInboxRead(part.id);
     }
     const ref = ctx.task.source_ref ?? ctx.task.id;
-    await notify({ kind: "pr_created", taskId: ctx.task.id, taskRef: ref,
+    await announcePr(ctx, { kind: "pr_created", taskId: ctx.task.id, taskRef: ref,
       title: `🚀 ${ref}: ${prs.length === 1 ? `PR #${prs[0].number} ${prs[0].existing ? "updated" : ctx.settings.pr?.draft ? "raised (draft)" : "raised"}` : `${prs.length} PRs raised${ctx.settings.pr?.draft ? " (draft)" : ""}`}`,
       body: `${prs.map((p) => `- **${p.repo}** – PR #${p.number}: ${p.url}`).join("\n")}\n\n${prs.length > 1 ? "The PRs link to each other – merge them together. " : ""}${ctx.settings.pr?.draft ? "Drafts – " : ""}Nothing is merged.${ctx.settings.pr?.autoFixCi !== false ? " I'm watching CI – if a check fails I'll fix it and tell you." : ""} I'll tell you here when someone comments or reviews them.\n\n💰 ${costText(ctx.task).replace("so far", "in total")}`,
       url: prs[0]?.url });
@@ -2925,15 +2960,42 @@ export const STEPS: Record<string, StepFn> = {
 import { REVIEW_STEPS } from "./prReview.js";
 Object.assign(STEPS, REVIEW_STEPS);
 
-/** After the PR is raised: the ticket's report as a PDF (what was asked, decided and done, diagrams), sent to Teams. */
+/**
+ * 23 Nov (§6): the "PR raised" message waits for the ticket's report – you get the PDF first, then the PR message
+ * (which points to it). Only when this playbook still has its ticket_report step ahead and reports are on; otherwise
+ * it goes at once.
+ */
+async function announcePr(ctx: StepCtx, notice: Parameters<typeof notify>[0]): Promise<void> {
+  let later = false;
+  try {
+    if ((ctx.settings.workflow as any).ticketReport !== false) {
+      const names = getPlaybook(ctx.task.playbook ?? "").steps.map((x) => x.name);
+      later = names.indexOf("ticket_report") > ctx.task.step_index;
+    }
+  } catch { later = false; }
+  if (later) { ctx.save({ prNotice: notice }); return; }
+  await notify(notice);
+}
+
+/** The held "PR raised" message, sent after the report (with a pointer to it). Never throws. */
+async function sendHeldPrNotice(ctx: StepCtx, reportUrl?: string): Promise<void> {
+  const held = getTask(ctx.task.id)?.data.prNotice;
+  if (!held) return;
+  ctx.save({ prNotice: null });
+  try { await notify({ ...held, body: `${held.body}${reportUrl ? `\n\n📄 The ticket report (PDF) is just above: ${reportUrl}` : ""}` }); } catch { /* the PR itself is raised */ }
+}
+
+/** After the PR is raised: the ticket's report as a PDF (what was asked, decided, designed and done, with screenshots), sent to Teams – then the PR message. */
 STEPS.ticket_report = async (ctx) => {
-  if ((ctx.settings.workflow as any).ticketReport === false) return { status: "ok", note: "turned off in settings" };
+  if ((ctx.settings.workflow as any).ticketReport === false) { await sendHeldPrNotice(ctx); return { status: "ok", note: "turned off in settings" }; }
   try {
     const { deliverTicketReport } = await import("../report/ticketReport.js");
     const r = await deliverTicketReport(ctx, `report:${ctx.task.run_no}`);
+    await sendHeldPrNotice(ctx, getTask(ctx.task.id)?.data.ticketReport?.url);
     return { status: "ok", note: r.file };
   } catch (e: any) {
     ctx.save({ ticketReport: { error: e.message, at: new Date().toISOString() } });
+    await sendHeldPrNotice(ctx);
     return { status: "ok", note: `report not created: ${e.message}` };     // never stops the ticket
   }
 };

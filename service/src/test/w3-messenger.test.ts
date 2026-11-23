@@ -50,6 +50,8 @@ const LONG_PLAN = [
   "💰 so far $0.12",
 ].join("\n\n");
 const nonBlank = (s: string) => s.split("\n").filter((l) => l.trim()).length;
+/** A plan too long for one message even with the 23 Nov budgets (30 lines for a plan). */
+const VERY_LONG_PLAN = LONG_PLAN.replace("5. Notify the user", ["5. Notify the user", ...Array.from({ length: 25 }, (_, i) => `${i + 6}. Extra step ${i + 6}`)].join("\n"));
 
 beforeEach(() => {
   sent.length = 0; desk.length = 0;
@@ -65,31 +67,34 @@ test("migration: notifications has item_id, merge_key and details_ref", () => {
 test("templates: every kind sent today has a template; short bodies stay as they are", () => {
   for (const k of ["info", "picked_up", "approval_needed", "needs_info", "pr_created", "failed", "paused", "stale", "burst", "connector_problem", "pr_comment", "pr_changes_requested", "report_ready", "checkup"]) assert.ok(TEMPLATES[k], k);
   assert.deepEqual(shortBody("one\ntwo", "KAN-1"), { body: "one\ntwo", shortened: false });
-  const r = shortBody(LONG_PLAN, "KAN-45");
+  // 23 Nov (§9): over the budget a message keeps its STRUCTURE – headings, line breaks, the first items of a list
+  const r = shortBody(LONG_PLAN, "KAN-45", 10);
   assert.ok(r.shortened);
   assert.ok(nonBlank(r.body) <= 10, r.body);
   assert.match(r.body, /Reply "details KAN-45" for the full text\.$/);
-  assert.match(r.body, /Steps\*\*\n1\. Add the limit setting/, "the steps stay a list");
-  assert.match(r.body, /\*\*📄 Files\*\* \(4\): src\/services\/refund\.ts; /, "other lists become one line");
+  assert.match(r.body, /Steps\*\*\n1\. Add the limit setting\n2\. Check the limit in refund\(\)/, "the steps stay a list");
+  assert.match(r.body, /\(\+\d+ more\)/, "a cut list says how many items are left");
+  assert.deepEqual(shortBody(LONG_PLAN, "KAN-45", 30), { body: LONG_PLAN, shortened: false }, "a plan that fits goes out whole");
   assert.ok(isRoutine({ kind: "info", taskRef: "KAN-1", title: "x", body: "" }));
   assert.ok(!isRoutine({ kind: "info", taskRef: "KAN-1", title: "x", body: "", approvalId: "a" }), "never a message with choices");
   assert.ok(!isRoutine({ kind: "info", title: "x", body: "" }), "needs an item");
 });
 
-test("a long plan goes out as ≤ 10 lines; \"details KAN-45\" returns the full text; the inbox keeps it whole", async () => {
+test("a very long plan goes out in ≤ 30 structured lines; \"details KAN-45\" returns the full text; the inbox keeps it whole", async () => {
   const id = task("KAN-45", "AWAITING_APPROVAL");
-  const r = await notify({ kind: "approval_needed", taskId: id, taskRef: "KAN-45", approvalId: "ap1", approvalAction: "implement_plan", dedupeKey: "ap1", title: "📋 Plan ready – KAN-45", body: LONG_PLAN });
+  const r = await notify({ kind: "approval_needed", taskId: id, taskRef: "KAN-45", approvalId: "ap1", approvalAction: "implement_plan", dedupeKey: "ap1", title: "📋 Plan ready – KAN-45", body: VERY_LONG_PLAN });
   assert.deepEqual(r.delivered, ["teams-personal"]);
   const msg = sent.at(-1)!;
-  assert.ok(nonBlank(msg.body) <= 10);
+  assert.ok(nonBlank(msg.body) <= 30, msg.body);
+  assert.match(msg.body, /\*\*✅ Done when\*\*\n• refunds above 1000 wait for a manager/, "sections keep their lines");
   assert.equal(msg.approvalId, "ap1", "the choices still come with it");
   assert.equal(parseDetailsCommand("details kan-45"), "KAN-45");
   assert.equal(parseDetailsCommand("show details for KAN-45?"), "KAN-45");
   assert.equal(parseDetailsCommand("details please"), undefined);
   assert.equal(parseDetailsCommand("details KAN-45 and merge it"), undefined, "only the plain request");
-  assert.equal(detailsFor("KAN-45")?.text, LONG_PLAN);
-  assert.match(detailsReply("details KAN-45")!, /Add the manager list endpoint/);
-  assert.equal(inbox().find((i) => i.task_id === id)?.notice.body, LONG_PLAN);
+  assert.equal(detailsFor("KAN-45")?.text, VERY_LONG_PLAN);
+  assert.match(detailsReply("details KAN-45")!, /Extra step 30/);
+  assert.equal(inbox().find((i) => i.task_id === id)?.notice.body, VERY_LONG_PLAN);
   const row = db().prepare("SELECT item_id, details_ref FROM notifications WHERE channel='teams-personal'").get() as any;
   assert.deepEqual({ ...row }, { item_id: id, details_ref: "KAN-45" });
   assert.match(detailsReply("details KAN-999")!, /no details for KAN-999/);

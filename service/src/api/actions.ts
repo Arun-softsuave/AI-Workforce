@@ -16,7 +16,7 @@ import { logChat } from "../notify/chatLog.js";
 import type { Action } from "./dashboardData.js";
 
 export type ActionKey =
-  | "start" | "answer" | "option" | "you_decide" | "approve" | "change" | "resume" | "refresh" | "takeover" | "handback"
+  | "start" | "answer" | "answers" | "option" | "you_decide" | "approve" | "change" | "resume" | "refresh" | "takeover" | "handback"
   | "cancel" | "pause" | "fix_ci" | "resolve_comments" | "rebase" | "resolve_conflicts" | "review";
 
 const WAITING = new Set(["NEEDS_INFO", "AWAITING_APPROVAL", "AWAITING_START"]);
@@ -106,14 +106,14 @@ export function actionsFor(t: Task): (Action & { confirm?: string })[] {
 export interface ActionResult { ok: boolean; message: string }
 
 const WHAT: Record<ActionKey, string> = {
-  start: "started", answer: "answered", option: "answered", you_decide: "left it to the plugin", approve: "approved", change: "asked for a change",
+  start: "started", answer: "answered", answers: "answered", option: "answered", you_decide: "left it to the plugin", approve: "approved", change: "asked for a change",
   resume: "resumed", refresh: "refreshed", takeover: "took it over", handback: "handed it back", cancel: "cancelled", pause: "paused",
   fix_ci: "asked to fix the failing CI", resolve_comments: "asked to resolve the review comments", rebase: "asked to bring the base branch in",
   resolve_conflicts: "asked to resolve the conflicts", review: "asked for a review",
 };
 
 /** Run one dashboard action (same code as the Teams command), then tell Teams in one line. */
-export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; who: string }): Promise<ActionResult> {
+export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; answers?: string[]; who: string }): Promise<ActionResult> {
   const t = getTask(o.id);
   if (!t) return { ok: false, message: "That item no longer exists." };
   const ref = refOf(t);
@@ -134,6 +134,15 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
       const { startReply } = await import("../engine/engine.js");
       if (n > 0 && getTask(t.id)?.data?.heldForOrder) { res = { ok: true, message: startReply(n) }; break; }
       res = { ok: n > 0, message: n > 0 ? `▶️ Started ${ref}.` : `${ref} is not waiting to start.` };
+      break;
+    }
+    case "answers": {
+      // one box per question on the dashboard – the same answerTask a Teams reply reaches
+      const answers = Array.isArray(o.answers) ? o.answers.map((x) => String(x ?? "")) : [];
+      if (!answers.some((x) => x.trim())) return { ok: false, message: "Please answer at least one question (an empty box means: use the recommended option)." };
+      const { answerTask } = await import("../engine/engine.js");
+      res = await answerTask(ref, answers.join("\n"), o.who, "dashboard", { perQuestion: answers });
+      shown = answers.map((x, i) => `${i + 1}. ${x.trim() || "(recommended)"}`).join(" · ");
       break;
     }
     case "option": case "answer": case "you_decide": {
@@ -176,7 +185,7 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
   return res;
 }
 
-const WAS_ANSWER = new Set<ActionKey>(["option", "answer", "change"]);
+const WAS_ANSWER = new Set<ActionKey>(["option", "answer", "answers", "change"]);
 const PR_ACTIONS = new Set<ActionKey>(["fix_ci", "resolve_comments", "rebase", "resolve_conflicts"]);
 
 /** One short line in Teams (and the inbox) about what was just done on the dashboard. Never throws. */

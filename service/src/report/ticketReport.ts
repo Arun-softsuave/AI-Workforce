@@ -12,6 +12,7 @@ import { getRunner } from "../agents/runner.js";
 import { notify } from "../notify/router.js";
 import type { StepCtx } from "../engine/steps.js";
 import { shareInTeams } from "../notify/files.js";
+import { readDoc } from "../knowledge/designDoc.js";
 
 /**
  * After the PR is raised: one PDF per ticket – what was asked, what was decided, what changed in each repository and
@@ -198,6 +199,17 @@ ${shots ? `<h4>Screenshots</h4>${shots}` : p.data.screenshots && !p.data.screens
   const tl = timelineSvg(timeline(lead, parts));
   const integ = d.integration && !d.integration.single ? `<h2>Integration check</h2><p>${d.integration.pass ? "✔ The repositories fit together." : "⚠ Open points remain:"} ${md(d.integration.summary ?? "")}</p>${(d.integration.issues ?? []).length ? `<ul>${d.integration.issues.map((x: any) => `<li>${md(`[${x.repo}] ${x.description}`)}</li>`).join("")}</ul>` : ""}` : "";
   const criteria: string[] = d.requirements?.acceptanceCriteria ?? [];
+  // 23 Nov (§6): the design explanation from the design document, and the evidence per criterion the session proved
+  const design = designOf(lead.id);
+  const para = (s: string) => s.split(/\n{2,}/).map((b) => (/^\s*[-•*\d]/.test(b) ? `<ul>${b.split("\n").filter((l) => l.trim()).map((l) => `<li>${md(l.replace(/^\s*(?:[-•*]|\d+\.)\s*/, ""))}</li>`).join("")}</ul>` : `<p>${md(b.replace(/\n/g, " "))}</p>`)).join("");
+  const designHtml = design && (design.approach.trim() || design.today.trim())
+    ? `<h2>Design</h2>${design.today.trim() ? `<h4>How it works today</h4>${para(truncate(design.today, 2500))}` : ""}${design.approach.trim() ? `<h4>The approach</h4>${para(truncate(design.approach, 4000))}` : ""}`
+    : "";
+  const evidence: { criterion: string; evidence: string }[] = d.criteriaEvidence ?? d.leadResult?.criteria ?? [];
+  const gaps: string[] = d.leadResult?.gaps ?? [];
+  const evidenceHtml = evidence.length
+    ? `<h2>Acceptance criteria – proof</h2><table><thead><tr><th>Criterion</th><th>Evidence</th></tr></thead><tbody>${evidence.map((e) => `<tr><td>${md(e.criterion)}</td><td>${md(e.evidence)}</td></tr>`).join("")}</tbody></table>${gaps.length ? `<p class="warn">Not done or not proven: ${gaps.map((g) => md(g)).join("; ")}</p>` : ""}`
+    : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(key)} – ${esc(lead.title ?? "")}</title><style>
 @page { size: A4; margin: 16mm 14mm; }
 body { font: 10.5pt/1.5 "Segoe UI", system-ui, -apple-system, Arial, sans-serif; color: #1d2330; margin: 0; }
@@ -227,10 +239,12 @@ ul { margin: 4px 0 4px 18px; padding: 0; } li { margin: 2px 0; }
 <h2>What was asked</h2><p>${esc(w.asked ?? d.ticket?.title ?? "")}</p>
 ${criteria.length ? `<h4>Done when</h4><ul>${criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
 ${decisions.length ? `<h2>Decisions</h2><ul>${decisions.slice(0, 20).map((x) => `<li>${md(x)}</li>`).join("")}</ul>` : ""}
+${designHtml}
 <h2>How the change works</h2>${flow ? `<div class="diagram">${flow}</div><p class="muted">Highlighted boxes were added or changed by this ticket.</p>` : ""}
 <p>${md(w.outcome ?? "")}</p>
 ${contract ? `<h3>Between the repositories</h3><div class="diagram">${contract}</div>` : ""}
 <h2>What changed</h2>${changeBlocks}
+${evidenceHtml}
 ${integ}
 <h2>Pull requests</h2><ul>${prs.map((p) => `<li>${esc(p.repo)} – <a href="${esc(p.url)}">PR #${esc(p.number)}</a> (draft, not merged)</li>`).join("") || "<li>–</li>"}</ul>
 ${(w.followUps ?? []).length ? `<h2>Follow-ups</h2><ul>${w.followUps.map((x: string) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
@@ -269,14 +283,30 @@ export function htmlToPdf(htmlFile: string, pdfFile: string): Promise<void> {
 
 const safeName = (s: string) => s.replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, " ").trim().slice(0, 90);
 
+/** The design explanation from the ticket's design document (Approach, How the system works today, Contract, Decisions). */
+export function designOf(itemId: string): { approach: string; today: string; contract: string; decisions: string } | undefined {
+  try {
+    const doc = readDoc(itemId);
+    if (!doc) return undefined;
+    const s = doc.sections as Record<string, string>;
+    const out = { approach: s["Approach"] ?? "", today: s["How the system works today"] ?? "", contract: s["Contract"] ?? "", decisions: s["Decisions"] ?? "" };
+    return Object.values(out).some((x) => x.trim()) ? out : undefined;
+  } catch { return undefined; }
+}
+
 /** Build the report of a finished ticket (lead or single-repository task). Returns the PDF (or HTML) file. */
 export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; pdf: boolean; summary: string; error?: string }> {
   const lead = getTask(ctx.task.id) ?? ctx.task;
-  const parts = lead.playbook === "dev-lead" ? partsOf(lead.id) : [];
+  // a two-repository ticket – the fixed lead or the Claude session (23 Nov: dev-claude parts were left out)
+  const parts = lead.playbook === "dev-lead" || lead.playbook === "dev-claude" ? partsOf(lead.id).filter((p) => p.state !== "CANCELLED") : [];
   const repos = parts.length ? parts : [lead];
   const d = lead.data;
   const key = jiraKey(lead) || lead.source_ref || lead.id;
+  const design = designOf(lead.id);
   const input = {
+    // what the ticket's session recorded: its summary, the evidence per criterion, gaps – and the design document
+    session: d.leadResult ? { summary: d.leadResult.summary, criteria: d.leadResult.criteria, gaps: d.leadResult.gaps } : undefined,
+    design: design ? { approach: truncate(design.approach, 2500), today: truncate(design.today, 1500), decisions: truncate(design.decisions, 1500) } : undefined,
     ticket: { key, title: lead.title, description: truncate(d.ticket?.description ?? "", 3000) },
     acceptanceCriteria: d.requirements?.acceptanceCriteria ?? [],
     answers: (d.clarifications ?? []).map((c: any) => ({ q: c.questions, a: c.answer, delegated: !!c.delegated })),

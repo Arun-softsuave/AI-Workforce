@@ -41,6 +41,10 @@ export function untilLabel(isoTime: string, now = new Date()): string {
   const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 86_400_000);
   if (days === 0) return `today ${hm}`;
   if (days === 1) return `tomorrow ${hm}`;
-  if (days < 7) return `${DAYS[d.getDay()][0].toUpperCase()}${DAYS[d.getDay()].slice(1)} ${hm}`;
-  return `${d.toISOString().slice(0, 10)} ${hm}`;
+  const dayName = `${DAYS[d.getDay()][0].toUpperCase()}${DAYS[d.getDay()].slice(1)}`;
+  if (days < 7) return `${dayName} ${hm}`;
+  if (days === 7) return `next ${dayName} ${hm}`;
+  // the LOCAL date (toISOString is UTC: in India, midnight on the 30th showed as the 29th)
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return `${ymd} ${hm}`;
 }

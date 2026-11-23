@@ -111,8 +111,10 @@ test("E6: new public functions without the team's doc comment are found (private
   assert.deepEqual(missingDocstrings(repo, diff, [{ language: "python", style: "none", coverage: 0.1, sampled: 40 }] as any), [], "a team that writes none is left alone");
 });
 
-test("R-MSG: notices are at most 6 lines (questions never cut); a long chat reply is cut and the rest comes on 'more'", () => {
-  for (const [k, t] of Object.entries(TEMPLATES)) if (t.maxLines) assert.ok(t.maxLines <= 6, `${k}: ${t.maxLines}`);
+test("R-MSG: a budget per kind – short status updates, longer plans (questions never cut); a long chat reply is cut and the rest comes on 'more'", () => {
+  // 23 Nov (§9): no fixed 6-line cut – a status update stays short, a plan or a result may be long, nothing exceeds 30
+  for (const [k, t] of Object.entries(TEMPLATES)) if (t.maxLines) assert.ok(t.maxLines <= 30, `${k}: ${t.maxLines}`);
+  assert.ok(templateFor("info").maxLines <= 12 && templateFor("approval_needed").maxLines >= 20);
   assert.equal(templateFor("needs_info").maxLines, 0);
   const long = ["**Status**", ...Array.from({ length: 30 }, (_, i) => `- KAN-${i}: building`)].join("\n");
   const short = shortenReply(long);

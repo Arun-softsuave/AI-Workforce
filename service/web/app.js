@@ -173,8 +173,11 @@
         return '<button class="opt ' + (i === n.recommended ? 'rec' : '') + '" type="button" data-need="' + esc(n.id) + '" data-i="' + i + '">' + esc(o.label) + (i === n.recommended && n.kind === 'question' ? ' (recommended)' : '') + '</button>';
       }).join('');
       if (n.freeText) opts += '<button class="opt" type="button" data-need="' + esc(n.id) + '" data-i="free">' + (n.options && n.options.length ? 'Something else' : 'Answer') + '</button>';
+      // several questions: one answer per question, each with its own options (same answer path as Teams)
+      if (n.answerAll && n.questions && n.questions.length > 1) opts = '<button class="opt rec" type="button" data-need="' + esc(n.id) + '" data-i="qs">Answer the ' + n.questions.length + ' questions</button>' + opts.replace(/<button[^>]*data-i="\d+"[^>]*>Answer the questions<\/button>/, '');
+      var qlist = n.questions && n.questions.length > 1 ? '<ol class="qlist">' + n.questions.map(function (q) { return '<li>' + esc(q.question) + '</li>'; }).join('') + '</ol>' : '';
       return '<div class="need" data-need-row="' + esc(n.id) + '"><div class="ic">' + svg(icon, 18) + '</div>' +
-        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button> · ' + esc(n.title) + '</div><div class="d">' + esc(n.detail) + '</div></div>' +
+        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button> · ' + esc(n.title) + '</div><div class="d">' + esc(n.detail) + '</div>' + qlist + '</div>' +
         '<div class="acts">' + opts + '</div></div>';
     }).join('') + '</div>';
   }
@@ -437,6 +440,7 @@
     var body = Object.assign({}, a.body || {});
     if (a.ask) { if (!text) { toast('Please write what should change.'); return Promise.reject(new Error('empty')); } body.reason = text; }
     if (text != null && a.path === '/api/answer') body.answer = text;
+    if (text != null && a.path === '/api/message') body.text = text;
     if (btn) btn.disabled = true;
     return api(a.method, a.path, body).then(function (r) {
       var ok = r.ok !== false;
@@ -461,11 +465,41 @@
     });
   }
 
+  /** One answer box per question, each with its own options (the first is recommended). Empty = recommended. */
+  function openQuestions(row, need) {
+    var old = row.querySelector('.answer'); if (old) old.remove();
+    var div = document.createElement('div'); div.className = 'answer qform';
+    div.innerHTML = need.questions.map(function (q, qi) {
+      var chips = (q.options || []).map(function (o, oi) {
+        return '<label class="chip"><input type="radio" name="q' + qi + '" value="' + (oi + 1) + '"' + (oi === 0 ? ' checked' : '') + '> ' + esc(o) + (oi === 0 ? ' <small>(recommended)</small>' : '') + '</label>';
+      }).join('');
+      return '<fieldset class="q"><legend>' + (qi + 1) + '. ' + esc(q.question) + '</legend>' + chips +
+        '<input type="text" class="own" data-q="' + qi + '" placeholder="' + (chips ? 'Or write your own answer' : 'Your answer (empty = you decide)') + '"></fieldset>';
+    }).join('') + '<div class="row"><button class="btn sm primary" type="button" data-send="1">Send answers</button><button class="btn sm" type="button" data-cancel="1">Cancel</button></div>';
+    row.appendChild(div);
+    div.querySelector('[data-cancel]').addEventListener('click', function () { div.remove(); if (S.dirty) { S.dirty = false; render(); } });
+    div.querySelector('[data-send]').addEventListener('click', function (e) {
+      var answers = need.questions.map(function (q, qi) {
+        var own = div.querySelector('input.own[data-q="' + qi + '"]').value.trim();
+        if (own) return own;
+        var r = div.querySelector('input[name="q' + qi + '"]:checked');
+        return r ? r.value : '';
+      });
+      var btn = e.currentTarget; btn.disabled = true;
+      api('POST', need.answerAll.path, Object.assign({}, need.answerAll.body, { answers: answers })).then(function (r) {
+        toast(r.message ? stripMd(r.message) : r.ok !== false ? 'Sent.' : 'That did not work.');
+        if (r.ok !== false) div.remove(); else btn.disabled = false;
+        scheduleRefresh(150);
+      }).catch(function (x) { toast(x.message); btn.disabled = false; });
+    });
+  }
+
   document.addEventListener('click', function (e) {
     var el = e.target.closest('[data-need]');
     if (el) {
       var n = findNeed(el.getAttribute('data-need')); if (!n) return;
       var row = el.closest('.need');
+      if (el.getAttribute('data-i') === 'qs') { openQuestions(row, n); return; }
       if (el.getAttribute('data-i') === 'free') { openAnswer(row, n, n.freeText); return; }
       var a = n.options[Number(el.getAttribute('data-i'))]; if (!a) return;
       if (a.local) { S.hidden[n.id] = 1; try { sessionStorage.setItem('aiw-later', JSON.stringify(S.hidden)); } catch (x) { /* ignore */ } toast(n.ref + ': I will keep it waiting.'); render(); return; }

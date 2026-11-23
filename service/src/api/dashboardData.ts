@@ -16,6 +16,7 @@ import { taskNow, etaText } from "./ops.js";
 import { listTimers } from "../core/timers.js";
 import { listActivity, progressFrom, type ActivityRow } from "../live/activity.js";
 import { snapshot } from "../live/bus.js";
+import { getAwaiting } from "../conductor/state.js";
 
 /**
  * Read-side data for the live dashboard (W19, module 5.26). Everything is plain words, not codes:
@@ -46,7 +47,7 @@ const TONE: Record<string, Tone> = {
   ASKING_LEAD: "work", DONE: "ok", CANCELLED: "wait", FAILED: "bad", FAILED_PUBLISH: "bad",
 };
 
-const STEP_STAGE: Record<string, StageKey> = {
+export const STEP_STAGE: Record<string, StageKey> = {
   prepare_workspace: "plan", context_pack: "plan", analyse: "plan", plan: "plan", plan_review: "plan", plan_gate: "plan",
   requirements_interview: "plan", requirements_confirm: "plan", requirements_handoff: "plan",
   understand: "plan", contract: "plan", lead_plan: "plan", existing_work: "plan",
@@ -57,7 +58,18 @@ const STEP_STAGE: Record<string, StageKey> = {
   qa_triage: "review", qa_gate: "review", part_ready: "review",
   publish: "pr", publish_parts: "pr", fix_publish: "pr", post_review: "pr", qa_publish: "pr", ticket_report: "pr", record_memory: "pr",
   self_review: "review",
+  // 1.3 checks and the Claude-led path (#1, 23 Nov): every playbook step has a column
+  doc_readiness: "plan", design_check: "review", cross_contract_check: "review", live_verify: "review", criteria_verify: "review",
+  claude_setup: "plan", claude_lead: "plan", claude_handback: "review",
+  // side jobs on an open PR
+  rebase_prepare: "pr", rebase_apply: "pr", rebase_publish: "pr", pr_screenshots: "pr", ci_watch_check: "pr",
 };
+
+/** The Claude-led ticket's live phase → its column (report_progress sets data.lead.livePhase as it works). */
+const PHASE_STAGE: Record<string, StageKey> = { understand: "plan", plan: "plan", build: "build", review: "review", verify: "review" };
+export function leadPhase(t: Pick<Task, "data">): string | undefined {
+  return t.data?.lead?.livePhase ?? t.data?.lead?.phase;
+}
 
 const STEP_TEXT: Record<string, string> = {
   prepare_workspace: "Prepared the workspace", context_pack: "Read the project notes", analyse: "Understood the ticket",
@@ -73,6 +85,11 @@ const STEP_TEXT: Record<string, string> = {
   qa_gate: "QA result shown to you", qa_publish: "Posted the QA result", fetch_pr: "Read the PR", review_pr: "Reviewed the PR",
   review_gate: "Review shown to you", post_review: "Posted the review", existing_work: "Checked what is already built",
   self_review: "Wrote the self-review",
+  doc_readiness: "Fresh-eyes check of the plan", design_check: "Compared the screens with Figma", cross_contract_check: "Checked related tickets in the other repository",
+  live_verify: "Clicked through the change in the app", criteria_verify: "Proved every acceptance criterion",
+  claude_setup: "Prepared the workspaces", claude_lead: "Claude session: understand, plan, build, review", claude_handback: "Final checks per repository",
+  rebase_prepare: "Fetched the latest base", rebase_apply: "Brought the base branch in", rebase_publish: "Pushed the update",
+  pr_screenshots: "Took the PR screenshots", ci_watch_check: "Watched the CI",
 };
 
 /** The agent that usually does a step (steps.agent is only filled when the step ends). */
@@ -81,7 +98,8 @@ const STEP_AGENT: Record<string, string> = {
   propose_memory: "memory-keeper", record_memory: "memory-keeper", understand: "lead", contract: "contract", lead_plan: "lead-planner",
   run_parts: "coordinator", integration_check: "integration-reviewer", review_pr: "pr-reviewer", fix_plan: "comment-resolver",
   fix_apply: "implementer", fix_review: "reviewer", qa_plan: "qa-planner", qa_run: "qa-tester", qa_triage: "qa-triager",
-  requirements_interview: "interviewer", ticket_report: "report-writer",
+  requirements_interview: "interviewer", ticket_report: "report-writer", claude_lead: "lead", doc_readiness: "goldfish",
+  pr_screenshots: "screenshotter", rebase_apply: "implementer",
 };
 
 const AGENT_NAME: Record<string, string> = {
@@ -161,7 +179,9 @@ export function stageOf(t: Task): StageKey {
   if (t.state === "PUBLISHING" || t.state === "FAILED_PUBLISH") return "pr";
   if (t.state === "PART_READY") return "review";
   if (t.state === "WAITING_PARTS") return "build";
+  if (t.state === "PR_OPEN") return "pr";                                   // #1: by state, not by a step index that can shift
   const step = currentStep(t);
+  if (step === "claude_lead") return PHASE_STAGE[leadPhase(t) ?? ""] ?? "plan";
   if (t.state === "QUEUED" && t.step_index === 0 && !stepsFor(t.id).length) return "waiting";
   if (!step) return t.state === "NEEDS_INFO" ? "plan" : "waiting";
   return STEP_STAGE[step] ?? "plan";
@@ -169,8 +189,12 @@ export function stageOf(t: Task): StageKey {
 
 /** % of the recipe done for one task. */
 function pctOf(t: Task): number {
-  if (["DONE", "PART_READY"].includes(t.state)) return 100;
-  return progressFrom(t.step_index, steps(t).length);
+  if (["DONE", "PART_READY", "PR_OPEN"].includes(t.state)) return 100;
+  const all = steps(t).length;
+  // the Claude session is one long step: its own reported progress fills that step's share of the bar
+  const livePct = Number(t.data?.lead?.livePct);
+  if (all && currentStep(t) === "claude_lead" && Number.isFinite(livePct)) return Math.round(((t.step_index + livePct / 100) / all) * 100);
+  return progressFrom(t.step_index, all);
 }
 
 const nowText = (t: Task) => taskNow(t).now;
@@ -180,7 +204,14 @@ const nowText = (t: Task) => taskNow(t).now;
 export interface NeedItem {
   id: string; kind: "question" | "start" | "approval" | "problem"; taskId: string; ref: string; title: string; detail: string;
   options: Action[]; recommended?: number; freeText?: Action; at: string;
+  /** Every question with its own options (the dashboard shows one answer box per question; the first option is recommended). */
+  questions?: { question: string; options: string[] }[];
+  /** Posting {answers: string[]} here answers every question at once – the same path as a Teams reply. */
+  answerAll?: Action;
 }
+
+/** The per-question answer action of an item (dashboard → the same answerTask as Teams, echoed to Teams). */
+const answerAllAction = (taskId: string): Action => ({ label: "Send answers", method: "POST", path: "/api/act", body: { id: taskId, action: "answers" }, primary: true });
 
 const short = (s: unknown, n = 220) => { const t = String(s ?? "").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const refOf = (t: Task) => t.source_ref ?? t.id;
@@ -206,6 +237,8 @@ export function needsYou(): NeedItem[] {
         detail: one ? short(t.title ?? "") : short(qs.map((q, i) => `${i + 1}. ${q.question}`).join("  ")),
         options: actionsFor(t),
         recommended: one?.options.length ? 0 : undefined,
+        questions: qs.map((q) => ({ question: q.question, options: q.options })),
+        answerAll: answerAllAction(t.id),
       });
     } else if (t.state === "AWAITING_START") {
       out.push({
@@ -231,8 +264,49 @@ export function needsYou(): NeedItem[] {
       });
     }
   }
+  // a side job beside an item (a comment fix on an open PR…) that asked: the item itself is not in NEEDS_INFO
+  for (const j of askingJobs()) {
+    const t = getTask(j.itemId);
+    if (!t || out.some((x) => x.taskId === t.id && x.kind === "question")) continue;
+    const qs = normaliseQuestions(j.questions, 10);
+    if (!qs.length) continue;
+    out.push({
+      taskId: t.id, ref: refOf(t), at: j.at, id: `jq:${j.jobId}`, kind: "question",
+      title: qs.length === 1 ? qs[0].question : `${qs.length} questions`, detail: short(`${j.type.replace(/_/g, " ")} on ${refOf(t)}`),
+      options: [], questions: qs.map((q) => ({ question: q.question, options: q.options })), answerAll: answerAllAction(t.id),
+    });
+  }
+  // the assistant's open choice in Teams ("together or side by side?") – answered here like a reply in Teams
+  const conv = conductorChoice();
+  if (conv) out.push(conv);
   const order = { question: 0, approval: 1, start: 2, problem: 3 };
   return out.sort((a, b) => order[a.kind] - order[b.kind] || a.at.localeCompare(b.at));
+}
+
+/** Waiting jobs that asked the user something (engine v2: questions kept on the job, the item keeps its state). */
+function askingJobs(): { jobId: string; itemId: string; type: string; questions: unknown; at: string }[] {
+  try {
+    const rows = db().prepare("SELECT id, item_id, type, data, updated_at FROM jobs WHERE state='waiting' AND json_extract(data,'$.questions') IS NOT NULL ORDER BY updated_at").all() as any[];
+    return rows.map((r) => { const d = JSON.parse(r.data || "{}"); return { jobId: r.id, itemId: r.item_id, type: r.type, questions: d.questions, at: r.updated_at }; });
+  } catch { return []; }
+}
+
+/** The Conductor's pending choice (setAwaiting) as a dashboard question; each option is sent as a reply ("1", "2"…). */
+function conductorChoice(): NeedItem | undefined {
+  try {
+    const a = getAwaiting() as any;
+    if (!a || a.type !== "conductor" || !a.question) return undefined;
+    const opts: string[] = Array.isArray(a.options) ? a.options.map((o: any) => String(o?.label ?? o ?? "")).filter(Boolean) : [];
+    return {
+      id: `c:${a.at}`, kind: "question", taskId: "", ref: "Assistant", at: new Date(a.at).toISOString(),
+      title: short(a.question, 200), detail: "Your assistant is waiting for this choice (asked in Teams).",
+      options: opts.length
+        ? opts.map((o, i) => ({ label: o, method: "POST" as const, path: "/api/message", body: { text: String(i + 1) }, primary: i === 0 }))
+        : a.calls?.length ? [{ label: "Yes", method: "POST" as const, path: "/api/message", body: { text: "yes" }, primary: true }, { label: "No", method: "POST" as const, path: "/api/message", body: { text: "no" } }] : [],
+      freeText: { label: "Reply", method: "POST", path: "/api/message", ask: "Your reply" },
+      recommended: opts.length ? 0 : undefined,
+    };
+  } catch { return undefined; }
 }
 
 // ------------------------------------------------------------------ working now
@@ -578,7 +652,8 @@ function queueReason(t: Task, runningCount: number, maxParallel: number): { why:
   if (t.state === "AWAITING_START") return { why: "Needs your start", tone: "you" };
   if (isPaused()) return { why: "New work is paused", tone: "you" };
   const held = heldReason(t.id);
-  if (held && /^(waiting|all slots|repo limit|retrying|budget|blocked|paused|needs|you took)/i.test(held)) return { why: held.charAt(0).toUpperCase() + held.slice(1), tone: /your|you /.test(held) ? "you" : "wait" };
+  // #11: whatever the scheduler holds the job for is the reason ("low memory …" too) – never a generic "Starting soon"
+  if (held) return { why: held.charAt(0).toUpperCase() + held.slice(1), tone: /your|you /.test(held) ? "you" : "wait" };
   if (t.data.retryAt && new Date(t.data.retryAt).getTime() > Date.now()) {
     return { why: `Tries again at ${new Date(t.data.retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`, tone: "wait" };
   }

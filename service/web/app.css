@@ -280,3 +280,13 @@ td .sub{display:block;color:var(--muted);font-size:12.5px}
 .conflict ul{margin:6px 0 0;padding-left:18px}
 .conflict .mono{font-size:12.5px}
 .btn.armed,.opt.armed{background:var(--bad-bg);color:var(--bad);border-color:var(--bad)}
+/* 23 Nov (§8): several questions – one answer box per question, each with its own options */
+.need .qlist{margin:6px 0 0;padding-left:20px;font-size:13px;color:var(--fg)}
+.need .qlist li{margin:2px 0}
+.need .answer.qform{flex-direction:column;align-items:stretch}
+.need .qform fieldset.q{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:0;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+.need .qform legend{font-weight:600;padding:0 4px;font-size:13px}
+.need .qform .chip{display:inline-flex;gap:5px;align-items:center;font-size:13px;cursor:pointer}
+.need .qform .chip small{color:var(--muted,#888)}
+.need .qform input.own{flex:1 1 100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
+.need .qform .row{display:flex;gap:6px}

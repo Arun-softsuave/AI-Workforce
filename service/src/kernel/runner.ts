@@ -445,7 +445,7 @@ async function applyOutcome(job: Job, item: Item, owned: boolean, drives: boolea
       // waitsOn: the item it waits for – that item's next move wakes it at once (engine/wake.ts), retryAt is the fallback
       return patchJob(job.id, { state: "queued", activity: truncate(result.reason, 200), activity_at: nowIso(), data: { ...getJob(job.id)!.data, retryAt: result.retryAt, laterReason: result.reason, waitsOnItem: result.waitsOn ?? null } });
     case "need_info": {
-      const qs = normaliseQuestions(result.questions, 4);
+      const qs = normaliseQuestions(result.questions, 8);
       if (drives && item.kind === "part") {
         mergeData(item.id, { questions: qs, askedWhile: result.context ?? step.replace(/_/g, " ") });
         transition(item.id, "ASKING_LEAD", "question for the lead");

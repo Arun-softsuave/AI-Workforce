@@ -17,19 +17,19 @@ export interface KindTemplate {
 }
 
 export const TEMPLATES: Record<string, KindTemplate> = {
-  info:                 { routine: true,  maxLines: 6,  label: "update" },
-  picked_up:            { routine: true,  maxLines: 6,  label: "picked up" },
-  pr_comment:           { routine: true,  maxLines: 6,  label: "new PR comment" },
-  pr_created:           { routine: false, maxLines: 6,  label: "PR raised" },
-  report_ready:         { routine: false, maxLines: 6,  label: "report ready" },
-  approval_needed:      { routine: false, maxLines: 6,  label: "waiting for your OK" },
+  info:                 { routine: true,  maxLines: 12,  label: "update" },
+  picked_up:            { routine: true,  maxLines: 12,  label: "picked up" },
+  pr_comment:           { routine: true,  maxLines: 12,  label: "new PR comment" },
+  pr_created:           { routine: false, maxLines: 20,  label: "PR raised" },
+  report_ready:         { routine: false, maxLines: 20,  label: "report ready" },
+  approval_needed:      { routine: false, maxLines: 30,  label: "waiting for your OK" },
   needs_info:           { routine: false, maxLines: 0,  label: "question" },
-  burst:                { routine: false, maxLines: 6,  label: "start?" },
-  failed:               { routine: false, maxLines: 6,  label: "failed" },
-  paused:               { routine: false, maxLines: 6,  label: "paused" },
-  stale:                { routine: false, maxLines: 6,  label: "approval out of date" },
-  pr_changes_requested: { routine: false, maxLines: 6,  label: "changes requested" },
-  connector_problem:    { routine: false, maxLines: 4,  label: "connection problem" },
+  burst:                { routine: false, maxLines: 20,  label: "start?" },
+  failed:               { routine: false, maxLines: 16,  label: "failed" },
+  paused:               { routine: false, maxLines: 16,  label: "paused" },
+  stale:                { routine: false, maxLines: 12,  label: "approval out of date" },
+  pr_changes_requested: { routine: false, maxLines: 20,  label: "changes requested" },
+  connector_problem:    { routine: false, maxLines: 10,  label: "connection problem" },
   checkup:              { routine: false, maxLines: 0,  label: "daily check-up" },
   digest:               { routine: false, maxLines: 0,  label: "morning digest" },
   daily_digest:         { routine: false, maxLines: 0,  label: "daily digest" },
@@ -37,7 +37,7 @@ export const TEMPLATES: Record<string, KindTemplate> = {
   merged:               { routine: false, maxLines: 0,  label: "updates" },
   catch_up:             { routine: false, maxLines: 0,  label: "while you were away" },
 };
-const DEFAULT_TEMPLATE: KindTemplate = { routine: false, maxLines: 6, label: "update" };
+const DEFAULT_TEMPLATE: KindTemplate = { routine: false, maxLines: 12, label: "update" };
 
 export const templateFor = (kind: string): KindTemplate => TEMPLATES[kind] ?? DEFAULT_TEMPLATE;
 
@@ -99,40 +99,28 @@ function parseSections(text: string): Sec[] {
  * line ("**Files** (12): a, b, …"), except the key list (steps, done when, changed files) which keeps its first items.
  * Returns the body unchanged when it already fits.
  */
-export function shortBody(body: string, ref: string, maxLines = 10): { body: string; shortened: boolean } {
+export function shortBody(body: string, ref: string, maxLines = 12): { body: string; shortened: boolean } {
   const text = (body ?? "").trim();
   if (!maxLines || nonBlank(text) <= maxLines) return { body: text, shortened: false };
-  const secs = parseSections(text);
-  const budget = Math.max(2, maxLines - 1);                  // one line for "details"
-  const oneLine = (s: Sec): string => {
-    if (s.kind !== "list") return cut(s.line, 200);
-    const names = s.items.map((i) => i.replace(ITEM, "").trim());
-    return cut(`${s.head} (${names.length}): ${names.slice(0, 3).join("; ")}${names.length > 3 ? "; …" : ""}`, 200);
-  };
-  const lines: string[][] = secs.map((s) => [oneLine(s)]);
-  let used = lines.length;
-  if (used > budget) {
-    // too many sections even as one line each: keep the first ones, the rest is in "details"
-    const kept = lines.slice(0, budget).map((l) => l[0]);
-    return { body: [...kept, DETAILS_LINE(ref)].join("\n"), shortened: true };
-  }
-  // expand the most useful list with as many items as fit
-  let keyIdx = -1;
-  for (const k of KEY_SECTIONS) { keyIdx = secs.findIndex((s) => s.kind === "list" && k.test(s.head)); if (keyIdx >= 0) break; }
-  if (keyIdx >= 0) {
-    const s = secs[keyIdx] as Extract<Sec, { kind: "list" }>;
-    const room = budget - used;                              // extra lines available (heading replaces the one line)
-    if (room >= 1) {
-      const show = Math.min(s.items.length, room);
-      const items = s.items.slice(0, show).map((i) => cut(i, 160));
-      if (show < s.items.length) items[items.length - 1] = `${items[items.length - 1]} (+${s.items.length - show} more)`;
-      lines[keyIdx] = [s.head, ...items];
-      used += show;
-    }
-  }
+  // 23 Nov (§9): keep the STRUCTURE – every block keeps its heading and line breaks, a list its first items ("+N more"),
+  // a paragraph its text (up to 500 characters). Blocks that still do not fit are left for "details REF".
+  const blocks = text.split(/\n{2,}/).map((b) => b.split("\n").filter((l) => l.trim())).filter((b) => b.length);
+  const budget = Math.max(3, maxLines - 1);                  // one line for "details"
+  const lists = blocks.filter((b) => b.length > 2).length || 1;
+  const fixed = blocks.reduce((n, b) => n + Math.min(b.length, 2), 0);
+  const perList = Math.max(3, Math.floor((budget - fixed) / lists) + 1);
   const out: string[] = [];
-  lines.forEach((l, i) => out.push(i && (lines[i].length > 1 || lines[i - 1].length > 1) ? `\n${l.join("\n")}` : l.join("\n")));
-  return { body: `${out.join("\n")}\n\n${DETAILS_LINE(ref)}`, shortened: true };
+  let used = 0;
+  let dropped = false;
+  for (const b of blocks) {
+    const shown = b.length > perList + 1 ? [...b.slice(0, perList), `${ITEM.test(b[perList]) ? "- " : ""}(+${b.length - perList} more)`] : b;
+    const lines = shown.map((l) => cut(l, 500));
+    if (used && used + lines.length > budget) { dropped = true; break; }
+    out.push(lines.join("\n"));
+    used += lines.length;
+  }
+  if (!dropped && out.join("\n\n") === text) return { body: text, shortened: false };
+  return { body: `${out.join("\n\n")}\n\n${DETAILS_LINE(ref)}`, shortened: true };
 }
 
 /** The chat version of a notice: short body, the full text kept in `details` for "details REF". */

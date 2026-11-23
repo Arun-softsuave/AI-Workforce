@@ -66,9 +66,16 @@ r("POST", /^\/api\/tasks\/([^/]+)\/start$/, async (m) => { const n = startAwaiti
 r("POST", /^\/api\/approve\/([^/]+)$/, (m, b) => decideAndApply(decodeURIComponent(m[1]), "approved", b.approver ?? approver(), b.channel ?? "dashboard"));
 r("POST", /^\/api\/reject\/([^/]+)$/, (m, b) => decideAndApply(decodeURIComponent(m[1]), "rejected", b.approver ?? approver(), b.channel ?? "dashboard", b.reason));
 // dashboard buttons and message box: the same code as the Teams commands, echoed to Teams (api/actions.ts)
-r("POST", /^\/api\/act$/, async (_m, b) => (await import("./actions.js")).runDashboardAction({ id: String(b.id ?? ""), action: b.action, text: b.text ?? b.reason ?? b.answer, value: b.value, who: b.by ?? approver() }));
+r("POST", /^\/api\/act$/, async (_m, b) => (await import("./actions.js")).runDashboardAction({ id: String(b.id ?? ""), action: b.action, text: b.text ?? b.reason ?? b.answer, value: b.value, answers: Array.isArray(b.answers) ? b.answers : undefined, who: b.by ?? approver() }));
 r("POST", /^\/api\/message$/, async (_m, b) => (await import("./actions.js")).dashboardMessage(String(b.text ?? ""), b.by ?? approver()));
-r("POST", /^\/api\/answer$/, (_m, b) => answerTask(b.ref, String(b.answer ?? ""), b.by ?? approver(), b.channel ?? "dashboard"));
+// an answer from the dashboard (or any API client) is always told in Teams, like the buttons (§8: one conversation)
+r("POST", /^\/api\/answer$/, async (_m, b) => {
+  const res = await answerTask(b.ref, String(b.answer ?? ""), b.by ?? approver(), b.channel ?? "dashboard");
+  if (res.ok && (b.channel ?? "dashboard") === "dashboard") {
+    try { const { getTask } = await import("../engine/tasks.js"); const t = b.ref ? getTask(String(b.ref)) : undefined; if (t) await (await import("./actions.js")).echoToTeams(t, `answered: ${String(b.answer ?? "").slice(0, 120)}`, res.message); } catch { /* the answer itself was applied */ }
+  }
+  return res;
+});
 r("GET", /^\/api\/inbox$/, (_m, _b, u) => inboxView(u.searchParams.get("all") === "1"));
 r("POST", /^\/api\/inbox\/read$/, (_m, b) => { markInboxRead(b.task); return { ok: true }; });
 // 21 Nov (Phase D): pause / resume from the dashboard are told in Teams too (the chat stays the full story)

@@ -134,6 +134,28 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
 }
 
 /**
+ * One answer per question (the dashboard's per-question boxes): each answer is an option number, an option's text or the
+ * user's own words. An empty answer means "you decide" for that question (its recommended option, else the agent decides).
+ */
+export function resolveEach(qs: Question[], answers: string[], fallback: string): { ok: true; answer: string } | { ok: false; message: string } {
+  if (!qs.length) return { ok: false, message: "There is no question to answer." };
+  if (answers.length !== qs.length) return { ok: false, message: `There are ${qs.length} questions – please answer each one.` };
+  const lines: string[] = [];
+  for (const [i, q] of qs.entries()) {
+    const raw = plainNumbers(String(answers[i] ?? "")).trim();
+    if (!raw) { lines.push(`${q.question} → ${q.options[0] ?? fallback}`); continue; }
+    const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (Number.isFinite(n)) {
+      if (n < 1 || n > q.options.length) return { ok: false, message: `Question ${i + 1} has ${q.options.length ? `options 1 to ${q.options.length}` : "no options – write your answer"}.` };
+      lines.push(`${q.question} → ${q.options[n - 1]}`);
+    } else {
+      lines.push(`${q.question} → ${q.options.find((o) => o.toLowerCase() === raw.toLowerCase()) ?? raw}`);
+    }
+  }
+  return { ok: true, answer: lines.join("\n") };
+}
+
+/**
  * "You decide": the plugin takes ITS OWN recommendation – the first option of every question (the one shown as
  * ⭐ recommended) – instead of sending the question back to an agent to think again (19 Nov: a click on "You decide"
  * started a new investigation that could end somewhere else than the outlined choice). A question without options
