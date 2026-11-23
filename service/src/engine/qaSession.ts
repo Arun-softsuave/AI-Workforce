@@ -30,8 +30,37 @@ export function jwtSecondsLeft(token: string): number | undefined {
   try { const exp = JSON.parse(Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")).exp; return typeof exp === "number" ? exp - Date.now() / 1000 : undefined; } catch { return undefined; }
 }
 
+/**
+ * 23 Nov: this computer's clock can be off (here 45 s fast, synced from an office domain controller) – every
+ * authenticator code is then wrong and every MFA step fails ("code used twice", "incorrect or has expired").
+ * Codes are made from the REAL time: the offset to an HTTPS server's Date header, measured once per 30 minutes and
+ * applied when it is more than 3 s.
+ */
+let clockOffsetMs = 0;
+let clockSyncedAt = 0;
+export function trueNow(): number { return Date.now() + clockOffsetMs; }
+export function clockOffset(): number { return clockOffsetMs; }
+export async function syncClock(url = "https://sts.amazonaws.com/", f: typeof fetch = fetch): Promise<number> {
+  if (Date.now() - clockSyncedAt < 30 * 60_000 || process.env.AIW_NO_CLOUD_CHECK) return clockOffsetMs;   // tests never call out
+  try {
+    const t0 = Date.now();
+    const r = await f(url, { method: "HEAD", signal: AbortSignal.timeout(8000) });
+    const t1 = Date.now();
+    const server = Date.parse(r.headers.get("date") ?? "");
+    if (Number.isFinite(server)) {
+      const off = server + 500 - (t0 + t1) / 2;          // the header has whole seconds: its middle
+      clockOffsetMs = Math.abs(off) > 3000 ? Math.round(off) : 0;
+      if (clockOffsetMs) logger.warn("this computer's clock is off – authenticator codes use the server's time", { offsetSeconds: Math.round(clockOffsetMs / 1000) });
+    }
+    clockSyncedAt = Date.now();
+  } catch { /* offline: the local clock is used */ }
+  return clockOffsetMs;
+}
+/** Tests only. */
+export function _setClockOffset(ms: number): void { clockOffsetMs = ms; clockSyncedAt = Date.now(); }
+
 /** RFC 6238 one-time code (SHA-1, 30 s, 6 digits) from a base32 authenticator secret. */
-export function totp(secretBase32: string, at = Date.now()): string {
+export function totp(secretBase32: string, at = trueNow()): string {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   const clean = secretBase32.replace(/[\s=-]/g, "").toUpperCase();
   let bits = "";
@@ -46,7 +75,7 @@ export function totp(secretBase32: string, at = Date.now()): string {
 }
 
 /** Milliseconds until the next 30-second authenticator step begins (a new code). */
-export function nextTotpWindowMs(now = Date.now()): number {
+export function nextTotpWindowMs(now = trueNow()): number {
   return 30_000 - (now % 30_000);
 }
 
@@ -57,14 +86,14 @@ export function nextTotpWindowMs(now = Date.now()): number {
  */
 const codeUsedAt = new Map<string, number>();
 const secretId = (secret: string) => crypto.createHash("sha256").update(secret.replace(/\s/g, "").toUpperCase()).digest("hex").slice(0, 16);
-export function noteTotpUsed(secret: string, at = Date.now()): void { codeUsedAt.set(secretId(secret), at); }
+export function noteTotpUsed(secret: string, at = trueNow()): void { codeUsedAt.set(secretId(secret), at); }
 /** The code of `secret` at `now` is the one already accepted (same 30 s step). */
-export function sameTotpWindow(secret: string, now = Date.now()): boolean {
+export function sameTotpWindow(secret: string, now = trueNow()): boolean {
   const last = codeUsedAt.get(secretId(secret));
   return last !== undefined && Math.floor(last / 30_000) === Math.floor(now / 30_000);
 }
 /** A code of `secret` was accepted within the last 90 s – a refusal now is most likely the same code seen twice. */
-function recentlyUsed(secret: string, now = Date.now()): boolean {
+function recentlyUsed(secret: string, now = trueNow()): boolean {
   const last = codeUsedAt.get(secretId(secret));
   return last !== undefined && now - last < 90_000;
 }
@@ -142,6 +171,7 @@ const errorCode = (j: any): string | undefined => {
 };
 
 export async function getSession(frontend: ProjectConfig, backend: ProjectConfig, api: string, account?: { email: string; password: string }, opts: { fresh?: boolean; totp?: string } = {}): Promise<Session | SignInFailure> {
+  await syncClock();   // 23 Nov: authenticator codes from the real time, not this computer's clock
   const auth = profileOf(backend).login;
   const names = { access: auth.accessCookie || undefined, refresh: auth.refreshCookie || undefined };
   const reasons: string[] = [];
@@ -207,6 +237,7 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
  * Email, password, authenticator secret and session go to the OS credential vault; nothing is logged.
  */
 export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | SignInFailure> {
+  await syncClock();
   // keep=false: an account for a TEMPORARY database – used for this run only, never replacing the saved one (20 Nov)
   const keep = opts.keep !== false;
   const put = (k: `qa.${string}`, v: string) => { if (keep) setSecret(k, v); };

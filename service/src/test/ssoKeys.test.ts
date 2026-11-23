@@ -43,3 +43,15 @@ test("fresh SSO keys are read from the CLI answer", () => {
   assert.equal(k.AWS_SESSION_TOKEN, "ST");
   assert.equal(ssoProblem(), undefined);
 });
+
+test("authenticator codes use the server's time when this computer's clock is off", async () => {
+  const { totp, trueNow, _setClockOffset, syncClock } = await import("../engine/qaSession.js");
+  const secret = "JBSWY3DPEHPK3PXP";
+  _setClockOffset(45_000);                                        // the server is 45 s ahead of this computer
+  assert.ok(Math.abs(trueNow() - (Date.now() + 45_000)) < 50);
+  assert.equal(totp(secret), totp(secret, Date.now() + 45_000), "the code is the server-time code");
+  _setClockOffset(0);
+  assert.equal(totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59_000), "287082", "RFC 6238 test vector still holds");
+  // a measured offset under 3 s counts as none; no network in tests
+  assert.equal(await syncClock(), 0);
+});
