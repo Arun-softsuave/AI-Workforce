@@ -239,3 +239,12 @@ Each bug lists:
 - **Fix:** `claude_handback` now calls `stopItemJobs(part)` after re-queueing it, so a fresh job runs the final-checks recipe (in the code, deployed at the next restart). KAN-79 was unblocked by hand (stale jobs closed).
 - **Also seen:** right after, the final checks waited for a slot ("all slots busy (1 of 1)"). The slot plan drops to 1 slot when free memory is below `minFreeGbForHeavy`. That setting was lowered to 0.5 GB.
 - **Status:** fixed in the code, live at the next restart.
+
+## L21. A "tests fail" stop doesn't say which tests failed
+- **Seen (22 Nov, 02:11 IST, KAN-80@nue-backend):**
+  - After 2 fix rounds, prepublish stopped with "Stuck: Tests fail: ........ [ 0%] · ........ [ 1%] · ……". The note holds only pytest's progress dots.
+  - No failing test names were kept in `data.stuck`, the task error or the service log (the log had rotated by 23 Nov).
+- **Cause (likely):** `stuckResult` / `failureSummary` take the first lines of the test output. Pytest's quiet mode prints a long run of progress dots first and the `FAILED …` summary last.
+- **Impact:** medium. Nobody can tell what failed without re-running the full suite.
+- **Fix:** build the failure summary from the end of the output and pick the `FAILED` / `ERROR` lines and the `N failed, M passed` line (any runner: pytest `-rfE`, jest/vitest `✕` / `FAIL` lines). Keep the last 200 lines of the run in the item's folder.
+- **Status:** open.

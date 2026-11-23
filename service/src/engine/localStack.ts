@@ -14,6 +14,7 @@ import { detectCiPipeline } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
 import type { SignInCause, KeyCheck } from "./cloudKeys.js";
 import { requireFreeDisk } from "./machine.js";
+import { withSsoKeys } from "./ssoKeys.js";
 
 /**
  * Testing on THIS computer, for ANY project – everything follows the repository's test profile (testProfile.ts:
@@ -542,7 +543,7 @@ export async function testEnvironment(project: ProjectConfig, wt: string, tag: s
   // the same secret test settings (`aiw qa env`) and quiet switches as on the .env database; the database is ours
   let saved: Record<string, string> = {};
   try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
-  const env: Record<string, string> = { CI: "1", ...saved };
+  const env: Record<string, string> = withSsoKeys({ CI: "1", ...saved, ...ssoHint(readDotEnv(project.local.path), saved) });
   for (const q of prof.quietEnv ?? []) if (q.name) env[q.name] = q.value;
   if (prof.language === "python") env.PYTHONPATH = wt;
   if (dotenv.APP_ENV) env.APP_ENV = /prod/i.test(dotenv.APP_ENV) ? "test" : dotenv.APP_ENV;
@@ -572,7 +573,7 @@ export async function envTestEnvironment(project: ProjectConfig, wt: string): Pr
   const dotenv = readDotEnv(project.local.path);
   let saved: Record<string, string> = {};
   try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
-  const env: Record<string, string> = { CI: "1", ...saved };
+  const env: Record<string, string> = withSsoKeys({ CI: "1", ...saved, ...ssoHint(readDotEnv(project.local.path), saved) });
   if (prof.language === "python") env.PYTHONPATH = wt;
   for (const q of prof.quietEnv ?? []) if (q.name) env[q.name] = q.value;
   const quiet = (prof.quietEnv ?? []).map((q) => q.name).filter(Boolean);
@@ -610,7 +611,14 @@ export async function suiteEnvironment(project: ProjectConfig, wt: string, tag: 
 export function backendEnv(project: ProjectConfig, dotenv: Record<string, string> = readDotEnv(project.local.path)): Record<string, string> {
   let saved: Record<string, string> = {};
   try { saved = JSON.parse(getSecret(`qa.${project.id}.env`) ?? "{}"); } catch { /* none */ }
-  return { ...dotenv, ...saved };
+  // 23 Nov: an AWS SSO profile (AWS_PROFILE) gives fresh keys every time – they replace stored ones
+  return withSsoKeys({ ...dotenv, ...saved, ...ssoHint(dotenv, saved) });
+}
+
+/** The SSO profile a project's .env or saved settings name (a test run gets only that name, never other .env values). */
+function ssoHint(dotenv: Record<string, string>, saved: Record<string, string>): Record<string, string> {
+  const p = saved.AWS_PROFILE ?? dotenv.AWS_PROFILE ?? process.env.AWS_PROFILE;
+  return p ? { AWS_PROFILE: p } : {};
 }
 
 export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean }
@@ -887,9 +895,13 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   // sign-up (kept for the .env database, a throwaway for a temporary one). Throttling, bad keys, a sign-in service that
   // is down or a reused code would refuse a new account just the same – no sign-up then.
   // (an authenticator code that was refused is not the account being unknown – no new account for that either)
-  const makeOne = !!failed && !/authenticator code/i.test(failed.reason) && (!account || failed.cause === "account" || (!!stack.ownDb && failed.cause === "unknown"));
+  // 23 Nov: a refused authenticator code that signInByCause already retried with a FRESH code means the kept account's
+  // authenticator doesn't belong to this identity pool (e.g. it was made against another environment) – then a new
+  // account is made too. The new one is kept, so later runs reuse it and the pool doesn't fill with throwaway users.
+  const codeMismatch = !!failed && /authenticator code/i.test(failed.reason) && failed.cause !== "keys_expired" && failed.cause !== "keys_invalid" && failed.cause !== "throttled";
+  const makeOne = !!failed && (codeMismatch || !/authenticator code/i.test(failed.reason)) && (!account || codeMismatch || failed.cause === "account" || (!!stack.ownDb && failed.cause === "unknown"));
   if (failed && makeOne) {
-    const made = await signInByCause(() => createDemoAccount(frontend, backend, api, { keep: !stack.ownDb }), stack.log);
+    const made = await signInByCause(() => createDemoAccount(frontend, backend, api, { keep: true }), stack.log);
     if ("reason" in made) session = { ...(made as LiveFailure), reason: `${failed.reason}; ${(made as LiveFailure).reason}` };
     else {
       session = made;
