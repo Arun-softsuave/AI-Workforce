@@ -1,5 +1,5 @@
 # AI Workforce – local install (Windows). Safe to re-run.
-#   powershell -ExecutionPolicy Bypass -File D:\ai-workforce\scripts\install.ps1
+#   powershell -ExecutionPolicy Bypass -File <plugin folder>\scripts\install.ps1
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $service = Join-Path $root "service"

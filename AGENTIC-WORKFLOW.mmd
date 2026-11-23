@@ -1,0 +1,168 @@
+flowchart TD
+    %% AI Workforce – one ticket, end to end (branch aiw-2.1). [2.1] = on the new branch, not live yet. [fresh] = new agent, no memory.
+
+    %% ---------------- INTAKE ----------------
+    subgraph P1["1 · Intake"]
+        A1["Jira poll every 3 min<br/>ticket assigned to you"]
+        A2["You paste ticket + links in Teams"]
+        A3["Dashboard Start / aiw run KAN-x"]
+        LR["Link reader<br/>Jira · Figma · Notion · Confluence · GitHub · safe public reader"]
+        T0["Task DETECTED<br/>ticket + links + Figma frames attached"]
+        A1 --> T0
+        A2 --> LR --> T0
+        A3 --> T0
+    end
+
+    T0 --> Q1{"Several tickets<br/>in one message?"}
+    Q1 -- "yes" --> Q1a["Ask once:<br/>together (batch) or side by side"] --> AS
+    Q1 -- "no" --> AS["AWAITING_START<br/>waits for your Start"]
+    AS -- "You: Start" --> TR["2 · Triage (Haiku)<br/>size S / M / L"]
+    AS -- "You: Cancel" --> X1["Cancelled"]
+
+    TR --> RT{"Orchestrator<br/>= claude?"}
+    RT -- "no" --> OLD["Old fixed pipeline<br/>dev-lead / dev-feature"]
+    RT -- "yes" --> WS
+
+    %% ---------------- WORKSPACES ----------------
+    subgraph P3["3 · Workspaces (code)"]
+        WS["claude_setup<br/>one worktree + branch per repository"]
+        WSq{"Disk, env,<br/>folder OK?"}
+        WS --> WSq
+        WSq -- "disk < 1 GB / folder missing" --> PZ1["Pause with the fix"]
+        WSq -- "tests can't run here" --> UT["Continue UNTESTED<br/>(said everywhere)"]
+    end
+    WSq -- "ok" --> L0
+    UT --> L0
+
+    %% ---------------- ELEPHANT: UNDERSTAND + PLAN ----------------
+    subgraph P4["4 · Ticket Lead session = ELEPHANT (Opus, one per ticket)"]
+        L0["First prompt: ticket, links, frames, repos, answers<br/>+ rules card, Brain facts, lessons,<br/>code-map outline, code note [2.1]"]
+        L1["Understand<br/>explorer helpers in parallel<br/>lookups: prd · ask · history · code_query (Graphify) · figma · jira"]
+        L1n["save_code_note [2.1]"]
+        L2["Write SHORT design document<br/>problem · criteria · today · approach · files · contract · tests · decisions"]
+        L0 --> L1 --> L1n --> L2
+    end
+
+    subgraph GF["Goldfish review [2.1] – fresh reviewers, NO history"]
+        G1["Readiness (every ticket)<br/>+ Critic (L / two repos)<br/>see ONLY the design doc + named files"]
+        G2["Report → goldfish-round-N.md"]
+        G1 --> G2
+    end
+    L2 --> G1
+    G2 --> GQ{"Points found?"}
+    GQ -- "fact" --> GFx["Lead fixes the design doc"] --> GR
+    GQ -- "product decision" --> GPd["Collect for ONE question batch"] --> GR
+    GQ -- "disagree" --> GOq["Write under Open questions"] --> GR
+    GQ -- "none" --> QS
+    GR{"Re-audit used?<br/>(max 1)"}
+    GR -- "no" --> G1
+    GR -- "yes" --> QS
+
+    QS{"User must<br/>decide something?"}
+    QS -- "yes" --> AU["ask_user ONCE<br/>up to 8 questions, options, recommended first<br/>session sleeps"]
+    AU --> YOU1["You answer in Teams OR dashboard [2.1]<br/>same path, echoed to the other<br/>or 'you decide' = recommended"]
+    YOU1 -- "session resumed" --> PL
+    QS -- "no" --> PL
+    PL["request_plan_approval"]
+    PL --> GATE1{"Goldfish report<br/>recorded? [2.1 code gate]"}
+    GATE1 -- "no" --> G1
+    GATE1 -- "yes" --> YP{"You: plan"}
+    YP -- "Change / Reject" --> FB["Feedback to the SAME session"] --> L2
+    YP -- "Cancel" --> X1
+    YP -- "Approve" --> B0
+
+    %% ---------------- BUILD ----------------
+    subgraph P5["5 · Build, review, prove (same session)"]
+        B0["Plan approved → dashboard shows Building [2.1]"]
+        B1["backend-dev + frontend-dev in parallel<br/>brief = plan, contract, exact files"]
+        B2["Tests via compact tools<br/>failures with file:line only"]
+        B3["reviewer on every diff<br/>edge cases · security · contract · money · AI mentions"]
+        B4["qa-verifier: each criterion proven by a test that RAN"]
+        B5["design-checker vs Figma values (when frames)"]
+        B6["brain_note: facts + lessons [2.1]"]
+        B7["finish: summary · evidence per criterion · gaps"]
+        B0 --> B1 --> B2 --> B3 --> B4 --> B5 --> B6 --> B7
+        B3 -- "findings" --> B1
+    end
+
+    HK["Code hooks deny:<br/>push · gh · merge · protected branch ·<br/>AI-attributed commit · writes outside worktrees"]
+    HK -.-> B1
+    NU["Session ends turn while helpers work<br/>→ nudged to carry on (max 25)"]
+    NU -.-> B1
+    UL{"Usage limit?"}
+    B1 -.-> UL
+    UL -- "yes" --> PZ2["Stop cleanly<br/>'resume KAN-x' continues same session"]
+
+    %% ---------------- FINAL CHECKS ----------------
+    subgraph P6["6 · Final checks per repository (code)"]
+        C1["Rebase on latest base · scope · attribution,<br/>secret + money scans · lint · format ·<br/>full tests COMPARED WITH BASE"]
+        C2{"Result"}
+        C1 --> C2
+    end
+    B7 --> C1
+    C2 -- "fails" --> CF["Fix by the ticket's OWN session [2.1]<br/>(fresh implementer only as fallback)"] --> C1
+    C2 -- "same failure 3x" --> STK["Stuck: what failed, what was tried, options"]
+    C2 -- "big conflict" --> PZ3["Pause and ask"]
+    C2 -- "golden / replay check differs" --> HUM["You decide – never faked"]
+    C2 -- "fails on base too" --> PRE["Not this change's – listed"] --> PRT
+    C2 -- "green" --> PRT["PR description [fresh]"]
+
+    %% ---------------- INTEGRATION ----------------
+    PRT --> I0{"Two repositories?"}
+    I0 -- "no" --> AP
+    I0 -- "yes" --> I1["Integration check<br/>static contract scan (no tokens)<br/>+ integration reviewer [fresh, Opus]"]
+    I1 --> I2{"Mismatches?"}
+    I2 -- "yes, round < 2" --> I3["Session fixes both sides [2.1]<br/>+ lesson saved"] --> C1
+    I2 -- "no / round limit" --> AP
+
+    %% ---------------- PR APPROVAL + PUBLISH ----------------
+    AP{"8 · You: raise the PRs?<br/>(self-review shown)"}
+    AP -- "Change / Reject" --> FB2["Feedback to the SAME session"] --> B1
+    AP -- "code changed since" --> STL["STALE → say refresh"]
+    AP -- "Approve" --> PU
+
+    subgraph P9["9 · Publish (code)"]
+        PU["PR screenshots in the live app [fresh]<br/>AWS SSO keys refreshed if needed"]
+        PU2["Normal push (never forced)<br/>one PR per repo, linked · reviewers asked<br/>NEVER merged · CI watch starts"]
+        PU --> PU2
+    end
+
+    subgraph P10["10 · Report THEN message [2.1 order]"]
+        R1["PDF report → Teams<br/>asked · design · decisions · diagrams ·<br/>changes + screenshots · criteria proof · PRs"]
+        R2["🚀 PR raised message (links the report)"]
+        R1 --> R2
+    end
+    PU2 --> R1
+    R2 --> MEM["11 · record_memory<br/>summary, changes, lessons → each repo · code map refreshed"]
+
+    %% ---------------- AFTER THE PR ----------------
+    MEM --> CI{"12 · CI result"}
+    CI -- "green" --> WAITM["Wait for review / merge"]
+    CI -- "red" --> CIc{"Classify"}
+    CIc -- "lint/format" --> CIa["Project's own fix command (no AI)"] --> PSH
+    CIc -- "code" --> CIs["Ticket's session fixes (fix turn)"] --> PSH
+    CIc -- "flaky" --> CIr["Re-run once"] --> CI
+    CIc -- "base / human" --> CIh["Told – never faked"]
+    PSH["Pushed without asking (your setting)<br/>CI watched again, max 3 rounds"] --> CI
+
+    WAITM -- "review comments" --> RC["Session prepares fixes + replies<br/>SHOWN TO YOU FIRST"] --> RCa{"You approve?"}
+    RCa -- "yes" --> PSH
+    WAITM -- "base moved / conflict" --> RB["Bring base in (merge, never force) [fresh]<br/>real conflict → ask"] --> CI
+    WAITM -- "merged" --> CLS["Close-out: unblock dependants · retarget stacked PRs ·<br/>clean folder · Jira note · DONE"]
+
+    %% ---------------- ALWAYS-ON ----------------
+    subgraph ALW["Always on"]
+        D1["Dashboard: Needs you (every question + options [2.1]) ·<br/>Working now · Ticket progress (every step has a column [2.1]) ·<br/>Queue with real wait reason · Connections · Cost"]
+        D2["Teams: structured messages, no fixed cut [2.1]<br/>'details KAN-x' = full text"]
+        D3["Scheduler: slots = min(setting, rate, memory, CPU)<br/>low memory holds only heavy steps · same files → wait"]
+        D4["Untrusted text = data, never instructions<br/>secrets refused · SSRF guard on links"]
+        D1 <--> D2
+    end
+
+    %% ---------------- EDGE EVENTS ----------------
+    EJ["Jira down → alert once, work in progress continues"] -.-> T0
+    EF["Figma unreadable → told once, design check says why"] -.-> L1
+    EE["Ticket edited in Jira → re-plan before build [fresh] / 'adapt?' after"] -.-> L2
+    ER["Service restart → steps finish first, session RESUMED not restarted"] -.-> B1
+    EC["Cancel → session aborted, nothing published changed"] -.-> X1
+    ET["'I'll do it myself' → takeover · 'continue' → builds on your commits"] -.-> B1

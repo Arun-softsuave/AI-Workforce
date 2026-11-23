@@ -2295,6 +2295,10 @@ export const STEPS: Record<string, StepFn> = {
     // 1.3 F5: what the self-review found did not run (the tests-not-run line above already says that part)
     { const nt: string[] = (ctx.task.data.selfReview?.notTested ?? []).filter((x: string) => !(ctx.task.data.testsUnavailable && /could not run on this computer/.test(x)));
       if (nt.length) warnings.push(`Not tested: ${nt.join("; ")}`); }
+    // 2.2 (B1): what the final checks PROVED – the PR checklist is ticked from this (the Claude path has no earlier record)
+    ctx.save({ finalChecks: { passed: true, checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
+      preexisting: g.preexisting ?? [], notRun: g.notRun ?? [], at: new Date().toISOString() },
+      scans: { ...(getTask(ctx.task.id)?.data.scans ?? {}), secrets: "clean", attribution: "clean" } });
     ctx.save({ diffStat: g.rounds ? G.diffStat(wt, ctx.task.data.baseSha) : stat, changedFiles: g.rounds ? G.changedFiles(wt, ctx.task.data.baseSha) : files, prepublishWarnings: warnings });
     return { status: "ok", note: warnings.join("; ") || "clean" };
   },
@@ -2312,7 +2316,7 @@ export const STEPS: Record<string, StepFn> = {
     const d = ctx.task.data;
     const template = prTemplateText(ctx.project);
     const r = await ctx.agent("reporter", [
-      template ? `## The team's PR template – the body MUST follow it: keep every heading and checkbox, fill each section, tick only boxes that are true\n${template}` : "",
+      template ? `## The team's PR template – the body MUST follow it: keep every heading and checkbox, fill each section. Leave EVERY checkbox as "- [ ]" – the system ticks them from the recorded proof\n${template}` : "",
       ticketBlock(ctx.task), `## Plan\n${json(d.plan ?? {})}`, `## Implementation\n${json(d.implementation ?? {})}`,
       `## Tests\n${json(d.tests ?? {})}`, `## Reviews\n${json(d.reviews ?? {})}`, `## Changed files\n${(d.changedFiles ?? []).join("\n")}`,
       reportDiff(ctx),
@@ -2343,7 +2347,28 @@ export const STEPS: Record<string, StepFn> = {
     const title = stripAttribution(`${key ? `${key}: ` : ""}${bare}`).slice(0, 120);
     // 1.3 F5: the ticket's self-review lines (a part's PR gets its lead's when the PRs are raised – publish_parts)
     const withReview = (b: string) => (ctx.task.kind === "part" || ctx.task.data.leadId ? b : selfReviewAppendix(b, ctx.task));
-    const body = stripAttribution(withReview(`${r.data.body}\n${appendix}`));
+    let body = stripAttribution(withReview(`${r.data.body}\n${appendix}`));
+    // 2.2 (B): the template's checkboxes are ticked by code from the proof – never by the model's guess
+    try {
+      const PC = await import("./prChecklist.js");
+      const lines = PC.checklistLines(body);
+      if (lines.length) {
+        const lead = ctx.task.data.leadId ? getTask(ctx.task.data.leadId) : undefined;
+        const ask = ctx.settings.models.provider === "mock" ? undefined : async (unknown: string[], keys: string[]) => {
+          const { getRunner } = await import("../agents/runner.js");
+          const res = await getRunner().run({
+            agent: "checklist-mapper", tier: "small", effort: "low", maxTurns: 1, tools: [],
+            system: "You map PR checklist lines to the evidence key that proves each line. Use ONLY the given keys; \"none\" when no automated step can prove the line. Never invent keys.",
+            prompt: `Evidence keys: ${keys.join(", ")}\n\nLines:\n${unknown.map((l) => `- ${l}`).join("\n")}`,
+            schema: { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { line: { type: "string" }, key: { type: "string" } }, required: ["line", "key"] } } }, required: ["items"] },
+          } as any);
+          try { (await import("./tasks.js")).addUsage(ctx.task.id, (res.tokensIn ?? 0) + (res.tokensOut ?? 0), res.costUsd ?? 0); } catch { /* usage is best effort */ }
+          return Object.fromEntries(((res.data?.items ?? []) as any[]).map((x) => [String(x.line).replace(/^-\s*/, ""), String(x.key)]));
+        };
+        const map = await PC.mapChecklist(ctx.project.id, lines, ask);
+        body = PC.fillChecklist(body, map, PC.evidenceFor(getTask(ctx.task.id) ?? ctx.task, lead)).body;
+      }
+    } catch (e: any) { logger.warn("PR checklist could not be filled – boxes left as written", { error: e.message }); }
     const file = path.join(reportsDir(ctx.project.id), `${ctx.task.source_ref ?? ctx.task.id}.md`);
     fs.writeFileSync(file, `# ${title}\n\n${body}\n`);
     ctx.save({ report: { title, body, file } });
@@ -2469,6 +2494,7 @@ export const STEPS: Record<string, StepFn> = {
     const stackedOn = await stackBaseOf(ctx.task);
     if (attributionHits(`${report.title}\n${report.body}`).length) return { status: "fail", reason: "Hard rule: PR text still mentions Claude/AI – fix the report and refresh" };
     report.body = withScreenshots(getTask(ctx.task.id) ?? ctx.task, ctx.project, report.body, gh.gitAuthHeader());     // own branch pr-screenshots/<ticket>; fresh data
+    { const { refillChecklist } = await import("./prChecklist.js"); report.body = refillChecklist(report.body, ctx.project.id, getTask(ctx.task.id) ?? ctx.task); }   // 2.2 (B): boxes from the fresh evidence
     const existing = await gh.findOpenPr(repo, ctx.task.branch!);
     const pr = existing
       ? await gh.updatePr(repo, existing.number, { title: report.title, body: report.body })
@@ -2779,6 +2805,7 @@ export const STEPS: Record<string, StepFn> = {
       const report = { title: stripAttribution(raw.title ?? ""), body: stripAttribution(raw.body ?? "") };
       if (attributionHits(`${report.title}\n${report.body}`).length) return { status: "fail", reason: `Hard rule: the ${part.project_id} PR text still mentions Claude/AI` };
       report.body = withScreenshots(getTask(part.id) ?? part, project, report.body, gh.gitAuthHeader());   // fresh: the screenshots were just taken
+      { const { refillChecklist } = await import("./prChecklist.js"); report.body = refillChecklist(report.body, project.id, getTask(part.id) ?? part, getTask(ctx.task.id) ?? ctx.task); }   // 2.2 (B)
       report.body = stripAttribution(selfReviewAppendix(report.body, getTask(ctx.task.id) ?? ctx.task));   // 1.3 F5: the ticket's self-review
       const existingPr = await gh.findOpenPr(repo, part.branch!);
       const pr = existingPr

@@ -128,6 +128,26 @@ export async function main(argv: string[]): Promise<number> {
     case "doctor": {
       // "aiw doctor <project>": can this repository's tests run here? (Python/Node version, packages, .env names, database)
       if (sub) return envDoctorCmd(sub, !!a.smoke, !!a.verbose, json);
+      // 2.2 (F1): "aiw doctor --full" – this computer, then every project: its tests here and its live-run readiness
+      if (a.full) {
+        const base = await doctor();
+        const lines = base.map((c) => `${c.ok ? "OK  " : c.required ? "FAIL" : "WARN"}  ${c.name}${c.detail ? ` – ${c.detail}` : ""}`);
+        let bad = base.some((c) => !c.ok && c.required);
+        const { credentialsReady } = await import("../engine/localStack.js");
+        const s = loadSettings();
+        for (const p of loadProjects()) {
+          lines.push("", `── ${p.id}`);
+          const code = await envDoctorCmd(p.id, false, false, json);
+          if (code !== 0) bad = true;
+          const backend = loadProjects().find((x) => x.id !== p.id && x.group && x.group === p.group);
+          const blocked = await credentialsReady(p, backend, undefined, false);
+          const db = p.screenshots?.database ?? (s.workflow.testDatabase === "temp" ? "temp" : "env");
+          lines.push(`${blocked && !blocked.noBackend ? "WARN" : "OK  "}  Live runs – login ${p.screenshots?.auth ?? "real"}, database ${db}${blocked ? ` – ${blocked.reason}` : ""}`);
+        }
+        lines.push("", `Orchestrator: ${(s.workflow as any).orchestrator ?? "pipeline"} · test database: ${s.workflow.testDatabase}`);
+        out(json ? { ok: !bad, lines } : lines.join("\n"), json);
+        return bad ? 1 : 0;
+      }
       const checks = await doctor();
       progress("prereqs", checks.every((c) => c.ok || !c.required) ? "done" : "failed", checks.filter((c) => !c.ok).map((c) => c.name).join(", ") || undefined);
       out(json ? checks : [checks.map((c) => `${c.ok ? "OK  " : c.required ? "FAIL" : "WARN"}  ${c.name}${c.detail ? ` – ${c.detail}` : ""}`).join("\n"),
@@ -1033,6 +1053,17 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
       const f = figmaFileKeys([str(a.figma)!]);
       if (f.bad.length) { out(`Not a Figma file link or key: ${f.bad.join(", ")}`, json); return 1; }
       p.figma = { ...(p.figma ?? {}), fileKeys: [...new Set([...(p.figma?.fileKeys ?? []), ...f.keys])] };
+    }
+    // 2.2 (D): how the live app signs in for screenshots / the live check, and which database it uses
+    if (str(a["screens-auth"])) {
+      const v = str(a["screens-auth"]);
+      if (!["real", "stub", "skip"].includes(v!)) { out("--screens-auth is real, stub or skip", json); return 1; }
+      p.screenshots = { ...(p.screenshots ?? {}), auth: v as any };
+    }
+    if (str(a["live-db"])) {
+      const v = str(a["live-db"]);
+      if (!["temp", "env"].includes(v!)) { out("--live-db is temp or env", json); return 1; }
+      p.screenshots = { ...(p.screenshots ?? {}), database: v as any };
     }
     upsertProject(p); out(p, json); return 0;
   }

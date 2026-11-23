@@ -24,3 +24,38 @@ test("plugin code names no single product, region or sign-in vendor in its strin
   }
   assert.deepEqual(hits, [], `project-specific values in plugin code (read them from the repository instead):\n${hits.join("\n")}`);
 });
+
+// 2.2 (F3): what a NEW developer gets – the start-here note, the scripts, skills and commands – names no team's product,
+// no local folder of the team that built it and no person; and a fresh install starts with the same defaults.
+const ROOT = path.resolve(SRC, "..", "..");
+const SHIPPED = [path.join(ROOT, "START-HERE.md"), path.join(ROOT, "QUICKSTART.md"), ...["scripts", "skills", "commands"].flatMap((d) => {
+  const dir = path.join(ROOT, d);
+  const all = (x: string): string[] => fs.existsSync(x) ? fs.readdirSync(x, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? all(path.join(x, e.name)) : [path.join(x, e.name)]) : [];
+  return all(dir).filter((f) => /\.(md|ps1|sh|json|ya?ml)$/.test(f));
+})].filter((f) => fs.existsSync(f));
+/** A folder on the team's own computers (an example like C:\tools\… is fine). */
+const LOCAL = /\b[A-Z]:\\(?!tools\\)[A-Za-z]|\/Users\/[A-Za-z]|D:\/New folder|\\Users\\[A-Za-z]+\\/;
+
+test("shipped docs and scripts name no team product, local folder or person", () => {
+  const hits: string[] = [];
+  for (const f of SHIPPED) fs.readFileSync(f, "utf8").split(/\r?\n/).forEach((l, i) => {
+    if (SPECIFIC.test(l) || LOCAL.test(l)) hits.push(`${path.relative(ROOT, f)}:${i + 1}  ${l.trim().slice(0, 90)}`);
+  });
+  assert.deepEqual(hits, [], `team-specific text in what a new developer receives:\n${hits.join("\n")}`);
+});
+
+test("a fresh install (no settings file) starts like the team's own: one Claude session per ticket, temporary databases", async () => {
+  const os = await import("node:os");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aiw-fresh-"));
+  const prevHome = process.env.AIW_HOME, prevFlag = process.env.AIW_INSTALL_DEFAULTS;
+  process.env.AIW_HOME = home; delete process.env.AIW_INSTALL_DEFAULTS;
+  try {
+    const { loadSettings } = await import("../core/config.js");
+    const s = loadSettings();
+    assert.equal((s.workflow as any).orchestrator, "claude");
+    assert.equal(s.workflow.testDatabase, "temp");
+  } finally {
+    if (prevHome === undefined) delete process.env.AIW_HOME; else process.env.AIW_HOME = prevHome;
+    if (prevFlag === undefined) delete process.env.AIW_INSTALL_DEFAULTS; else process.env.AIW_INSTALL_DEFAULTS = prevFlag;
+  }
+});

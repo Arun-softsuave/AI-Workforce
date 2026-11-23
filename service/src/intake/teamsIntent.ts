@@ -13,6 +13,7 @@ import { parsePrRef, reviewCommand, startReviewFromText, REVIEW_EDIT } from "../
 import { personIn } from "../engine/targets.js";
 import { qaCommand, QA_EDIT } from "../engine/qa.js";
 import { keysIn, branchesIn } from "../conductor/find.js";
+import { isAskQuestion } from "../chat/askDesk.js";
 import { pendingItems, approvalWhat, questionWhat, tasksOfTicket, toolStart, type Pending } from "../conductor/tools.js";
 import { getAwaiting, setAwaiting, clearAwaiting, type Awaiting } from "../conductor/state.js";
 import { conductorEnabled, conductorTurn, runConfirmed, type TurnContext } from "../conductor/conductor.js";
@@ -595,6 +596,15 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
   } catch { /* the normal path decides */ }
   // 21 Nov (dev-claude): a message about a ticket led by its own Claude session goes to that session (the fixed
   // commands and answers to its questions stay below); "" = the session already answered in Teams
+  // 2.2 (A2): a QUESTION about state (status, CI, cost, what is blocked…) or one naming 0 or 2+ tickets goes to the
+  // Ask desk – Claude with read-only tools over every ticket's live state. Commands, answers to waiting questions and
+  // change requests keep their paths (the rules below and the ticket's own session).
+  if (!ctx.quotedContext && loadSettings().models.provider !== "mock" && process.env.AIW_ASK_DESK !== "code") {
+    try {
+      const desk = askDeskRoute(text);
+      if (desk) { const { askTurn } = await import("../chat/askDesk.js"); return await askTurn(text, who, desk.keys); }
+    } catch (e: any) { logger.warn("ask desk route failed – using the usual path", { error: e.message }); }
+  }
   if (!ctx.quotedContext) {
     try {
       const { sessionTurn } = await import("../conductor/sessionRoute.js");
@@ -632,6 +642,20 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
   // Everything else: the Conductor (one model call with tools)
   if (aiAvailable && conductorEnabled()) return (await conductorTurn(text, who, ctx)).reply;
   return legacyPath(text, who, p, aiAvailable);
+}
+
+/**
+ * 2.2 (A2): is this message for the Ask desk? A question (not a command, not a decision, not an answer the fast rules
+ * take) about state, or one that names 0 or 2+ tickets. Returns the tickets it names, or undefined.
+ */
+export function askDeskRoute(text: string, p: Pending = pendingItems()): { keys: string[] } | undefined {
+  // a question waiting for the user's answer: its answers go to the answer path, never to the desk
+  if (p.questions?.length && /^\s*(\d+|yes|no|you decide|option)\b/i.test(text)) return undefined;
+  const keys = keysIn(text);
+  const fast = ruleIntent(text, p, true);
+  const isCommand = !!fast && !("intent" in fast && ["status", "unclear"].includes((fast as any).intent?.intent));
+  if (isCommand) return undefined;
+  return isAskQuestion(text, keys) ? { keys } : undefined;
 }
 
 /** A secret pasted into chat: known key formats, JWTs, NAME=secret lines or a long key-like string (URLs ignored). */

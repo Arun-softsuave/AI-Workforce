@@ -454,7 +454,8 @@ test("22: a branch that adds migrations runs the live app on a temporary databas
   assert.equal(ciDatabaseImage(project, "postgres"), "pgvector/pgvector:pg16", "the image CI uses (with the vector extension)");
   assert.equal(ciDatabaseImage(project, "mysql"), undefined);
   const ls = src("engine/localStack.js");
-  assert.match(ls, /ownDb = !!prof\.migrate && branchAddsMigrations\(project, wt\);\s*if \(envDb && !ownDb && await loginWorks/);
+  // the .env database is used only when the branch adds no migrations (and, since 2.2, only when the live database is "env")
+  assert.match(ls, /ownDb = !!prof\.migrate && branchAddsMigrations\(project, wt\);[\s\S]{0,600}?if \(envDb && !ownDb && !wantTemp && await loginWorks/);
 });
 
 test("23: the live app signs in fresh for every run – a saved refresh token is never reused; a temporary database gets a throwaway account", () => {

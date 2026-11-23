@@ -118,6 +118,13 @@ export interface ProjectConfig {
   notion?: { pageIds?: string[] };
   /** PR screenshots of a frontend (on by default when the repository has a web app and Playwright). */
   screenshots?: { enabled?: boolean; buildCommand?: string; startCommand?: string; port?: number;
+    /**
+     * 2.2 (D): how the live app is signed in for screenshots and the live check – "real" (default: the test account),
+     * "stub" (fake sign-in + test data, every picture labelled "test data") or "skip" (no screenshots / live check).
+     */
+    auth?: "real" | "stub" | "skip";
+    /** 2.2 (D): the database the live app uses – "temp" (default with workflow.testDatabase temp) or "env" (the .env one). */
+    database?: "temp" | "env";
     /** 1.3: per-project screen sizes (else desktop 1440, tablet 820, phone 390 – engine/viewports.ts) */
     viewports?: Partial<Record<"desktop" | "tablet" | "phone", { width?: number; height?: number }>> };
   /** QA engineer: a test command that works on this computer (e.g. against the test containers), when local.testCommand can't. */
@@ -165,10 +172,21 @@ export function requiredDecisionChannel(s: Settings = loadSettings()): Channel |
   return s.workflow.decisionsVia === "primary" && s.notifications.primary === "teams-personal" ? "teams-personal" : undefined;
 }
 
+/**
+ * 2.2 (C1): what a NEW install starts with, so every developer who downloads the plugin works like the team that built
+ * it: one Claude session per ticket, a temporary test database per run. Applied only while no settings file exists –
+ * the first save (setup) writes them; an existing settings file is never changed. AIW_INSTALL_DEFAULTS=0 turns it off.
+ */
+export const INSTALL_DEFAULTS: { workflow: Partial<Settings["workflow"]> } = {
+  workflow: { orchestrator: "claude", testDatabase: "temp" },
+};
+
 export function loadSettings(): Settings {
   ensureBaseDirs();
-  const raw = fs.existsSync(paths.settings()) ? YAML.parse(fs.readFileSync(paths.settings(), "utf8")) ?? {} : {};
-  const s = deepMerge(structuredClone(DEFAULT_SETTINGS), raw);
+  const exists = fs.existsSync(paths.settings());
+  const raw = exists ? YAML.parse(fs.readFileSync(paths.settings(), "utf8")) ?? {} : {};
+  const base = !exists && process.env.AIW_INSTALL_DEFAULTS !== "0" ? deepMerge(structuredClone(DEFAULT_SETTINGS), INSTALL_DEFAULTS as any) : structuredClone(DEFAULT_SETTINGS);
+  const s = deepMerge(base, raw);
   // the kernel (v2) is the default since 1.0; only an explicit "v1" ("engine: v1" or "engine: { version: v1 }") keeps the old engine
   const e: any = raw.engine;
   s.engine = { version: e === "v1" || e?.version === "v1" ? "v1" : "v2" };
