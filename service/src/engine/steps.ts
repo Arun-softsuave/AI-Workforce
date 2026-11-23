@@ -2232,7 +2232,11 @@ export const STEPS: Record<string, StepFn> = {
     // ticket on the first try (19 Nov: KAN-54 failed on one missing space, KAN-58 on a test added after the review).
     // A flaky test is noted in the PR, never "fixed" (E3).
     const finalCheck = "Final check before the PR (after rebasing on the latest base): the CI checks and the WHOLE test suite";
-    let g = await greenOrFix(ctx, wt, finalCheck, 2, true);
+    // 23 Nov: a CI job whose LOCAL imitation is broken on this computer (e.g. a port clash with a local database) but whose
+    // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
+    const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
+    for (const h of handVerified) warnings.push(`CI check "${h.job}" was not imitated locally – ${h.why} (run by hand by ${h.by}, ${h.at.slice(0, 16).replace("T", " ")}); GitHub's CI runs it on the PR.`);
+    let g = await greenOrFix(ctx, wt, finalCheck, 2, true, handVerified.map((h) => h.job));
     // a recorded-results check (eval / replay) that the PLAN named, whose new results only ADD to the old ones (no
     // pass/fail change) and that the repository accepts with one command of its own: it does not stop the work – the PR
     // approval message explains it and approving the PR re-records them (20 Nov). Anything else stops and asks.
