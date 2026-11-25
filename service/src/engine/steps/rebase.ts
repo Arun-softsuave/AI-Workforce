@@ -146,7 +146,9 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       return done(ahead ? `${ahead} local commit(s) to put on top` : "nothing local to move");
     }
     const branch = G.uniqueBranch(repo, `aiw-rebase/${pr0.num}`);
-    const wt = G.createWorktree(repo, ctx.project.id, jobFolderId(ctx.task.id, "rebase", pr0.num), branch, headSha, ctx.project.conventions?.env?.linkedDirs ?? []);
+    // 2.2 (E1): packages as a ticket's folder gets them (lockfile env / own install, asynchronous) – no blocking npm ci
+    const wt = G.createWorktree(repo, ctx.project.id, jobFolderId(ctx.task.id, "rebase", pr0.num), branch, headSha, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
+    { const { ensureNodePackages } = await import("../nodeEnv.js"); await ensureNodePackages(wt, repo); }
     ctx.task = { ...ctx.task, worktree: wt, branch };
     ctx.save({ rebase: { ...info, wt, ahead: 0 }, baseSha: headSha });
     return done(`PR #${pr0.num} checked out`);

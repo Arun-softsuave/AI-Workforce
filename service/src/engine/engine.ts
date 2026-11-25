@@ -1,6 +1,8 @@
 import fs from "node:fs";
-import { loadSettings, getProject, requiredDecisionChannel, engineVersion, type ProjectConfig } from "../core/config.js";
-import { normaliseQuestions, questionTexts, resolveReply, recommendedAnswer, type Question } from "../core/questions.js";
+import path from "node:path";
+import { paths } from "../core/paths.js";
+import { loadSettings, getProject, loadProjects, requiredDecisionChannel, engineVersion, type ProjectConfig } from "../core/config.js";
+import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, type Question } from "../core/questions.js";
 import { db, getMeta, setMeta, delMeta, audit } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { truncate } from "../core/util.js";
@@ -408,7 +410,7 @@ export async function runTask(taskId: string): Promise<Task> {
       case "wait":
         return transition(task.id, result.state, result.note ?? "waiting");
       case "need_info": {
-        const qs = normaliseQuestions(result.questions, 4);
+        const qs = normaliseQuestions(result.questions, 8);
         if (task.kind === "part") {
           // A part never asks the user: its lead answers from the code / contract, or asks the user itself.
           mergeData(task.id, { questions: qs, askedWhile: result.context ?? spec.name.replace(/_/g, " ") });
@@ -456,7 +458,7 @@ export function decisionRefused(channel: string): string | undefined {
 /** What a "you decide" answer tells the agent. */
 export const DELEGATED_ANSWER = "The user left this decision to you: investigate the code, the ticket and the linked documents, choose the best option, and state your choice and why (it is shown to the user with the plan). Do not ask this again.";
 
-export async function answerTask(ref: string | undefined, answer: string, by: string, channel = "claude-code", opts: { delegated?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
+export async function answerTask(ref: string | undefined, answer: string, by: string, channel = "claude-code", opts: { delegated?: boolean; perQuestion?: string[] } = {}): Promise<{ ok: boolean; message: string }> {
   const refused = decisionRefused(channel);
   if (refused) return { ok: false, message: refused };
   const waiting = listTasks({ states: ["NEEDS_INFO"] });
@@ -482,7 +484,7 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   const asked = normaliseQuestions(t.data.questions, 10);
   // "you decide" = the recommended option of each question (19 Nov); the agent decides only where there were no options
   const rec = opts.delegated ? recommendedAnswer(asked, DELEGATED_ANSWER) : undefined;
-  const resolved = rec ? { ok: true as const, answer: rec.answer } : resolveReply(asked, answer);
+  const resolved = rec ? { ok: true as const, answer: rec.answer } : opts.perQuestion ? resolveEach(asked, opts.perQuestion, DELEGATED_ANSWER) : resolveReply(asked, answer);
   if (!resolved.ok) return { ok: false, message: `${t.source_ref}: ${resolved.message}` };
   const clarifications = [...(t.data.clarifications ?? []), { questions: questionTexts(asked), answer: resolved.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }];
   mergeData(t.id, { clarifications, questions: null });
@@ -870,6 +872,43 @@ export function housekeeping(): number {
     updateTask(t.id, { worktree: null });
     n++;
   }
+  n += sweepJobFolders();
+  return n;
+}
+
+/** Folders of side jobs (rebase, PR fix, screenshots, live check) – named <item>-<kind>-… by jobFolderId / the steps. */
+const JOB_FOLDER = /-(rebase|fix|shots|live)(-|$)/;
+
+/**
+ * 2.2 (E3): a side job's folder goes when no job still needs it (none queued, running or waiting for its item) and it
+ * was untouched for a day; old test-result files in .qa go after 7 days. Ticket folders keep the 7-day rule above.
+ * Worktrees are removed with git (never a recursive delete that could follow a linked folder).
+ */
+export function sweepJobFolders(now = Date.now()): number {
+  let n = 0;
+  const root = paths.worktrees();
+  if (!fs.existsSync(root)) return 0;
+  const busy = new Set((db().prepare("SELECT DISTINCT item_id FROM jobs WHERE state IN ('queued','running','waiting')").all() as any[]).map((r) => String(r.item_id)));
+  for (const p of loadProjects()) {
+    const dir = path.join(root, p.id);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (!JOB_FOLDER.test(name)) continue;
+      const itemId = name.replace(JOB_FOLDER, "§").split("§")[0];
+      if (busy.has(itemId)) continue;
+      const full = path.join(dir, name);
+      let age = 0;
+      try { age = now - fs.statSync(full).mtimeMs; } catch { continue; }
+      if (age < 86_400_000) continue;
+      try { removeWorktree(p.local.path, full); n++; } catch { /* left for the next sweep */ }
+    }
+  }
+  const qa = path.join(root, ".qa");
+  if (fs.existsSync(qa)) for (const f of fs.readdirSync(qa)) {
+    const full = path.join(qa, f);
+    try { if (/\.xml$/i.test(f) && now - fs.statSync(full).mtimeMs > 7 * 86_400_000) { fs.unlinkSync(full); n++; } } catch { /* best effort */ }
+  }
+  if (n) audit("service", "housekeeping.job_folders", undefined, { removed: n });
   return n;
 }
 

@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import type { ProjectConfig } from "../core/config.js";
-import { loadProjects } from "../core/config.js";
+import { loadProjects, loadSettings } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { getSecret } from "../core/secrets.js";
 import { getMeta, setMeta, audit } from "../core/db.js";
@@ -654,7 +654,10 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
     // 20 Nov: KAN-54 adds a table (a migration); the .env database (shared) has not got it, so every edit answered 500.
     // The plugin never migrates the .env database – a branch with new migrations runs on a temporary one instead.
     ownDb = !!prof.migrate && branchAddsMigrations(project, wt);
-    if (envDb && !ownDb && await loginWorks(project, prof.database.engine, envDb)) {
+    // 2.2 (D3): the live app follows your database choice – the project's screenshots.database, else the test-database
+    // setting: "temp" never touches the .env (shared) database; "env" uses it (never when the branch adds migrations)
+    const wantTemp = (project.screenshots?.database ?? (loadSettings().workflow.testDatabase === "temp" ? "temp" : "env")) === "temp";
+    if (envDb && !ownDb && !wantTemp && await loginWorks(project, prof.database.engine, envDb)) {
       dbWhere = `${isLocalHost(envDb.host) ? "the local" : "the shared"} database from .env (${envDb.db})`;
       // a shared database: no background workers / schedulers / real emails from this test copy (the profile says how)
       // M8: background workers, schedulers, real emails and payments stay off whenever the plugin runs the app
@@ -679,30 +682,55 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   if (cache.cleanup) cleanups.push(cache.cleanup);
   if (prof.build) { const b = await G.runCommand(fill(prof.build, repo, port, wt)!, wt, 15 * 60_000, env); if (b.code !== 0) { cleanups.forEach((c) => c()); return { error: `the backend did not build: ${b.output.split(/\r?\n/).filter(Boolean).slice(-3).join(" | ")}` }; } }
   log(`backend ${project.id}: ${prof.start} – ${dbWhere}`);
+  const cleanAll = () => { cleanups.slice().reverse().forEach((c) => c()); };
+  // 2.2 (D4): start, wait for an answer; the port taken meanwhile (another app or ticket) or an early exit → a new free
+  // port, up to 3 tries. The start command gets each try's port ({port} and PORT).
+  let lastTail = "";
+  for (let attempt = 0, p = port; attempt < 3; attempt++, p = await freePort()) {
+    const cmd = attempt === 0 ? startCmd : fill(prof.start, repo, p, wt)!;
+    const r = await startOnPort(cmd, wt, env, p, prof.health);
+    if ("api" in r) {
+      const stop = async () => { await r.kill(); cleanAll(); };
+      return { api: r.api, origin: r.api, port: p, db: dbWhere, stop, log: r.log, ownDb };
+    }
+    lastTail = r.tail;
+    if (!r.portBusy) break;                                               // a real failure: another port would not help
+    log(`backend ${project.id}: port ${p} was taken – trying another`);
+  }
+  cleanAll();
+  return { error: `the backend did not start${lastTail ? `: ${lastTail.slice(0, 600)}` : ""}` };
+}
+
+/** The process said its port is in use (any common runtime's wording). */
+export const PORT_BUSY = /EADDRINUSE|address already in use|port \d+ (is )?(already )?in use|Only one usage of each socket address|bind: address|Errno 98|Errno 10048/i;
+
+/** One start of a backend on one port: up and answering, or why not (and whether the port was the problem). */
+async function startOnPort(cmd: string, wt: string, env: Record<string, string>, port: number, health: string):
+  Promise<{ api: string; kill: () => Promise<void>; log: () => string } | { tail: string; portBusy: boolean }> {
   const out: string[] = [];
-  const child: ChildProcess = spawn(process.platform === "win32" ? "cmd.exe" : "/bin/sh", process.platform === "win32" ? ["/d", "/s", "/c", `"${startCmd}"`] : ["-c", startCmd],
+  const child: ChildProcess = spawn(process.platform === "win32" ? "cmd.exe" : "/bin/sh", process.platform === "win32" ? ["/d", "/s", "/c", `"${cmd}"`] : ["-c", cmd],
     { cwd: wt, env: { ...process.env, ...env, PORT: String(port) }, windowsHide: true, windowsVerbatimArguments: process.platform === "win32", stdio: ["ignore", "pipe", "pipe"] });
   const keep = (b: Buffer) => { out.push(b.toString()); if (out.length > 1000) out.splice(0, out.length - 1000); };
   child.stdout?.on("data", keep); child.stderr?.on("data", keep);
   let exited = false;
   child.on("exit", () => { exited = true; });
-  const stop = async () => {
+  const kill = async () => {
     try {
       if (process.platform === "win32" && child.pid) execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
       else child.kill("SIGTERM");
     } catch { /* already gone */ }
     await new Promise((r) => setTimeout(r, 1500));
-    cleanups.reverse().forEach((c) => c());
   };
   const origin = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 180 && !exited; i++) {                             // models may warm up for a few minutes
+    if (PORT_BUSY.test(out.join(""))) break;                             // it will not come up on this port
     // a health check may be slow (e.g. it retries a cache) – give each try 10 s; any HTTP answer means it is up
-    try { const r = await fetch(`${origin}${prof.health || "/"}`, { signal: AbortSignal.timeout(10_000) }); if (r.status < 500 || r.status === 503) return { api: origin, origin, port, db: dbWhere, stop, log: () => out.join(""), ownDb }; } catch { /* not yet */ }
+    try { const r = await fetch(`${origin}${health || "/"}`, { signal: AbortSignal.timeout(10_000) }); if (r.status < 500 || r.status === 503) return { api: origin, kill, log: () => out.join("") }; } catch { /* not yet */ }
     await new Promise((r) => setTimeout(r, 2000));
   }
-  const tail = out.join("").split(/\r?\n/).filter(Boolean).slice(-6).join(" | ");
-  await stop();
-  return { error: `the backend did not start${tail ? `: ${tail.slice(0, 600)}` : ""}` };
+  const text = out.join("");
+  await kill();
+  return { tail: text.split(/\r?\n/).filter(Boolean).slice(-6).join(" | "), portBusy: PORT_BUSY.test(text) };
 }
 
 // ------------------------------------------------------------------ the demo account
@@ -730,7 +758,7 @@ export function backendOf(frontend: ProjectConfig): ProjectConfig | undefined {
 
 // ------------------------------------------------------------------ a frontend with its real local backend
 
-export interface Live { env: Record<string, string>; note: string; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void>;
+export interface Live { env: Record<string, string>; note: string; /** 2.2 (D5, bug #6): which database and backend port the run used */ db?: string; backendPort?: number; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void>;
   /** the last renew's failure (21 Nov: it was only logged) – the screenshots name it */ lastProblem?: LiveFailure }
 /** Why the live local app could not be used: the reason, and for a sign-in failure its classified cause with the backend's own log line. */
 export interface LiveFailure { reason: string; cause?: SignInCause; evidence?: string; /** no backend is paired with this frontend – fake answers are the only way */ noBackend?: boolean }
@@ -857,8 +885,39 @@ export function signInReason(f: LiveFailure): string {
   return `${f.reason}${f.cause ? ` – cause: ${words[f.cause]}` : ""}${f.evidence ? ` (evidence: "${f.evidence}")` : ""}`;
 }
 
+/**
+ * 2.2 (D1/D2): before any live run – what the app needs, from this project's settings and environment (nothing assumed):
+ *  - the project's login mode: "skip" → no live run; "stub" → fake sign-in and test data (pictures say so);
+ *  - cloud keys from an SSO profile: an expired sign-in is said ONCE in Teams with the exact command (not silently
+ *    run without keys), and the run waits for it.
+ * Returns undefined when ready, else why not (stub = the caller's fake-answers path).
+ */
+export async function credentialsReady(frontend: ProjectConfig, backend: ProjectConfig | undefined, ticketKey?: string, notifyUser = true): Promise<LiveFailure | undefined> {
+  const mode = frontend.screenshots?.auth ?? "real";
+  if (mode === "skip") return { reason: `live runs are switched off for ${frontend.id} (aiw project set ${frontend.id} --screens-auth real to turn them on)` };
+  if (mode === "stub") return { reason: `${frontend.id} uses a stubbed sign-in (test data)`, noBackend: true };
+  if (!backend) return undefined;
+  const { ssoProfileOf, ssoKeys, ssoProblem } = await import("./ssoKeys.js");
+  const profile = ssoProfileOf(backendEnv(backend));
+  if (!profile) return undefined;                                  // no SSO profile: keys (if any) come from settings
+  ssoKeys(profile);
+  const p = ssoProblem();
+  if (!p || p.profile !== profile) return undefined;
+  if (notifyUser) {
+    try {
+      const { notify } = await import("../notify/router.js");
+      const hour = new Date().toISOString().slice(0, 13);
+      await notify({ kind: "info", taskRef: ticketKey, title: `🔑 Cloud sign-in expired${ticketKey ? ` – ${ticketKey}` : ""}`,
+        body: `The live app needs AWS keys from the SSO profile **${profile}**, and its sign-in has expired.\n\n- Run: \`aws sso login --profile ${profile}\`\n- Then say "resume${ticketKey ? ` ${ticketKey}` : ""}" – or "skip screenshots${ticketKey ? ` on ${ticketKey}` : ""}".`,
+        dedupeKey: `sso-expired:${profile}:${hour}` } as any);
+    } catch { /* the reason is still returned */ }
+  }
+  return { reason: p.reason, cause: "keys_expired" };
+}
+
 export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true): Promise<Live | LiveFailure> {
   const backend = backendOf(frontend);
+  { const blocked = await credentialsReady(frontend, backend, ticketKey, true); if (blocked) return blocked; }   // told once an hour at most (dedupe)
   if (!backend) return { reason: "no backend repository is paired with this frontend", noBackend: true };
   let account = demoAccount(frontend);
   let sha = partSha;
@@ -949,7 +1008,7 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
     env.E2E_ACCESS_TOKEN = s.access; env.E2E_REFRESH_TOKEN = s.refresh ?? "";
     try { env.AIW_SESSION_COOKIES = JSON.stringify(await frontendSessionCookies(frontend, api, s)); } catch { /* keep the last */ }
   };
-  const live: Live = { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop, log: stack.log, renew };
+  const live: Live = { env, note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with ${session.via}`, stop: stack.stop, log: stack.log, renew, db: stack.db, backendPort: stack.port };
   return live;
 }
 

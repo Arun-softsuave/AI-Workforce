@@ -31,7 +31,10 @@ export function noteRateLimit(at = Date.now()): void { try { setMeta(RATE_KEY, S
 /** A model error that means "too many requests right now". */
 export const RATE_LIMITED = /\b429\b|rate[ _-]?limit|overloaded|too many requests|\b529\b/i;
 
-export function slotPlan(settings: Settings, now = Date.now(), machine = { freeGb: os.freemem() / 2 ** 30, cpus: os.cpus().length }): SlotPlan {
+/** Free memory in GB – AIW_FREE_MEM_GB overrides it, like the scheduler's probe (bug #16: tests depended on this PC). */
+const freeGbNow = () => (process.env.AIW_FREE_MEM_GB ? Number(process.env.AIW_FREE_MEM_GB) : os.freemem() / 2 ** 30);
+
+export function slotPlan(settings: Settings, now = Date.now(), machine = { freeGb: freeGbNow(), cpus: os.cpus().length }): SlotPlan {
   const cap = Math.max(1, Math.min(16, Number(settings?.limits?.maxParallel) || DEFAULT_CAP));
   // budget: the most-used project decides (one project at its limit should not starve, but should not grow either)
   let budget = cap;

@@ -210,7 +210,7 @@ The 1.3 checks (contract scan, money-as-float, silent no-op, test baseline vs ba
 | Today's step | 2.0 | Kind |
 |---|---|---|
 | existing_work, understand, contract, analyse, lead_plan, plan | Lead + explorer/planner | B |
-| doc_readiness, plan_review | Lead asks once, in one batch; the planner self-checks | B |
+| doc_readiness, plan_review | **2.1:** `goldfish_review` tool – fresh reviewers see only the design document and the files it names (readiness for every ticket, critic for L / two-repo), report to a file, at most 1 re-audit; `request_plan_approval` refuses without it (code gate). Product questions then go in ONE `ask_user` batch | B, gated → C |
 | plan_gate | `request_approval(plan)` + gate | C |
 | prepare_workspace | Session Manager (code) | A |
 | implement_test, run_parts | backend-dev / frontend-dev | B |

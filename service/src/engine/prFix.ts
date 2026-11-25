@@ -353,7 +353,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     G.git(repo, ["fetch", "--quiet", G.remoteUrl(f.repo), `+refs/heads/${pr.baseRef}:refs/aiw/base/${pr.baseRef}`], { extraHeader: gh.gitAuthHeader(), allowFail: true });
     const branch = G.uniqueBranch(repo, `aiw-fix/${f.num}`);
     // a job beside a ticket gets its own folder: the ticket's build folder (same item id) is never replaced
-    const wt = G.createWorktree(repo, ctx.project.id, scoped ? jobFolderId(ctx.task.id, "fix", f.num) : ctx.task.id, branch, sha, ctx.project.conventions?.env?.linkedDirs ?? []);
+    // 2.2 (E1): packages as a ticket's folder gets them (lockfile env / own install, asynchronous) – no blocking npm ci
+    const wt = G.createWorktree(repo, ctx.project.id, scoped ? jobFolderId(ctx.task.id, "fix", f.num) : ctx.task.id, branch, sha, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
+    { const { ensureNodePackages } = await import("./nodeEnv.js"); await ensureNodePackages(wt, repo); }
     ctx.task = { ...ctx.task, worktree: wt, branch };
 
     // W9: lint / format checks and vulnerable dependencies with a local fix command are fixed by that command here – no AI

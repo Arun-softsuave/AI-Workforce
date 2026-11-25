@@ -55,6 +55,36 @@ export function keysIn(text: string, prefixes = knownPrefixes()): string[] {
     const k = `${m[1].toUpperCase()}${(m[2] ?? "").toLowerCase()}`;
     if (!out.includes(k)) out.push(k);
   }
+  for (const k of looseKeysIn(t, prefixes)) if (!out.includes(k)) out.push(k);
+  return out;
+}
+
+/** A ticket we know: an item for it, or a ticket in the Jira index. */
+function knownTicket(key: string): boolean {
+  try { if (getTask(key)) return true; } catch { /* no database yet */ }
+  try { return ticketIndex().some((x) => x.key === key); } catch { return false; }
+}
+
+/**
+ * 2.2 (A1): keys as people type them in chat – "kan 79", "kan79", "KAN 79", "#79", and lists after a named project
+ * ("kan 79 and 80", "KAN-79, 80 & 81"). Only for configured projects, and only keys of tickets that exist (an item or
+ * the Jira index), so "port 80", "kan 5 minutes" or "#2 option" are never tickets.
+ */
+export function looseKeysIn(text: string, prefixes = knownPrefixes()): string[] {
+  const out: string[] = [];
+  const real = [...prefixes].filter((p) => p !== "TASK");
+  if (!real.length) return out;
+  const add = (k: string) => { if (!out.includes(k) && knownTicket(k)) out.push(k); };
+  const pfx = real.map((p) => p.replace(/[^A-Z0-9]/g, "")).join("|");
+  // "kan 79", "kan79", "kan-79" – followed by an optional list: ", 80", " and 81", " & 82"
+  const re = new RegExp(`\\b(${pfx})[\\s_-]?(\\d{1,6})((?:\\s*(?:,|&|and|or|\\+)\\s*#?\\d{1,6}\\b)*)`, "gi");
+  for (const m of text.matchAll(re)) {
+    const prefix = m[1].toUpperCase();
+    add(`${prefix}-${m[2]}`);
+    for (const n of (m[3] ?? "").matchAll(/\d{1,6}/g)) add(`${prefix}-${n[0]}`);
+  }
+  // "#79" alone: only when exactly one project prefix is configured (otherwise it could be any project – ask instead)
+  if (real.length === 1) for (const m of text.matchAll(/(?:^|[\s(])#(\d{1,6})\b/g)) add(`${real[0]}-${m[1]}`);
   return out;
 }
 

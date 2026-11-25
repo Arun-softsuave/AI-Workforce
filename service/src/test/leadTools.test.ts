@@ -18,7 +18,7 @@ const mk = (itemId = "LEAD-1", taskId = "task-lead-1") => {
 test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
-  assert.equal(names.length, 8);
+  assert.equal(names.length, 11);
   for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish", "send_teams", "queue_change"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
   assert.match(LEAD_TOOLS_RULE, /END YOUR TURN/);
@@ -35,7 +35,10 @@ test("ask_user records the questions; an empty list is rejected", async () => {
   assert.equal(holder.outcome, undefined);
   const r = await h.ask_user({ questions: ["Partial refunds?", "Who may refund?"] });
   assert.equal(text(r), "Questions recorded. End your turn now; you will be resumed with the answers.");
-  assert.deepEqual(holder.outcome, { kind: "ask", questions: ["Partial refunds?", "Who may refund?"] });
+  assert.deepEqual(holder.outcome, { kind: "ask", questions: [{ question: "Partial refunds?", options: [] }, { question: "Who may refund?", options: [] }] });
+  // 23 Nov (§8): questions keep their options (recommended first) so Teams and the dashboard can offer them
+  await h.ask_user({ questions: [{ question: "Refund limit?", options: ["1000", "500", "none"] }] });
+  assert.deepEqual((holder as LeadHolder).outcome?.questions, [{ question: "Refund limit?", options: ["1000", "500", "none"] }]);
   assert.match(text(await h.ask_user({ questions: Array.from({ length: 9 }, (_, i) => `q${i}`) })), /at most 8/);
 });
 
@@ -95,7 +98,7 @@ setSenders({ desktop: { send: async (n: Notice) => { sent.push(n); return undefi
 saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT_SETTINGS.notifications, primary: "desktop", fallback: ["inbox"], quietHours: "off" } });
 const leadTask = (ref: string) => createTask({ projectId: "p-lt", source: "jira", sourceId: ref, sourceRef: ref, title: "Refunds", kind: "assigned", data: { feedback: ["earlier"] } });
 
-test("send_teams sends a short message for the ticket (title 💬 <ref>, at most 6 lines)", async () => {
+test("send_teams sends the message for the ticket as written (title 💬 <ref>, never cut)", async () => {
   const t = leadTask("LT-1");
   const { h } = mk(t.id, t.id);
   sent.length = 0;
@@ -106,10 +109,11 @@ test("send_teams sends a short message for the ticket (title 💬 <ref>, at most
   assert.equal(sent[0].taskRef, "LT-1");
   assert.equal(sent[0].kind, "info");
   assert.equal(leadTeamsSent(t.id), 1);
-  // a second message is not swallowed as a duplicate; a long one is cut to 6 lines + "…"
-  assert.equal(text(await h.send_teams({ text: Array.from({ length: 9 }, (_, i) => `line ${i + 1}`).join("\n") })), "sent");
+  // a second message is not swallowed as a duplicate; a long one goes out whole (23 Nov, §9 – the channel splits it)
+  const nine = Array.from({ length: 9 }, (_, i) => `line ${i + 1}`).join("\n");
+  assert.equal(text(await h.send_teams({ text: `${nine}\n\n\n\n` })), "sent");
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].body, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n…");
+  assert.equal(sent[1].body, nine);
   assert.ok(inbox(true).some((x) => x.task_id === t.id && x.title === "💬 LT-1"), "kept in the inbox record");
   assert.match(text(await h.send_teams({ text: "  " })), /Nothing was sent/);
   assert.equal(sent.length, 2);

@@ -13,7 +13,8 @@ export const LEAD_SERVER = "aiw_lead";
 
 export interface LeadOutcome {
   kind: "ask" | "plan" | "finish";
-  questions?: string[];
+  /** Each question with its options (the recommended one first); options may be empty. */
+  questions?: { question: string; options: string[] }[];
   summary?: string;
   plan?: string;
   criteria?: { criterion: string; evidence: string }[];
@@ -25,24 +26,27 @@ export interface LeadToolsOpts { taskId: string; itemId: string; holder: LeadHol
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish", "send_teams", "queue_change"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_read", "design_doc_update", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"] as const;
 
 export function leadToolNames(): string[] {
   return TOOL_NAMES.map((t) => `mcp__${LEAD_SERVER}__${t}`);
 }
 
-export const LEAD_TOOLS_RULE =
-  "Lead tools: ask_user (questions only the user can answer), request_plan_approval (your plan, before you build), " +
-  "report_progress (one short line now and then), design_doc_read / design_doc_update (the ticket's design document – keep it current), " +
-  "finish (when done: a summary, each acceptance criterion with its evidence, and any gaps). " +
-  "After ask_user or request_plan_approval END YOUR TURN IMMEDIATELY – no more tool calls, no more text; you will be resumed with the answer. " +
-  "After finish, end your turn too. Never ask questions or seek approval in plain text – use the tools. " +
-  "send_teams (a short message to the user in Teams, max 6 lines – e.g. to answer a message they sent you), " +
-  "queue_change (record a change the user asked for; it is applied in your next work turn). " +
-  "When a tool reply contains \"New message from the user\", answer it with send_teams (and record any requested change with queue_change), then carry on with your work.";
+export const LEAD_TOOLS_RULE = [
+  "# Your tools",
+  "- ask_user, request_plan_approval and finish END YOUR TURN: after calling one, stop – no more tool calls or text. You are resumed with the answer, the approval or the next job.",
+  "- Questions and approvals go through these tools only, never as plain text.",
+  "- goldfish_review before request_plan_approval (the plan is refused without it).",
+  "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify) and rough progress of the whole ticket.",
+  "- design_doc_read / design_doc_update keep the design document current; after a pause, read it before continuing.",
+  "- brain_note saves a durable project fact or lesson.",
+  "- save_code_note keeps what you (or the explorer) found in a repository – files, lines, how it works – so a later turn, a fix or a resume starts from it instead of re-reading the code.",
+  "- send_teams writes to the user in Teams: a bold first line, then short bullets, as long as the content needs. When a tool reply contains \"New message from the user\", answer it with send_teams, record any requested change with queue_change, then carry on.",
+].join("\n");
 
-/** Lines a Teams message from the lead may have (the rest is cut with "…"). */
-export const TEAMS_MAX_LINES = 6;
+/** The phases a lead reports (shown as the ticket's stage on the dashboard). */
+export const LEAD_PHASES = ["understand", "plan", "build", "review", "verify"] as const;
+export type LeadPhase = typeof LEAD_PHASES[number];
 
 /** Teams messages each lead task has sent through send_teams in this process (sessionRoute: did the chat turn reply?). */
 const teamsSent = new Map<string, number>();
@@ -68,10 +72,8 @@ export function takeLeadInbox(taskId: string): { text: string; at: string }[] {
   return inbox;
 }
 
-const shortForTeams = (text: string): string => {
-  const lines = text.trim().split(/\r?\n/);
-  return lines.length > TEAMS_MAX_LINES ? `${lines.slice(0, TEAMS_MAX_LINES).join("\n")}\n…` : lines.join("\n");
-};
+/** The lead's Teams text as written: trimmed, runs of blank lines collapsed – never cut (the channel splits long text). */
+export const tidyForTeams = (text: string): string => text.trim().replace(/\n{3,}/g, "\n\n");
 
 type Reply = { content: { type: "text"; text: string }[] };
 const reply = (text: string): Reply => ({ content: [{ type: "text", text }] });
@@ -88,14 +90,52 @@ function setOutcome(holder: LeadHolder, next: LeadOutcome): string {
   return ` (Note: a ${prev.kind} was already recorded in this turn and is kept; this ${next.kind} was not recorded.)`;
 }
 
+/** ask_user's questions: plain strings or { question, options } (options: at most 4, the recommended one first). */
+export function cleanQuestions(xs: unknown): { question: string; options: string[] }[] {
+  if (!Array.isArray(xs)) return [];
+  return xs.map((x: any) => {
+    if (typeof x === "string") return { question: x.trim(), options: [] };
+    const options = Array.isArray(x?.options) ? x.options.map((o: unknown) => String(o ?? "").trim()).filter(Boolean).slice(0, 4) : [];
+    return { question: String(x?.question ?? "").trim(), options };
+  }).filter((q) => q.question);
+}
+
 const cleanList = (xs: unknown): string[] => (Array.isArray(xs) ? xs.map((x) => String(x ?? "").trim()).filter(Boolean) : []);
+
+/** Goldfish rounds a ticket's plan may have: the review and one re-audit (EGM: "each stage allows a maximum of 1 re-audit"). */
+export const GOLDFISH_MAX_ROUNDS = 2;
+
+/**
+ * The plan gate (§3): request_plan_approval is refused until goldfish_review has run on the design document. Off only
+ * with AIW_NO_GOLDFISH_GATE=1 (tests of other behaviour). Returns the refusal text, or undefined when the plan may go.
+ */
+export function goldfishGate(taskId: string): string | undefined {
+  if (process.env.AIW_NO_GOLDFISH_GATE === "1") return undefined;
+  const t = getTask(taskId);
+  if (!t) return undefined;
+  if (t.data.goldfishReview?.rounds > 0) return undefined;
+  return "Not sent: run goldfish_review first. Fresh reviewers must read the design document (Approach, Files, Contract, Tests) before the plan goes to the user. Write the plan into the design document with design_doc_update, call goldfish_review, resolve what it finds, then call request_plan_approval again.";
+}
+
+/** Report of one goldfish round: what each fresh reviewer understood and asked, as markdown. */
+function goldfishReport(round: number, version: number, results: { check: string; understanding?: string; findings: { question: string; kind: string; section?: string; options: string[] }[] }[]): string {
+  const lines = [`# Goldfish review – round ${round} (design document v${version})`, ""];
+  for (const r of results) {
+    lines.push(`## ${r.check}`);
+    if (r.understanding) lines.push(`Understood: ${r.understanding}`, "");
+    if (!r.findings.length) lines.push("No questions – ready.", "");
+    for (const [i, f] of r.findings.entries()) lines.push(`${i + 1}. [${f.kind}${f.section ? ` · ${f.section}` : ""}] ${f.question}${f.options.length ? ` (options: ${f.options.join(" / ")})` : ""}`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
 
 /** The tool handlers (also used by the unit tests without the SDK). */
 export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) => Promise<Reply>> {
   const { taskId, itemId, holder } = o;
   const raw: Record<string, (args: any) => Promise<Reply>> = {
     async ask_user(args: any) {
-      const questions = cleanList(args?.questions);
+      const questions = cleanQuestions(args?.questions);
       if (!questions.length) return reply("ask_user needs at least one question. Nothing was recorded.");
       if (questions.length > 8) return reply("ask_user takes at most 8 questions – merge or drop some. Nothing was recorded.");
       const note = setOutcome(holder, { kind: "ask", questions });
@@ -106,6 +146,9 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const summary = String(args?.summary ?? "").trim();
       const plan = String(args?.plan ?? "").trim();
       if (!plan) return reply("request_plan_approval needs the plan. Nothing was recorded.");
+      // §3 (EGM): the plan goes to the user only after fresh eyes read the design document – enforced here, not in the prompt
+      const gate = goldfishGate(taskId);
+      if (gate) return reply(gate);
       let docNote = "";
       try { updateSection(itemId, PLAN_SECTION, plan, "plan sent for approval"); }
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }
@@ -113,11 +156,121 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       return reply("Plan sent for approval. End your turn now." + note + docNote);
     },
 
+    /**
+     * §3 – goldfish review (Google's elephant–goldfish model): FRESH reviewers with no history read only the design
+     * document and the files it names. Readiness (can I build this first time? – it restates the work, so it is also the
+     * comprehension test) for every ticket; critic too for L and two-repository tickets. At most GOLDFISH_MAX_ROUNDS.
+     */
+    async goldfish_review() {
+      const t = getTask(taskId);
+      if (!t) return reply("No ticket.");
+      const prev = t.data.goldfishReview ?? { rounds: 0 };
+      if (prev.rounds >= GOLDFISH_MAX_ROUNDS) {
+        return reply(`Round limit reached (${GOLDFISH_MAX_ROUNDS}). Do not run it again: put what is still open under "Open questions" in the design document as accepted trade-offs (one line each, with why), and send the plan.`);
+      }
+      const doc = readDoc(itemId);
+      if (!doc || !doc.sections.Approach?.trim()) return reply("The design document has no plan yet. Write Approach, Files to change and why, Tests (and Contract for two repositories) with design_doc_update first.");
+      const G = await import("../../knowledge/goldfish.js");
+      const { getRunner } = await import("../runner.js");
+      const { partsOf, addUsage } = await import("../../engine/tasks.js");
+      const roots = partsOf(t.id).filter((p) => p.worktree).map((p) => ({ id: p.project_id, path: p.worktree! }));
+      const profile = G.goldfishProfile(t);
+      const checks = profile.checks.length ? profile.checks : (["readiness"] as const);
+      const call = G.runnerCall(getRunner());
+      const results: { check: string; understanding?: string; findings: ReturnType<typeof G.significantQuestions> }[] = [];
+      for (const c of checks) {
+        const r = await call(G.agentFor(c), G.goldfishPrompt(itemId, c, roots));
+        try { addUsage(t.id, (r.tokensIn ?? 0) + (r.tokensOut ?? 0), r.costUsd ?? 0); } catch { /* usage is best effort */ }
+        if (!r.ok) return reply(`The ${c} reviewer could not run (${errMsg(r.error)}). Try goldfish_review once more; if it fails again, say so in the plan.`);
+        results.push({ check: c, understanding: typeof r.data?.understanding === "string" ? r.data.understanding : undefined, findings: G.significantQuestions(c, r.data) });
+      }
+      const round = prev.rounds + 1;
+      const report = goldfishReport(round, doc.version, results);
+      let file = "";
+      try {
+        const fs = await import("node:fs"); const path = await import("node:path");
+        file = path.join(path.dirname(doc.path), `goldfish-round-${round}.md`);
+        fs.writeFileSync(file, report);
+      } catch { /* the report is also in the reply */ }
+      const open = results.reduce((n, r) => n + r.findings.length, 0);
+      mergeData(t.id, { goldfishReview: { rounds: round, at: new Date().toISOString(), docVersion: doc.version, open, report: file || undefined } });
+      try { recordActivity(taskId, "goldfish", "claude_lead", open ? `Fresh-eyes review: ${open} point${open === 1 ? "" : "s"} to resolve` : "Fresh-eyes review: ready"); } catch { /* best effort */ }
+      const how = open
+        ? `Resolve each point: a FACT the code or ticket answers → fix the design document (design_doc_update); a PRODUCT decision only the user can make → put it in ONE ask_user batch with options (recommended first); a point you disagree with → write why under "Open questions". ${round < GOLDFISH_MAX_ROUNDS ? "Then you may call goldfish_review once more to re-check, or send the plan." : "This was the last round – send the plan with what is left as accepted trade-offs."}`
+        : "The document is ready – send the plan with request_plan_approval.";
+      return reply(`${report}\n${how}`);
+    },
+
+    /**
+     * §4 – write back to the Brain: a durable fact about the project (architecture, standards, decisions, glossary,
+     * overview) or a lesson. Saved as UNVERIFIED for the team to confirm; never ticket-only details, never secrets.
+     */
+    async brain_note(args: any) {
+      const kind = String(args?.kind ?? "").trim();
+      const text = String(args?.text ?? "").trim().replace(/\s+/g, " ");
+      const repo = String(args?.repository ?? "").trim();
+      if (!text) return reply("brain_note needs the text.");
+      if (text.length > 400) return reply("Keep a note to one or two sentences (at most 400 characters).");
+      if (/(sk-|ghp_|github_pat_|xox[bp]-|AKIA)[A-Za-z0-9_-]{8,}|password\s*[:=]/i.test(text)) return reply("Not saved: the note looks like it contains a secret.");
+      const t = getTask(taskId);
+      if (!t) return reply("No ticket.");
+      const { partsOf } = await import("../../engine/tasks.js");
+      const repos = [...new Set([t.project_id, ...partsOf(t.id).map((p) => p.project_id)])];
+      const target = repo && repos.includes(repo) ? repo : repos.length === 1 ? repos[0] : "";
+      if (!target) return reply(`Say which repository it is about: ${repos.join(" or ")}.`);
+      const source = t.source_ref ?? t.id;
+      try {
+        if (kind === "lesson") {
+          const { recordLesson } = await import("../../brain/lessons.js");
+          recordLesson(target, { kind: "review", text, source });
+        } else {
+          const files = ["overview", "architecture", "standards", "decisions", "glossary"];
+          if (!files.includes(kind)) return reply(`kind must be one of: ${files.join(", ")}, lesson.`);
+          const { addFact } = await import("../../brain/handbook.js");
+          const { getProject } = await import("../../core/config.js");
+          addFact(getProject(target)?.local?.path ?? target, kind as any, text, source, "unverified");
+        }
+      } catch (e) { return reply(`Not saved: ${errMsg(e)}`); }
+      mergeData(t.id, { brainNotes: [...(t.data.brainNotes ?? []), { kind, repo: target, text, at: new Date().toISOString() }] });
+      return reply(`Saved to the ${target} Brain as an unverified ${kind} (the team confirms it).`);
+    },
+
+    /** §4 – the ticket's code note per repository (knowledge/codeNote.ts): later turns get it back with what changed since. */
+    async save_code_note(args: any) {
+      const text = String(args?.text ?? "").trim();
+      const repo = String(args?.repository ?? "").trim();
+      const files = cleanList(args?.files).slice(0, 60);
+      if (!text) return reply("save_code_note needs the text.");
+      const t = getTask(taskId);
+      if (!t) return reply("No ticket.");
+      const { partsOf } = await import("../../engine/tasks.js");
+      const parts = partsOf(t.id);
+      const part = parts.find((p) => p.project_id === repo) ?? (parts.length === 1 ? parts[0] : undefined);
+      if (!part?.worktree) return reply(`Say which repository: ${parts.map((p) => p.project_id).join(" or ")}.`);
+      try {
+        const { writeCodeNote } = await import("../../knowledge/codeNote.js");
+        writeCodeNote(t.id, part.project_id, part.worktree, text.slice(0, 12_000), files);
+      } catch (e) { return reply(`Not saved: ${errMsg(e)}`); }
+      return reply(`Code note for ${part.project_id} saved (${files.length} file${files.length === 1 ? "" : "s"} tracked for changes).`);
+    },
+
     async report_progress(args: any) {
       const text = String(args?.text ?? "").trim();
       if (!text) return reply("ok");
-      const pct = typeof args?.pct === "number" && Number.isFinite(args.pct) ? args.pct : undefined;
+      const pct = typeof args?.pct === "number" && Number.isFinite(args.pct) ? Math.max(0, Math.min(100, Math.round(args.pct))) : undefined;
+      const phase = LEAD_PHASES.includes(args?.phase) ? args.phase as LeadPhase : undefined;
       try { recordActivity(taskId, o.agentLabel ?? "lead", "claude_lead", text, pct); } catch { /* the live line is best effort */ }
+      // the dashboard shows the phase and progress at once, not only when the turn ends (L2 / L18)
+      if (phase || pct !== undefined) {
+        try {
+          const t = getTask(taskId);
+          if (t) {
+            mergeData(t.id, { lead: { ...(t.data.lead ?? {}), ...(phase ? { livePhase: phase } : {}), ...(pct !== undefined ? { livePct: pct } : {}), liveAt: new Date().toISOString() } });
+            const { publish } = await import("../../live/bus.js");
+            publish("item", { taskId: t.id, ref: t.source_ref, phase, pct });
+          }
+        } catch { /* progress is best effort */ }
+      }
       return reply("ok");
     },
 
@@ -160,7 +313,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         const { notify } = await import("../../notify/router.js");
         const n = leadTeamsSent(taskId) + 1;
         // urgent: a direct reply is sent at once – never held for quiet hours or merged with routine updates
-        await notify({ kind: "info", taskId: t?.id ?? taskId, taskRef: ref, title: `💬 ${ref}`, body: shortForTeams(text), urgent: true, dedupeKey: `lead-chat:${Date.now()}:${n}` });
+        await notify({ kind: "info", taskId: t?.id ?? taskId, taskRef: ref, title: `💬 ${ref}`, body: tidyForTeams(text), urgent: true, dedupeKey: `lead-chat:${Date.now()}:${n}` });
         teamsSent.set(taskId, n);
         return reply("sent");
       } catch (e) {
@@ -199,12 +352,22 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
   return createSdkMcpServer({
     name: LEAD_SERVER, version: "1.0.0",
     tools: [
-      tool("ask_user", "Ask the user questions only they can answer (1-8). Then END YOUR TURN; you are resumed with the answers.",
-        { questions: z.array(z.string()).min(1).max(8).describe("The questions, each one short and self-contained") }, h.ask_user),
+      tool("ask_user", "Ask the user questions only they can answer (1-8), all at once. Then END YOUR TURN; you are resumed with the answers.",
+        { questions: z.array(z.object({
+            question: z.string().describe("One short, self-contained question"),
+            options: z.array(z.string()).max(4).optional().describe("2-4 answers to choose from, your recommended one FIRST"),
+          })).min(1).max(8) }, h.ask_user),
       tool("request_plan_approval", "Send your plan for the user's approval (it is also written into the design document). Then END YOUR TURN.",
         { summary: z.string().describe("Two or three sentences: what you will change and why"), plan: z.string().describe("The plan: ordered steps, files, tests, risks") }, h.request_plan_approval),
-      tool("report_progress", "Report what you are doing now in one short line (shown live on the dashboard).",
-        { text: z.string().describe("One short line"), pct: z.number().min(0).max(100).optional().describe("Rough progress 0-100") }, h.report_progress),
+      tool("report_progress", "Report what you are doing now in one short line, with the phase you are in (shown live on the dashboard).",
+        { text: z.string().describe("One short line"), phase: z.enum(LEAD_PHASES).optional().describe("understand, plan, build, review or verify"),
+          pct: z.number().min(0).max(100).optional().describe("Rough progress of the whole ticket, 0-100") }, h.report_progress),
+      tool("goldfish_review", "Fresh reviewers with no history read ONLY the design document and the files it names, and report what is unclear or wrong. Required before request_plan_approval; at most 2 rounds.",
+        {}, h.goldfish_review),
+      tool("brain_note", "Save one durable project fact or lesson to the repository's Brain (unverified until the team confirms). Not for ticket-only details.",
+        { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lesson"]), text: z.string().describe("One or two sentences"), repository: z.string().optional().describe("The repository it is about (needed when the ticket has several)") }, h.brain_note),
+      tool("save_code_note", "Save what is known about the relevant code of one repository (files, lines, how it works). Later turns and fixes start from it; files that change are flagged.",
+        { repository: z.string().describe("The repository id"), text: z.string().describe("The findings, with file:line"), files: z.array(z.string()).describe("The relevant files (repository-relative)") }, h.save_code_note),
       tool("design_doc_read", "Read the ticket's design document.", {}, h.design_doc_read, { annotations: { readOnlyHint: true } }),
       tool("design_doc_update", `Replace one section of the design document. Sections: ${SECTIONS.join(", ")}.`,
         { section: z.string().describe("Section name"), text: z.string().describe("The new section text"), reason: z.string().optional().describe("Why it changed") }, h.design_doc_update),
@@ -214,7 +377,7 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
           criteria: z.array(z.object({ criterion: z.string(), evidence: z.string() })).describe("Each acceptance criterion and the evidence it is met (test, file:line, output)"),
           gaps: z.array(z.string()).optional().describe("What is not done or not proven"),
         }, h.finish),
-      tool("send_teams", `Send a short message to the user in Teams about this ticket (plain words, at most ${TEAMS_MAX_LINES} lines).`,
+      tool("send_teams", "Send a message to the user in Teams about this ticket. Plain words, a bold first line, then short bullets; as long as the content needs.",
         { text: z.string().describe("The message") }, h.send_teams),
       tool("queue_change", "Record a change the user asked for; it is applied in your next work turn.",
         { text: z.string().describe("The requested change, self-contained") }, h.queue_change),

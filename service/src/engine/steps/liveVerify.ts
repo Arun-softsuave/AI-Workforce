@@ -53,7 +53,7 @@ const MAX_MEMORY_WAITS = 6;
 export interface NetEntry { method: string; url: string; status: number }
 export interface LiveCheck { criterion: string; path: string; ok: boolean; detail: string; net: NetEntry[]; readBack?: { path: string; ok: boolean; detail: string } }
 export interface LivePairing { frontendSha: string; backendProject?: string; backendSha?: string; how: "part" | "related" | "ticket_pr" | "base" }
-export interface LiveVerify { ran: boolean; ok: boolean; skipped?: string; cause?: string; pairing?: LivePairing; checks: LiveCheck[]; at: string }
+export interface LiveVerify { ran: boolean; ok: boolean; skipped?: string; cause?: string; pairing?: LivePairing; checks: LiveCheck[]; at: string; /** 2.2 (D5, bug #6): the database and backend port the run used */ db?: string; ports?: { backend?: number } }
 
 /** The checks as `live` evidence for the criteria (F2): one per criterion, ok only when the check passed. */
 export function liveEvidence(lv: LiveVerify | undefined): { criterion: string; evidence: Evidence }[] {
@@ -461,6 +461,8 @@ export async function liveVerifyStep(ctx: StepCtx, deps: LiveVerifyDeps = defaul
       if (ok) rememberPass(key);
     }
   } finally { await live.stop(); }
+  // 2.2 (D5, bug #6): which database and backend port this run used – shown in the self-review and the report
+  if (live.db || live.backendPort) { lv = { ...lv, db: live.db, ports: { backend: live.backendPort } }; ctx.save({ liveVerify: lv }); }
   return after(ctx, t, lead, fe, lv, false);
 }
 

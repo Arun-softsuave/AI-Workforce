@@ -23,7 +23,7 @@ export function awsCli(): string | undefined {
     ? ["C:\\Program Files\\Amazon\\AWSCLIV2\\aws.exe", "C:\\Program Files (x86)\\Amazon\\AWSCLIV2\\aws.exe"]
     : ["/usr/local/bin/aws", "/usr/bin/aws", "/opt/homebrew/bin/aws"];
   try {
-    execFileSync(process.platform === "win32" ? "where" : "which", ["aws"], { stdio: "ignore" });
+    execFileSync(process.platform === "win32" ? "where" : "which", ["aws"], { stdio: "ignore", windowsHide: true });
     return "aws";
   } catch { /* not on PATH */ }
   return candidates.find((c) => fs.existsSync(c));
@@ -57,7 +57,7 @@ export function ssoProblem(): { profile: string; reason: string } | undefined {
  * The profile's temporary keys (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN), or undefined when the
  * CLI is missing or the SSO sign-in has expired (then ssoProblem() explains it). Cached for 5 minutes.
  */
-export function ssoKeys(profile: string, run: (cli: string, args: string[]) => string = (cli, args) => execFileSync(cli, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 })): Record<string, string> | undefined {
+export function ssoKeys(profile: string, run: (cli: string, args: string[]) => string = (cli, args) => execFileSync(cli, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, windowsHide: true })): Record<string, string> | undefined {
   if (cache && cache.profile === profile && Date.now() - cache.at < CACHE_MS && (!cache.expires || Date.parse(cache.expires) - Date.now() > 10 * 60_000)) return cache.keys;
   const cli = awsCli();
   if (!cli) { problem = { profile, reason: "the AWS CLI is not installed (winget install -e --id Amazon.AWSCLI)", at: Date.now() }; return undefined; }

@@ -1144,12 +1144,20 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     const sig = failureSignature(failure);
     const escalate = sameInARow(history, sig.sig) >= 1;
     const before = G.headSha(wt);
-    const r = await ctx.agent("implementer", [
+    const fixRule = "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.";
+    // §1 (2.1): a Claude-led ticket's own session fixes it – it already knows this code; a fresh agent only otherwise
+    const viaSession = await sessionFix(ctx, wt, [
+      `## ${when} in ${ctx.project.id} (folder ${wt}): this must pass before the PR – fix it (round ${round + 1} of ${rounds})`,
+      untrusted("check-output", truncate(failure, 6000)),
+      historyBlock(history, 4000),
+      fixRule,
+    ].filter(Boolean).join("\n\n"));
+    const r = viaSession ?? await ctx.agent("implementer", [
       ticketBlock(ctx.task),
       `## ${when}: this must pass before the PR – fix it (round ${round + 1} of ${rounds})`,
       untrusted("check-output", truncate(failure, 6000)),
       historyBlock(history, 4000),
-      "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.",
+      fixRule,
       `## Plan\n${json(ctx.task.data.plan ?? {})}`,
     ].filter(Boolean).join("\n\n"), { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCmd, extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true,
       ...(escalate ? { tier: "large" as const, effort: "high" as Effort } : {}) });
@@ -1166,13 +1174,28 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
  */
 export async function fixFindings(ctx: StepCtx, wt: string, heading: string, findings: string[], commitSummary: string): Promise<{ changed: boolean; green: boolean; failure?: string }> {
   const before = G.headSha(wt);
-  await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## ${heading} (keep the change minimal)\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
+  const viaSession = await sessionFix(ctx, wt, `## ${heading} in ${ctx.project.id} (folder ${wt}) – keep the change minimal\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}`);
+  if (!viaSession) await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## ${heading} (keep the change minimal)\n${untrusted("findings", findings.map((x) => `- ${x}`).join("\n"))}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
     { cwd: wt, allow: implementerAllow(isSafeTestsOnly(ctx) ? undefined : testCommandOf(ctx), extraAgentCommands(ctx.project)), maxTurns: FIX_TURNS, softMaxTurns: true });
   if (G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim()) commitWithConvention(ctx, wt, commitSummary);
   const changed = G.headSha(wt) !== before;
   if (!changed) return { changed, green: true };
   const g = await greenOrFix(ctx, wt, `After the ${commitSummary}`);
   return g.ok || g.needsPerson ? { changed, green: true } : { changed, green: false, failure: failureSummary(g.failure) };
+}
+
+/**
+ * §1 (2.1): hand a fix to the ticket's own Claude session when the ticket is Claude-led and `wt` is one of its
+ * workspaces. Returns an agent-like result when the session did it, undefined when the caller's agent should.
+ */
+async function sessionFix(ctx: StepCtx, wt: string | undefined, brief: string): Promise<{ ok: true; data: { summary: string }; outOfTurns?: false } | undefined> {
+  try {
+    const { fixWithSession } = await import("./steps/claudeLead.js");
+    const r = await fixWithSession(ctx.task.id, wt || undefined, brief);
+    if (!r.handled) return undefined;
+    if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");     // its tokens are added to the ticket by the turn
+    return { ok: true, data: { summary: r.summary ?? "" } };
+  } catch { return undefined; }
 }
 
 /** `git diff --stat` of what changed since a commit (short), or "" when nothing / unknown. */
@@ -2276,6 +2299,10 @@ export const STEPS: Record<string, StepFn> = {
     // 1.3 F5: what the self-review found did not run (the tests-not-run line above already says that part)
     { const nt: string[] = (ctx.task.data.selfReview?.notTested ?? []).filter((x: string) => !(ctx.task.data.testsUnavailable && /could not run on this computer/.test(x)));
       if (nt.length) warnings.push(`Not tested: ${nt.join("; ")}`); }
+    // 2.2 (B1): what the final checks PROVED – the PR checklist is ticked from this (the Claude path has no earlier record)
+    ctx.save({ finalChecks: { passed: true, checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
+      preexisting: g.preexisting ?? [], notRun: g.notRun ?? [], at: new Date().toISOString() },
+      scans: { ...(getTask(ctx.task.id)?.data.scans ?? {}), secrets: "clean", attribution: "clean" } });
     ctx.save({ diffStat: g.rounds ? G.diffStat(wt, ctx.task.data.baseSha) : stat, changedFiles: g.rounds ? G.changedFiles(wt, ctx.task.data.baseSha) : files, prepublishWarnings: warnings });
     return { status: "ok", note: warnings.join("; ") || "clean" };
   },
@@ -2293,7 +2320,7 @@ export const STEPS: Record<string, StepFn> = {
     const d = ctx.task.data;
     const template = prTemplateText(ctx.project);
     const r = await ctx.agent("reporter", [
-      template ? `## The team's PR template – the body MUST follow it: keep every heading and checkbox, fill each section, tick only boxes that are true\n${template}` : "",
+      template ? `## The team's PR template – the body MUST follow it: keep every heading and checkbox, fill each section. Leave EVERY checkbox as "- [ ]" – the system ticks them from the recorded proof\n${template}` : "",
       ticketBlock(ctx.task), `## Plan\n${json(d.plan ?? {})}`, `## Implementation\n${json(d.implementation ?? {})}`,
       `## Tests\n${json(d.tests ?? {})}`, `## Reviews\n${json(d.reviews ?? {})}`, `## Changed files\n${(d.changedFiles ?? []).join("\n")}`,
       reportDiff(ctx),
@@ -2324,7 +2351,28 @@ export const STEPS: Record<string, StepFn> = {
     const title = stripAttribution(`${key ? `${key}: ` : ""}${bare}`).slice(0, 120);
     // 1.3 F5: the ticket's self-review lines (a part's PR gets its lead's when the PRs are raised – publish_parts)
     const withReview = (b: string) => (ctx.task.kind === "part" || ctx.task.data.leadId ? b : selfReviewAppendix(b, ctx.task));
-    const body = stripAttribution(withReview(`${r.data.body}\n${appendix}`));
+    let body = stripAttribution(withReview(`${r.data.body}\n${appendix}`));
+    // 2.2 (B): the template's checkboxes are ticked by code from the proof – never by the model's guess
+    try {
+      const PC = await import("./prChecklist.js");
+      const lines = PC.checklistLines(body);
+      if (lines.length) {
+        const lead = ctx.task.data.leadId ? getTask(ctx.task.data.leadId) : undefined;
+        const ask = ctx.settings.models.provider === "mock" ? undefined : async (unknown: string[], keys: string[]) => {
+          const { getRunner } = await import("../agents/runner.js");
+          const res = await getRunner().run({
+            agent: "checklist-mapper", tier: "small", effort: "low", maxTurns: 1, tools: [],
+            system: "You map PR checklist lines to the evidence key that proves each line. Use ONLY the given keys; \"none\" when no automated step can prove the line. Never invent keys.",
+            prompt: `Evidence keys: ${keys.join(", ")}\n\nLines:\n${unknown.map((l) => `- ${l}`).join("\n")}`,
+            schema: { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { line: { type: "string" }, key: { type: "string" } }, required: ["line", "key"] } } }, required: ["items"] },
+          } as any);
+          try { (await import("./tasks.js")).addUsage(ctx.task.id, (res.tokensIn ?? 0) + (res.tokensOut ?? 0), res.costUsd ?? 0); } catch { /* usage is best effort */ }
+          return Object.fromEntries(((res.data?.items ?? []) as any[]).map((x) => [String(x.line).replace(/^-\s*/, ""), String(x.key)]));
+        };
+        const map = await PC.mapChecklist(ctx.project.id, lines, ask);
+        body = PC.fillChecklist(body, map, PC.evidenceFor(getTask(ctx.task.id) ?? ctx.task, lead)).body;
+      }
+    } catch (e: any) { logger.warn("PR checklist could not be filled – boxes left as written", { error: e.message }); }
     const file = path.join(reportsDir(ctx.project.id), `${ctx.task.source_ref ?? ctx.task.id}.md`);
     fs.writeFileSync(file, `# ${title}\n\n${body}\n`);
     ctx.save({ report: { title, body, file } });
@@ -2450,6 +2498,7 @@ export const STEPS: Record<string, StepFn> = {
     const stackedOn = await stackBaseOf(ctx.task);
     if (attributionHits(`${report.title}\n${report.body}`).length) return { status: "fail", reason: "Hard rule: PR text still mentions Claude/AI – fix the report and refresh" };
     report.body = withScreenshots(getTask(ctx.task.id) ?? ctx.task, ctx.project, report.body, gh.gitAuthHeader());     // own branch pr-screenshots/<ticket>; fresh data
+    { const { refillChecklist } = await import("./prChecklist.js"); report.body = refillChecklist(report.body, ctx.project.id, getTask(ctx.task.id) ?? ctx.task); }   // 2.2 (B): boxes from the fresh evidence
     const existing = await gh.findOpenPr(repo, ctx.task.branch!);
     const pr = existing
       ? await gh.updatePr(repo, existing.number, { title: report.title, body: report.body })
@@ -2459,7 +2508,7 @@ export const STEPS: Record<string, StepFn> = {
     const asked = existing ? [] : await requestPrReviewers(ctx.project, repo, pr.number, G.changedFiles(wt, ctx.task.data.baseSha));
     const watching = afterPrRaised(ctx.project, repo, pr.number, G.headSha(wt));
     const draft = !!ctx.settings.pr?.draft;
-    await notify({ kind: "pr_created", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined,
+    await announcePr(ctx, { kind: "pr_created", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined,
       title: `🚀 ${ctx.task.source_ref ?? ""} PR #${pr.number} ${existing ? "updated" : draft ? "raised (draft)" : "raised"}`,
       body: `${report.title ?? ""}\n\n- **Repository:** ${repo}\n- **Branch:** ${ctx.task.branch}${asked.length ? `\n- **Review requested from:** ${asked.join(", ")}` : ""}\n\n${draft ? "It is a draft – " : ""}Nothing is merged.${watching ? " I'm watching CI – if a check fails I'll fix it and tell you." : ""} I'll tell you here when someone comments or reviews it.\n\n💰 ${costText(ctx.task).replace("so far", "in total")}`, url: pr.url });
     if (ctx.settings.notifications.jiraComments && ctx.task.source === "jira" && jiraKey(ctx.task)) {
@@ -2676,6 +2725,18 @@ export const STEPS: Record<string, StepFn> = {
       ctx.save({ integration: { ...integ, pass: false, rounds } });
       return { status: "ok", note: `${blocking.length} integration issues remain – shown at the PR approval` };
     }
+    // §1 (2.1): a Claude-led ticket – its own session fixes every repository's problems (it wrote that code); then each
+    // repository's final checks run again and this check follows. Without a session, the parts are reworked as before.
+    if (ctx.task.playbook === "dev-claude") {
+      const lines = blocking.map((x: any) => `- [${x.repo || "both"}] ${x.description}${x.fix ? ` → fix: ${x.fix}` : ""}`);
+      if (failingTests.length) lines.push(...failingTests.map((p) => `- [${p.project_id}] the tests are failing – make them pass`));
+      const viaSession = await sessionFix(ctx, "", `## The integration check of ${ids.join(" and ")} found problems (round ${rounds + 1})\nFix each one on the side it names, keep the contract identical on both sides, run the tests of every repository you change, commit, then finish.\n${untrusted("integration", lines.join("\n"))}`).catch(() => undefined);
+      if (viaSession) {
+        for (const p of parts) reworkPart(p, "Re-check after the session fixed the integration problems", "prepublish");
+        ctx.save({ integrationRounds: rounds + 1, integration: { ...integ, pass: false, rounds: rounds + 1, fixedBy: "session" } });
+        return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${lines.length} integration point(s) – final checks again (round ${rounds + 1})` };
+      }
+    }
     let sent = 0;
     for (const p of parts) {
       const mine = blocking.filter((x: any) => x.repo === p.project_id || !ids.includes(x.repo));
@@ -2748,6 +2809,7 @@ export const STEPS: Record<string, StepFn> = {
       const report = { title: stripAttribution(raw.title ?? ""), body: stripAttribution(raw.body ?? "") };
       if (attributionHits(`${report.title}\n${report.body}`).length) return { status: "fail", reason: `Hard rule: the ${part.project_id} PR text still mentions Claude/AI` };
       report.body = withScreenshots(getTask(part.id) ?? part, project, report.body, gh.gitAuthHeader());   // fresh: the screenshots were just taken
+      { const { refillChecklist } = await import("./prChecklist.js"); report.body = refillChecklist(report.body, project.id, getTask(part.id) ?? part, getTask(ctx.task.id) ?? ctx.task); }   // 2.2 (B)
       report.body = stripAttribution(selfReviewAppendix(report.body, getTask(ctx.task.id) ?? ctx.task));   // 1.3 F5: the ticket's self-review
       const existingPr = await gh.findOpenPr(repo, part.branch!);
       const pr = existingPr
@@ -2773,7 +2835,7 @@ export const STEPS: Record<string, StepFn> = {
       markInboxRead(part.id);
     }
     const ref = ctx.task.source_ref ?? ctx.task.id;
-    await notify({ kind: "pr_created", taskId: ctx.task.id, taskRef: ref,
+    await announcePr(ctx, { kind: "pr_created", taskId: ctx.task.id, taskRef: ref,
       title: `🚀 ${ref}: ${prs.length === 1 ? `PR #${prs[0].number} ${prs[0].existing ? "updated" : ctx.settings.pr?.draft ? "raised (draft)" : "raised"}` : `${prs.length} PRs raised${ctx.settings.pr?.draft ? " (draft)" : ""}`}`,
       body: `${prs.map((p) => `- **${p.repo}** – PR #${p.number}: ${p.url}`).join("\n")}\n\n${prs.length > 1 ? "The PRs link to each other – merge them together. " : ""}${ctx.settings.pr?.draft ? "Drafts – " : ""}Nothing is merged.${ctx.settings.pr?.autoFixCi !== false ? " I'm watching CI – if a check fails I'll fix it and tell you." : ""} I'll tell you here when someone comments or reviews them.\n\n💰 ${costText(ctx.task).replace("so far", "in total")}`,
       url: prs[0]?.url });
@@ -2929,15 +2991,42 @@ export const STEPS: Record<string, StepFn> = {
 import { REVIEW_STEPS } from "./prReview.js";
 Object.assign(STEPS, REVIEW_STEPS);
 
-/** After the PR is raised: the ticket's report as a PDF (what was asked, decided and done, diagrams), sent to Teams. */
+/**
+ * 23 Nov (§6): the "PR raised" message waits for the ticket's report – you get the PDF first, then the PR message
+ * (which points to it). Only when this playbook still has its ticket_report step ahead and reports are on; otherwise
+ * it goes at once.
+ */
+async function announcePr(ctx: StepCtx, notice: Parameters<typeof notify>[0]): Promise<void> {
+  let later = false;
+  try {
+    if ((ctx.settings.workflow as any).ticketReport !== false) {
+      const names = getPlaybook(ctx.task.playbook ?? "").steps.map((x) => x.name);
+      later = names.indexOf("ticket_report") > ctx.task.step_index;
+    }
+  } catch { later = false; }
+  if (later) { ctx.save({ prNotice: notice }); return; }
+  await notify(notice);
+}
+
+/** The held "PR raised" message, sent after the report (with a pointer to it). Never throws. */
+async function sendHeldPrNotice(ctx: StepCtx, reportUrl?: string): Promise<void> {
+  const held = getTask(ctx.task.id)?.data.prNotice;
+  if (!held) return;
+  ctx.save({ prNotice: null });
+  try { await notify({ ...held, body: `${held.body}${reportUrl ? `\n\n📄 The ticket report (PDF) is just above: ${reportUrl}` : ""}` }); } catch { /* the PR itself is raised */ }
+}
+
+/** After the PR is raised: the ticket's report as a PDF (what was asked, decided, designed and done, with screenshots), sent to Teams – then the PR message. */
 STEPS.ticket_report = async (ctx) => {
-  if ((ctx.settings.workflow as any).ticketReport === false) return { status: "ok", note: "turned off in settings" };
+  if ((ctx.settings.workflow as any).ticketReport === false) { await sendHeldPrNotice(ctx); return { status: "ok", note: "turned off in settings" }; }
   try {
     const { deliverTicketReport } = await import("../report/ticketReport.js");
     const r = await deliverTicketReport(ctx, `report:${ctx.task.run_no}`);
+    await sendHeldPrNotice(ctx, getTask(ctx.task.id)?.data.ticketReport?.url);
     return { status: "ok", note: r.file };
   } catch (e: any) {
     ctx.save({ ticketReport: { error: e.message, at: new Date().toISOString() } });
+    await sendHeldPrNotice(ctx);
     return { status: "ok", note: `report not created: ${e.message}` };     // never stops the ticket
   }
 };
