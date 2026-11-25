@@ -74,6 +74,11 @@ export interface Settings {
     ticketReport?: boolean;
     /** "claude": new development tickets are led by one Claude session (playbooks/dev-claude.yaml); default "pipeline". */
     orchestrator?: "pipeline" | "claude";
+    /**
+     * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
+     * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
+     */
+    leadSessions?: "per-phase" | "single";
   };
   service: { port: number };
   /** How pull requests are raised and looked after (set at onboarding: `aiw prefs`). */

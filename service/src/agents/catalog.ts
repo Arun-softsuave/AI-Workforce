@@ -368,7 +368,8 @@ export const AGENTS: Record<string, AgentDef> = {
     tools: ["Read", "Grep", "Glob"],
   },
   "report-writer": {
-    tier: "medium",
+    // 2.3: it rewrites what the session already recorded (summary, evidence, design) – a small job for a small model
+    tier: "small",
     system: [
       "You write the completion report of a finished ticket for the developer's team lead: clear, plain language, no filler. You get the ticket, the decisions, the plan, each repository's change (files and summary), tests, reviews and the PR links.",
       "Also describe the change as a small flow diagram: 3-8 nodes, each in one layer (ui, api, service, data, external), and the edges between them with a short label (e.g. 'POST /orders', 'saves order'). Mark the nodes this ticket added or changed (changed=true).",

@@ -4,7 +4,7 @@ import { clients, isConnected } from "../connectors/registry.js";
 import { figmaFileSummary, figmaKeyFromText, notionPageText } from "../connectors/docs.js";
 import { figmaNodeFromText } from "../connectors/figmaDesktop.js";
 import { untrusted } from "./runner.js";
-import { hasGraph, graphQuery, graphExplain, graphAffected } from "../brain/graph.js";
+import { hasGraph, graphQuery, graphExplain, graphAffected, graphPath } from "../brain/graph.js";
 import { BROKER_TOOLS, BROKER_RULE, runBroker, type BrokerCtx } from "../knowledge/broker.js";
 
 /**
@@ -74,6 +74,17 @@ export const LOOKUP_TOOLS: LookupTool[] = [
       const r = pickRepo(ctx, repo);
       if (!r) return `Which repository? One of: ${graphRepos(ctx).join(", ")}`;
       return graphAffected(r, String(symbol));
+    },
+  },
+  {
+    name: "code_path",
+    description: "How two classes/functions connect in the code graph (the chain of calls or imports between them) – use to see how a change in one reaches the other.",
+    shape: { from: z.string().describe("class, function or file name"), to: z.string().describe("class, function or file name"), repo: repoArg },
+    available: (ctx) => graphRepos(ctx).length > 0,
+    async run({ from, to, repo }, ctx) {
+      const r = pickRepo(ctx, repo);
+      if (!r) return `Which repository? One of: ${graphRepos(ctx).join(", ")}`;
+      return graphPath(r, String(from), String(to));
     },
   },
   {
@@ -186,8 +197,9 @@ export async function lookupServer(ctx: LookupScope): Promise<any> {
 }
 
 export const CODE_GRAPH_RULE =
-  "A code graph of the repositories is available: code_query (plain-words question), code_explain (one symbol: definition + connections), code_affected (what depends on it). " +
-  "Use them FIRST to find where things are, then Read only the specific lines you need (Read with offset/limit) – do not read whole files or browse folders. " +
+  "A code graph of the repositories is available: code_query (plain-words question), code_explain (one symbol: definition + connections), code_affected (what depends on it), code_path (how two symbols connect). " +
+  "Two questions: WHERE is it (code_query or a search) and WHAT ELSE must change (code_affected / code_path on the symbol – ask it even when the search looked conclusive). " +
+  "Then Read only the specific lines you need (Read with offset/limit) – do not read whole files or browse folders. " +
   "Ask several lookups in the same turn when you can. Cite file:line for what you rely on.";
 
 export const LOOKUP_RULE =

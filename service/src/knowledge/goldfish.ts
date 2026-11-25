@@ -43,7 +43,7 @@ const SCOPE_LEVELS = new Set(["batch", "epic", "sprint"]);
 
 /**
  * W5a size table:
- *  S → none; M → readiness (2 rounds); L / two-repo → readiness + critic (2 each);
+ *  S → readiness (1 round); M → readiness (2 rounds); L / two-repo → readiness + critic (2 each);
  *  batch / epic / sprint → readiness + critic on the scope document (each child then follows its own row).
  */
 export function goldfishProfile(item: { size?: string | null; kind?: string | null; playbook?: string | null; level?: string | null; data?: Record<string, any> }): GoldfishProfile {

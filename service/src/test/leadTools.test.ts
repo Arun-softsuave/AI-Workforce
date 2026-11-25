@@ -18,8 +18,8 @@ const mk = (itemId = "LEAD-1", taskId = "task-lead-1") => {
 test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
-  assert.equal(names.length, 11);
-  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_read", "design_doc_update", "finish", "send_teams", "queue_change"])
+  assert.equal(names.length, 14);
+  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "finish", "send_teams", "queue_change"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
   assert.match(LEAD_TOOLS_RULE, /END YOUR TURN/);
   assert.match(LEAD_TOOLS_RULE, /send_teams/);

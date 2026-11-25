@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { recordActivity } from "../../live/activity.js";
-import { readDoc, updateSection, SECTIONS } from "../../knowledge/designDoc.js";
+import { readDoc, updateSection, sectionName, SECTIONS } from "../../knowledge/designDoc.js";
+import { outlineText, section as mdSection } from "../../knowledge/outline.js";
+import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData } from "../../engine/tasks.js";
 
 /**
@@ -21,12 +23,19 @@ export interface LeadOutcome {
   gaps?: string[];
 }
 export interface LeadHolder { outcome?: LeadOutcome }
-export interface LeadToolsOpts { taskId: string; itemId: string; holder: LeadHolder; agentLabel?: string }
+export interface LeadToolsOpts {
+  taskId: string; itemId: string; holder: LeadHolder; agentLabel?: string;
+  /**
+   * One session per phase (workflow.leadSessions = "per-phase"): the plan and the finish of a WORK turn are refused
+   * until the phase's handoff note is written – the next phase starts a fresh session from it.
+   */
+  requireHandoff?: boolean;
+}
 
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_read", "design_doc_update", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"] as const;
 
 export function leadToolNames(): string[] {
   return TOOL_NAMES.map((t) => `mcp__${LEAD_SERVER}__${t}`);
@@ -38,7 +47,8 @@ export const LEAD_TOOLS_RULE = [
   "- Questions and approvals go through these tools only, never as plain text.",
   "- goldfish_review before request_plan_approval (the plan is refused without it).",
   "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify) and rough progress of the whole ticket.",
-  "- design_doc_read / design_doc_update keep the design document current; after a pause, read it before continuing.",
+  "- design_doc_outline, then design_doc_section for the part you need (design_doc_read only when you need it all); design_doc_update keeps it current.",
+  "- handoff_note before request_plan_approval and before finish: the next phase starts a FRESH session from the design document and this note – write only what neither the document nor the code says.",
   "- brain_note saves a durable project fact or lesson.",
   "- save_code_note keeps what you (or the explorer) found in a repository – files, lines, how it works – so a later turn, a fix or a resume starts from it instead of re-reading the code.",
   "- send_teams writes to the user in Teams: a bold first line, then short bullets, as long as the content needs. When a tool reply contains \"New message from the user\", answer it with send_teams, record any requested change with queue_change, then carry on.",
@@ -117,6 +127,26 @@ export function goldfishGate(taskId: string): string | undefined {
   return "Not sent: run goldfish_review first. Fresh reviewers must read the design document (Approach, Files, Contract, Tests) before the plan goes to the user. Write the plan into the design document with design_doc_update, call goldfish_review, resolve what it finds, then call request_plan_approval again.";
 }
 
+/** The model tier the goldfish reviewers run on: reading one document is a small job (S / M → small; L → medium). */
+export function goldfishTier(size?: string | null): "small" | "medium" {
+  return String(size ?? "").toUpperCase() === "L" ? "medium" : "small";
+}
+
+/** The phase a handoff note belongs to: plan until the plan is approved, then build. */
+export function leadPhaseOf(taskId: string): Exclude<HandoffPhase, "fix"> {
+  return getTask(taskId)?.data?.lead?.phase === "build" ? "build" : "plan";
+}
+
+/**
+ * The handoff gate (Navex "one task per context"): with one session per phase, the plan (phase plan) and the finish
+ * (phase build) are refused until that phase's handoff note exists. Returns the refusal text, or undefined.
+ */
+export function handoffGate(itemId: string, phase: Exclude<HandoffPhase, "fix">): string | undefined {
+  if (latestHandoff(itemId, phase)) return undefined;
+  const next = phase === "plan" ? "the build" : "the pull-request fixes";
+  return `Not recorded: write the handoff note first (handoff_note) – ${next} starts a FRESH session from the design document and this note. Only what it cannot derive: decisions not in the document yet, what you tried and rejected (and why), constraints it will hit, where you stopped. Then call this again.`;
+}
+
 /** Report of one goldfish round: what each fresh reviewer understood and asked, as markdown. */
 function goldfishReport(round: number, version: number, results: { check: string; understanding?: string; findings: { question: string; kind: string; section?: string; options: string[] }[] }[]): string {
   const lines = [`# Goldfish review – round ${round} (design document v${version})`, ""];
@@ -149,6 +179,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       // §3 (EGM): the plan goes to the user only after fresh eyes read the design document – enforced here, not in the prompt
       const gate = goldfishGate(taskId);
       if (gate) return reply(gate);
+      if (o.requireHandoff) { const h = handoffGate(itemId, "plan"); if (h) return reply(h); }
       let docNote = "";
       try { updateSection(itemId, PLAN_SECTION, plan, "plan sent for approval"); }
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }
@@ -165,18 +196,21 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const t = getTask(taskId);
       if (!t) return reply("No ticket.");
       const prev = t.data.goldfishReview ?? { rounds: 0 };
-      if (prev.rounds >= GOLDFISH_MAX_ROUNDS) {
-        return reply(`Round limit reached (${GOLDFISH_MAX_ROUNDS}). Do not run it again: put what is still open under "Open questions" in the design document as accepted trade-offs (one line each, with why), and send the plan.`);
+      const G = await import("../../knowledge/goldfish.js");
+      const profile = G.goldfishProfile(t);
+      // only the rounds the ticket's size needs (S: one), never more than GOLDFISH_MAX_ROUNDS
+      const maxRounds = Math.max(1, Math.min(GOLDFISH_MAX_ROUNDS, profile.maxRounds || 1));
+      if (prev.rounds >= maxRounds) {
+        return reply(`Round limit reached (${maxRounds}). Do not run it again: put what is still open under "Open questions" in the design document as accepted trade-offs (one line each, with why), and send the plan.`);
       }
       const doc = readDoc(itemId);
       if (!doc || !doc.sections.Approach?.trim()) return reply("The design document has no plan yet. Write Approach, Files to change and why, Tests (and Contract for two repositories) with design_doc_update first.");
-      const G = await import("../../knowledge/goldfish.js");
       const { getRunner } = await import("../runner.js");
       const { partsOf, addUsage } = await import("../../engine/tasks.js");
       const roots = partsOf(t.id).filter((p) => p.worktree).map((p) => ({ id: p.project_id, path: p.worktree! }));
-      const profile = G.goldfishProfile(t);
       const checks = profile.checks.length ? profile.checks : (["readiness"] as const);
-      const call = G.runnerCall(getRunner());
+      // small models for a small job: fresh-eyes reading of one document (S / M → small, L / two-repo → medium)
+      const call = G.runnerCall(getRunner(), goldfishTier(t.size));
       const results: { check: string; understanding?: string; findings: ReturnType<typeof G.significantQuestions> }[] = [];
       for (const c of checks) {
         const r = await call(G.agentFor(c), G.goldfishPrompt(itemId, c, roots));
@@ -196,7 +230,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       mergeData(t.id, { goldfishReview: { rounds: round, at: new Date().toISOString(), docVersion: doc.version, open, report: file || undefined } });
       try { recordActivity(taskId, "goldfish", "claude_lead", open ? `Fresh-eyes review: ${open} point${open === 1 ? "" : "s"} to resolve` : "Fresh-eyes review: ready"); } catch { /* best effort */ }
       const how = open
-        ? `Resolve each point: a FACT the code or ticket answers → fix the design document (design_doc_update); a PRODUCT decision only the user can make → put it in ONE ask_user batch with options (recommended first); a point you disagree with → write why under "Open questions". ${round < GOLDFISH_MAX_ROUNDS ? "Then you may call goldfish_review once more to re-check, or send the plan." : "This was the last round – send the plan with what is left as accepted trade-offs."}`
+        ? `Resolve each point: a FACT the code or ticket answers → fix the design document (design_doc_update); a PRODUCT decision only the user can make → put it in ONE ask_user batch with options (recommended first); a point you disagree with → write why under "Open questions". ${round < maxRounds ? "Then you may call goldfish_review once more to re-check, or send the plan." : "This was the last round – send the plan with what is left as accepted trade-offs."}`
         : "The document is ready – send the plan with request_plan_approval.";
       return reply(`${report}\n${how}`);
     },
@@ -274,6 +308,56 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       return reply("ok");
     },
 
+    /** Navex doc_outline: the sections that are filled, with what each costs to read – read this before a section. */
+    async design_doc_outline() {
+      try {
+        const doc = readDoc(itemId);
+        if (!doc?.text?.trim()) return reply("No design document yet.");
+        const filled = SECTIONS.filter((s) => doc.sections[s]?.trim());
+        const empty = SECTIONS.filter((s) => !doc.sections[s]?.trim());
+        const rows = filled.map((s) => `- ${s} (~${Math.ceil(doc.sections[s].length / 4)} tokens)`);
+        return reply(`${doc.title} – design document v${doc.version}\n${rows.join("\n") || "- (no section filled yet)"}${empty.length ? `\nEmpty: ${empty.join(", ")}` : ""}\nRead one with design_doc_section.`);
+      } catch (e) {
+        return reply(`The design document could not be read: ${errMsg(e)}`);
+      }
+    },
+
+    /** Navex doc_section: one section by name (short names work: approach, files, tests, contract, decisions …). */
+    async design_doc_section(args: any) {
+      const want = String(args?.section ?? "").trim();
+      if (!want) return reply(`Name a section: ${SECTIONS.join(", ")}.`);
+      try {
+        const doc = readDoc(itemId);
+        if (!doc?.text?.trim()) return reply("No design document yet.");
+        let name: string | undefined;
+        try { name = sectionName(want); } catch { name = undefined; }
+        if (name) {
+          const body = (doc.sections as Record<string, string>)[name]?.trim();
+          return reply(body ? `## ${name}\n\n${body}` : `${name} is empty.`);
+        }
+        const any = mdSection(doc.text, want);
+        return reply(any ?? `No section "${want}". Sections: ${SECTIONS.join(", ")}.`);
+      } catch (e) {
+        return reply(`The design document could not be read: ${errMsg(e)}`);
+      }
+    },
+
+    /** The phase's handoff note (knowledge/handoff.ts): what the next phase's fresh session needs and cannot derive. */
+    async handoff_note(args: any) {
+      const text = String(args?.text ?? "").trim();
+      if (!text) return reply("handoff_note needs the text.");
+      if (/(sk-|ghp_|github_pat_|xox[bp]-|AKIA)[A-Za-z0-9_-]{8,}|password\s*[:=]/i.test(text)) return reply("Not saved: the note looks like it contains a secret.");
+      const asked = String(args?.phase ?? "").trim();
+      const phase: HandoffPhase = asked === "plan" || asked === "build" || asked === "fix" ? asked : leadPhaseOf(taskId);
+      try {
+        const e = writeHandoff(itemId, phase, text);
+        const cut = e.text.length < text.length ? ` (cut to ${HANDOFF_MAX_CHARS} characters – keep it shorter)` : "";
+        return reply(`Handoff note for the ${phase} phase saved${cut}.`);
+      } catch (err) {
+        return reply(`Not saved: ${errMsg(err)}`);
+      }
+    },
+
     async design_doc_read() {
       try {
         const doc = readDoc(itemId);
@@ -300,6 +384,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         ? args.criteria.map((c: any) => ({ criterion: String(c?.criterion ?? "").trim(), evidence: String(c?.evidence ?? "").trim() })).filter((c: any) => c.criterion)
         : [];
       const gaps = cleanList(args?.gaps);
+      if (o.requireHandoff) { const h = handoffGate(itemId, "build"); if (h) return reply(h); }
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });
       return reply("Recorded. End your turn now." + note);
     },
@@ -368,7 +453,12 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lesson"]), text: z.string().describe("One or two sentences"), repository: z.string().optional().describe("The repository it is about (needed when the ticket has several)") }, h.brain_note),
       tool("save_code_note", "Save what is known about the relevant code of one repository (files, lines, how it works). Later turns and fixes start from it; files that change are flagged.",
         { repository: z.string().describe("The repository id"), text: z.string().describe("The findings, with file:line"), files: z.array(z.string()).describe("The relevant files (repository-relative)") }, h.save_code_note),
-      tool("design_doc_read", "Read the ticket's design document.", {}, h.design_doc_read, { annotations: { readOnlyHint: true } }),
+      tool("design_doc_outline", "The design document's filled sections with what each costs to read. Read this first, then design_doc_section.", {}, h.design_doc_outline, { annotations: { readOnlyHint: true } }),
+      tool("design_doc_section", `Read ONE section of the design document (short names work: approach, files, tests, contract, decisions, criteria). Sections: ${SECTIONS.join(", ")}.`,
+        { section: z.string().describe("Section name") }, h.design_doc_section, { annotations: { readOnlyHint: true } }),
+      tool("design_doc_read", "Read the WHOLE design document – prefer design_doc_outline + design_doc_section.", {}, h.design_doc_read, { annotations: { readOnlyHint: true } }),
+      tool("handoff_note", "Write the handoff for the next phase (it starts a fresh session): decisions not in the design document yet, what you tried and rejected and why, constraints, where you stopped. Short – at most 1500 characters.",
+        { text: z.string().describe("The note: short bullets"), phase: z.enum(["plan", "build", "fix"]).optional().describe("Defaults to the phase you are in") }, h.handoff_note),
       tool("design_doc_update", `Replace one section of the design document. Sections: ${SECTIONS.join(", ")}.`,
         { section: z.string().describe("Section name"), text: z.string().describe("The new section text"), reason: z.string().optional().describe("Why it changed") }, h.design_doc_update),
       tool("finish", "Finish the ticket: a summary, every acceptance criterion with its evidence, and any gaps. Then END YOUR TURN.",

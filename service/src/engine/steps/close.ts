@@ -141,6 +141,8 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     const now = getItem(it.id)!;
     if (canTransition(now, "DONE")) setItemState(it.id, "DONE", "close-out finished");
     mergeData(it.id, { mergedAt: new Date().toISOString() });
+    // 2.3: the handoff note is short-term – gone once the whole ticket is merged (durable facts are in the Brain)
+    if (!openParts) { try { const { clearHandoff } = await import("../../knowledge/handoff.js"); clearHandoff(lead ?? it.id); } catch { /* best effort */ } }
     // 21 Nov (lessons): the merged PR proves what its work learned (the ticket, its lead's ticket and the PR itself)
     try {
       const leadRef = lead ? getItem(lead)?.source_ref : undefined;

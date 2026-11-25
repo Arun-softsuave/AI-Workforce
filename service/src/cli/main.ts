@@ -797,7 +797,18 @@ export async function main(argv: string[]): Promise<number> {
           : "Orchestrator set to pipeline: new development tickets use the fixed playbooks again.", json);
         return 0;
       }
-      if (sub !== "engine") { out("Usage: aiw config engine v1|v2 | aiw config orchestrator claude|pipeline", json); return 1; }
+      if (sub === "lead-sessions") {
+        const { loadSettings: ls } = await import("../core/config.js");
+        if (!third) { out(`lead-sessions ${(ls().workflow as any).leadSessions ?? "per-phase"}`, json); return 0; }
+        if (third !== "per-phase" && third !== "single") { out("lead-sessions is per-phase or single.", json); return 1; }
+        updateSettings((s) => { (s.workflow as any).leadSessions = third; });
+        audit("user", "settings.leadSessions", undefined, { leadSessions: third });
+        out(third === "per-phase"
+          ? "Lead sessions: per-phase – plan, build and each pull-request fix start a fresh session from the design document and a short handoff note (fewer tokens). `aiw config lead-sessions single` switches back."
+          : "Lead sessions: single – one session is resumed for the whole ticket.", json);
+        return 0;
+      }
+      if (sub !== "engine") { out("Usage: aiw config engine v1|v2 | aiw config orchestrator claude|pipeline | aiw config lead-sessions per-phase|single", json); return 1; }
       if (!third) { const { engineVersion } = await import("../core/config.js"); out(`engine ${engineVersion()}`, json); return 0; }
       if (third !== "v1" && third !== "v2") { out("The engine is v1 or v2.", json); return 1; }
       updateSettings((s) => { s.engine = { ...(s.engine ?? {}), version: third as "v1" | "v2" }; });

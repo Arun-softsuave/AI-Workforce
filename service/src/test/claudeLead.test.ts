@@ -85,8 +85,10 @@ test("leadOf finds the lead from the lead or a part, only when it has a session"
 
 test("L1 / L16 / L15: the lead keeps going while it waits for helpers, stops on a usage limit, and may read its temp output", async () => {
   const { LEAD_CONTINUATIONS, CONTINUE_LEAD, USAGE_LIMIT, LEAD_TEMP_DIR } = await import("../engine/steps/claudeLead.js");
-  assert.ok(LEAD_CONTINUATIONS >= 20, "more than 2 nudges");
+  // 2.3: more than 2 nudges, but each one re-reads the whole conversation – the lead now waits for helpers inside its turn
+  assert.ok(LEAD_CONTINUATIONS > 2 && LEAD_CONTINUATIONS <= 8, "a few nudges, not 25");
   assert.match(CONTINUE_LEAD, /not a request to stop/);
+  assert.match(CONTINUE_LEAD, /inside this turn/);
   assert.ok(USAGE_LIMIT.test("You've hit your 5-hour limit · resets 9pm (Asia/Kolkata)"));
   assert.ok(USAGE_LIMIT.test("rate_limit_error"));
   assert.ok(!USAGE_LIMIT.test("The backend tests passed"));

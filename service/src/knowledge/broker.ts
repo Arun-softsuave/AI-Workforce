@@ -413,6 +413,77 @@ export async function history(_args: unknown, ctx: BrokerCtx): Promise<BrokerRes
   return result(`history:${it.source_ref ?? it.id}`, sha256(text).slice(0, 12), wrapUntrusted(`history:${it.source_ref ?? it.id}`, truncate(text, RETURN_CHARS), Infinity), false);
 }
 
+// ------------------------------------------------------------------ section-level reading (Navex doc_outline / doc_section)
+
+/** The project a document / Handbook lookup is about: the named repository when it is one of this run's, else the item's project. */
+function docProject(ctx: BrokerCtx, repo?: string): string | undefined {
+  const r = String(repo ?? "").trim();
+  if (r && (Object.keys(ctx.repos ?? {}).includes(r) || getProject(r))) return r;
+  return projectOf(ctx);
+}
+
+const docBody = (file: string) => fs.readFileSync(file, "utf8").replace(/^<!-- aiw-doc: .*? -->\s*/s, "");
+
+async function findDocument(pid: string, name: string): Promise<{ title: string; file: string } | undefined> {
+  const { listDocuments } = await import("../brain/docs.js");
+  const docs = listDocuments(pid);
+  const want = name.trim().toLowerCase();
+  if (!want) return docs.length === 1 ? docs[0] : undefined;
+  return docs.find((d) => d.title.toLowerCase() === want || path.basename(d.file, ".md").toLowerCase() === want)
+    ?? docs.find((d) => d.title.toLowerCase().includes(want) || path.basename(d.file).toLowerCase().includes(want));
+}
+
+/** The product documents (PRD / BRD …) with their size, or one document's outline: headings with what each costs to read. */
+export async function docOutline(args: { doc?: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
+  const pid = docProject(ctx, args.repo);
+  if (!pid) return fail("doc_outline", "No project for this lookup.");
+  const { listDocuments } = await import("../brain/docs.js");
+  const { outlineText } = await import("./outline.js");
+  const docs = listDocuments(pid);
+  if (!docs.length) return fail("doc_outline", `No product documents are stored for ${pid}.`);
+  const name = String(args.doc ?? "").trim();
+  if (!name && docs.length > 1) {
+    const rows = docs.map((d) => { let n = 0; try { n = docBody(d.file).length; } catch { /* unreadable */ } return `- ${d.title} (~${Math.ceil(n / 4)} tokens) – doc "${path.basename(d.file, ".md")}"`; });
+    const body = `Product documents of ${pid}:\n${rows.join("\n")}\nAsk doc_outline with doc for one document's headings, then doc_section.`;
+    return result(`doc_outline:${pid}`, sha256(body).slice(0, 16), body, false);
+  }
+  const d = await findDocument(pid, name);
+  if (!d) return fail("doc_outline", `No document matches "${name}". Documents: ${docs.map((x) => x.title).join(", ")}.`);
+  const body = outlineText(docBody(d.file), d.title);
+  return result(`doc_outline:${pid}:${path.basename(d.file)}`, sha256(body).slice(0, 16), `${body}\nRead one with doc_section (doc "${path.basename(d.file, ".md")}", heading).`, false);
+}
+
+/** One section of a product document by heading, with what is nested under it – never the whole document. */
+export async function docSection(args: { doc?: string; heading: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
+  const pid = docProject(ctx, args.repo);
+  if (!pid) return fail("doc_section", "No project for this lookup.");
+  const heading = String(args.heading ?? "").trim();
+  if (!heading) return fail("doc_section", "Pass the heading (doc_outline lists them).");
+  const d = await findDocument(pid, String(args.doc ?? ""));
+  if (!d) return fail("doc_section", "Name the document (doc_outline lists them).");
+  const { section } = await import("./outline.js");
+  const text = section(docBody(d.file), heading);
+  if (!text) return fail("doc_section", `No heading "${heading}" in ${d.title}. Use doc_outline for the headings.`);
+  const source = `doc:${pid}:${path.basename(d.file)}#${heading}`;
+  return result(source, sha256(text).slice(0, 16), wrapUntrusted(source, truncate(text, RETURN_CHARS), Infinity), false);
+}
+
+/** All facts of one Handbook kind (the first prompt carries only an outline of the Handbook). */
+export async function handbookSection(args: { kind: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
+  const pid = docProject(ctx, args.repo);
+  const root = pid ? getProject(pid)?.local?.path : undefined;
+  if (!pid || !root) return fail("handbook_section", "No project for this lookup.");
+  const kinds = ["overview", "architecture", "standards", "decisions", "glossary", "lessons"];
+  const kind = String(args.kind ?? "").trim().toLowerCase();
+  if (!kinds.includes(kind)) return fail("handbook_section", `kind is one of: ${kinds.join(", ")}.`);
+  const { activeFacts } = await import("../brain/handbook.js");
+  const facts = activeFacts(root).filter((f) => f.file === kind);
+  if (!facts.length) return fail("handbook_section", `The ${pid} Handbook has no ${kind} facts.`);
+  const body = `${pid} Handbook – ${kind} (${facts.length})\n${facts.map((f) => `- ${f.text}${f.status === "unverified" ? " (unverified)" : ""}`).join("\n")}`;
+  const source = `handbook:${pid}:${kind}`;
+  return result(source, sha256(body).slice(0, 16), wrapUntrusted(source, truncate(body, RETURN_CHARS), Infinity), false);
+}
+
 // ------------------------------------------------------------------ the tool table
 
 export interface BrokerTool {
@@ -468,6 +539,27 @@ export const BROKER_TOOLS: BrokerTool[] = [
     shape: { query: z.string() },
     available: (ctx) => !!projectOf(ctx),
     run: (a, ctx, deps) => prd(a, ctx, deps),
+  },
+  {
+    name: "doc_outline",
+    description: "The product documents (PRD / BRD) with their size, or one document's headings with what each section costs to read. Read this before doc_section.",
+    shape: { doc: z.string().optional().describe("document title or file name; empty lists the documents"), repo: repoArg },
+    available: (ctx) => !!projectOf(ctx),
+    run: (a, ctx) => docOutline(a, ctx),
+  },
+  {
+    name: "doc_section",
+    description: "One section of a product document by heading (with its sub-sections) – never the whole document.",
+    shape: { doc: z.string().describe("document title or file name (from doc_outline)"), heading: z.string(), repo: repoArg },
+    available: (ctx) => !!projectOf(ctx),
+    run: (a, ctx) => docSection(a, ctx),
+  },
+  {
+    name: "handbook_section",
+    description: "All Brain facts of one kind for a repository (overview, architecture, standards, decisions, glossary, lessons) – your first message has only an outline.",
+    shape: { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lessons"]), repo: repoArg },
+    available: (ctx) => !!projectOf(ctx),
+    run: (a, ctx) => handbookSection(a, ctx),
   },
   {
     name: "contract",
