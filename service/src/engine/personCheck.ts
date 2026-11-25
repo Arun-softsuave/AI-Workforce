@@ -18,7 +18,7 @@ import path from "node:path";
 import * as G from "../git/git.js";
 import { audit } from "../core/db.js";
 import { logger } from "../core/log.js";
-import { truncate } from "../core/util.js";
+import { truncate, truncateMiddle, sha256 } from "../core/util.js";
 import { getTask, mergeData, type Task } from "./tasks.js";
 import type { StepCtx } from "./steps.js";
 
@@ -159,13 +159,22 @@ export function personChecksOf(itemId: string): Record<string, PersonCheckInfo> 
  * Explain a failing person's check (cached per check and commit). Undefined when no agent could look (then the plain
  * failure is shown).
  */
+/** The ticket's acceptance criteria as lines ("" when none). */
+function criteriaLines(t: Task): string {
+  const c: string[] = t.data?.requirements?.acceptanceCriteria ?? [];
+  return c.length ? `\nAcceptance criteria:\n${c.map((x) => `- ${x}`).join("\n")}` : "";
+}
+
 export async function explainPersonCheck(ctx: StepCtx, o: { check: string; output: string; cwd: string; head?: string; itemId?: string; report?: string }): Promise<PersonCheckInfo | undefined> {
   const itemId = o.itemId ?? ctx.task.id;
   const saved = personChecksOf(itemId)[o.check];
   // the same commit: reuse – unless that explanation had no report and one is here now
   // …and one more look when it found no way to accept the results at all (a dropped proposal must not stick)
   const sameHead = !!(saved && o.head && saved.head === o.head);
-  if (sameHead && (saved!.hadReport || !o.report) && (saved!.acceptCommand || saved!.acceptProposed || saved!.lookedAgain)) return saved!;
+  // 2.4 (C5): the same failure text (whatever commit the caller sees – PR head or local head) is the same explanation
+  const outHash = sha256(String(o.output ?? "")).slice(0, 16);
+  const sameFailure = !!(saved && (saved as any).outHash === outHash);
+  if ((sameHead || sameFailure) && (saved!.hadReport || !o.report) && (saved!.acceptCommand || saved!.acceptProposed || saved!.lookedAgain)) return saved!;
   // report files the run wrote (paths named in the output, e.g. "report: evals/…/x.md") – read before the folder is cleaned
   const reports: string[] = [];
   for (const m of o.output.matchAll(/(?:^|\s)([\w./\\-]+\.(?:md|json|txt|html))\b/gm)) {
@@ -176,8 +185,9 @@ export async function explainPersonCheck(ctx: StepCtx, o: { check: string; outpu
   const { untrusted } = await import("../agents/runner.js");
   const prompt = [
     `## The CI check "${o.check}" fails on this change. It compares against recorded / expected results, so a PERSON decides whether the new results are right – you only explain.`,
-    `## Ticket\n${ctx.task.source_ref ?? ""} ${ctx.task.title ?? ""}\n${truncate(String(ctx.task.data?.plan?.summary ?? ""), 1500)}`,
-    `## The check's output (end)\n${untrusted("check-output", truncate(o.output, 8000))}`,
+    // 2.4 (P5): what the ticket asked for, so an INTENDED difference can be told from a wrong one
+    `## Ticket\n${ctx.task.source_ref ?? ""} ${ctx.task.title ?? ""}\n${truncate(String(ctx.task.data?.plan?.summary ?? ""), 800)}\n${truncateMiddle(String(ctx.task.data?.ticket?.description ?? ""), 1500, 0.6)}${criteriaLines(ctx.task)}`,
+    `## The check's output (start and end)\n${untrusted("check-output", truncateMiddle(o.output, 8000, 0.25))}`,
     reportText ? `## Report files the run wrote\n${untrusted("check-report", reportText)}` : "",
     [
       "Do this (read only – change nothing):",
@@ -202,7 +212,8 @@ export async function explainPersonCheck(ctx: StepCtx, o: { check: string; outpu
     acceptSource: d.acceptSource ? truncate(String(d.acceptSource), 200) : undefined,
     acceptCallsModel: d.acceptCallsModel === true,
     recommendation: truncate(String(d.recommendation ?? ""), 400),
-    head: o.head, hadReport: !!reportText, lookedAgain: sameHead || undefined, at: new Date().toISOString(),
+    head: o.head, hadReport: !!reportText, lookedAgain: sameHead || sameFailure || undefined, at: new Date().toISOString(),
+    ...({ outHash } as any),
   };
   mergeData(itemId, { personChecks: { ...personChecksOf(itemId), [o.check]: info } });
   audit("service", "ci.person_check_explained", itemId, { check: o.check, resultsChanged: info.resultsChanged, additiveOnly: info.additiveOnly, accept: info.acceptCommand });

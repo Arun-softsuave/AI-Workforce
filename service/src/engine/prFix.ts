@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import { getProject, loadSettings, engineVersion, type ProjectConfig } from "../core/config.js";
-import { truncate, sha256 } from "../core/util.js";
+import { truncate, truncateMiddle, sha256 } from "../core/util.js";
+import { sectionsFor } from "../knowledge/designDoc.js";
+import { rulesBlock } from "../brain/conventions.js";
 import { audit, getMeta, setMeta, db as dbHandle } from "../core/db.js";
 import { untrusted } from "../agents/runner.js";
 import { clients } from "../connectors/registry.js";
@@ -36,6 +38,7 @@ import { jobScoped, runningJob, jobEvents, prOf, jobFolderId } from "./steps/com
 export interface FixItem {
   n: number; kind: "thread" | "comment" | "issue" | "request" | "check";
   id: string;                 // thread id, conversation comment id, issue number or request id – never handled twice
+  lastId?: number;            // 2.4: a thread's newest comment when it was read (a later one is a follow-up to handle)
   replyTo?: number;           // review comment to reply under (threads)
   issue?: number;             // GitHub issue (QA findings)
   check?: string;             // failing CI check name
@@ -56,7 +59,7 @@ export interface FixItem {
 }
 
 /** Keys a job on a ticket's open PR must not inherit from the ticket's own build (job-scoped context, engine v2). */
-const JOB_FRESH = { feedback: [], clarifications: [], implementation: null, tests: null, reviews: null, testsUnavailable: null, fixPlan: null,
+const JOB_FRESH = { feedback: [], implementation: null, tests: null, reviews: null, testsUnavailable: null, fixPlan: null,
   fixPublished: null, questions: null, plan: null, requirements: null, ciFailures: [], contextPack: null, fixApprovalId: null, ciNotes: null, claudeFix: null } as const;
 
 /** The approval this fix asked for: job-scoped (saved in the fix's own context), never the ticket's create_pr approval. */
@@ -77,6 +80,15 @@ const rerunKey = (repo: string, num: number, sha: string, check: string) => `ci.
 
 const handledKey = (repo: string, num: number) => `fix.handled:${repo.toLowerCase()}#${num}`;
 const handled = (repo: string, num: number): string[] => { try { return JSON.parse(getMeta(handledKey(repo, num)) ?? "[]"); } catch { return []; } };
+
+/** 2.4: per handled thread, the newest comment id that was handled – a later comment in that thread is a follow-up. */
+const handledLastKey = (repo: string, num: number) => `fix.handledLast:${repo.toLowerCase()}#${num}`;
+const handledLast = (repo: string, num: number): Record<string, number> => { try { return JSON.parse(getMeta(handledLastKey(repo, num)) ?? "{}"); } catch { return {}; } };
+
+/** 2.4: what was already replied on a PR (item → reply), so a later fix round keeps what was agreed with the reviewer. */
+const repliesKey = (repo: string, num: number) => `fix.replies:${repo.toLowerCase()}#${num}`;
+export function earlierRepliesFor(repo: string, num: number): string[] { try { return JSON.parse(getMeta(repliesKey(repo, num)) ?? "[]"); } catch { return []; } }
+function rememberReplies(repo: string, num: number, lines: string[]): void { if (lines.length) setMeta(repliesKey(repo, num), JSON.stringify([...earlierRepliesFor(repo, num), ...lines].slice(-40))); }
 
 /** Was this PR raised by this plugin (so it is this developer's work even if GitHub shows another login)? */
 function raisedHere(repo: string, num: number): boolean {
@@ -201,6 +213,37 @@ function jobFix(ctx: StepCtx): Record<string, any> | undefined {
  * unchanged → the note is the map, nothing is explored again; changed → only the changed files are listed to re-read;
  * full / missing → the agent explores as usual.
  */
+/** The ticket items a fix job belongs to (itself, its item, its lead, any task of the same ticket key) – newest first. */
+export function ticketItemIds(ctx: StepCtx): string[] {
+  const key = ctx.task.data.ticket?.key ?? ctx.task.data.fix?.ticket;
+  const ids = [ctx.task.id, ctx.task.data.fix?.itemId, ctx.task.data.leadId].filter(Boolean) as string[];
+  if (key) {
+    const r = dbHandle().prepare("SELECT id, data FROM tasks WHERE source_ref=? OR source_ref LIKE ? ORDER BY created_at DESC LIMIT 5").all(key, `${key}@%`) as any[];
+    for (const x of r) {
+      if (!ids.includes(x.id)) ids.push(x.id);
+      try { const lead = JSON.parse(x.data ?? "{}").leadId; if (lead && !ids.includes(lead)) ids.push(lead); } catch { /* not json */ }
+    }
+  }
+  return ids;
+}
+
+/**
+ * 2.4 (P2): what a fix must not break – the ticket's design document (Decisions, Contract, criteria) and its real
+ * acceptance criteria, found through the ticket even on a separate fix task. "" / [] when there is none.
+ */
+export function ticketDesignFor(ctx: StepCtx): { doc: string; criteria: string[] } {
+  for (const id of ticketItemIds(ctx)) {
+    let doc = "";
+    try { doc = sectionsFor(id, "fix"); } catch { doc = ""; }
+    if (doc) {
+      const t = getTask(id);
+      const criteria: string[] = t?.data?.requirements?.acceptanceCriteria ?? [];
+      return { doc, criteria };
+    }
+  }
+  return { doc: "", criteria: [] };
+}
+
 export function codeNoteBlock(ctx: StepCtx): { block: string; status?: string; reason?: string } {
   const wt = ctx.task.worktree;
   if (!wt) return { block: "" };
@@ -243,19 +286,25 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
 
     // what is still open
     const done = new Set(handled(f.repo, f.num));
+    // 2.4: a handled thread comes back when the reviewer wrote AFTER the comment that was handled (a follow-up)
+    const lastSeen = handledLast(f.repo, f.num);
     let items: FixItem[] = [];
-    const push = (x: Omit<FixItem, "n">) => { if (!done.has(x.id)) items.push({ ...x, n: items.length + 1 }); };
+    const push = (x: Omit<FixItem, "n">) => {
+      const followUp = x.kind === "thread" && x.lastId !== undefined && lastSeen[x.id] !== undefined && Number(lastSeen[x.id]) < Number(x.lastId);
+      if (!done.has(x.id) || followUp) items.push({ ...x, n: items.length + 1 });
+    };
     const notMe = (a: string) => !!a && (!me || a.toLowerCase() !== me.toLowerCase()) && !/\[bot\]$/i.test(a);
     if (f.mode === "issues") {
       for (const num of f.issues ?? []) {
         try { const i = await gh.getIssue!(f.repo, num); if (i.state === "open") push({ kind: "issue", id: `i${num}`, issue: num, author: i.author, body: `${i.title}\n\n${i.body}`, url: i.url }); } catch { /* deleted */ }
       }
-    } else if (f.mode !== "requests") {
+    // 2.4 (bug): a CI-only job handles failing checks only – review comments are their own job (never auto-pushed as a CI fix)
+    } else if (f.mode !== "requests" && f.mode !== "ci") {
       for (const t of (await gh.reviewThreads?.(f.repo, f.num)) ?? []) {
         if (t.resolved || !t.comments.length) continue;
         const last = t.comments[t.comments.length - 1];
         if (!notMe(last.author)) continue;                                     // already answered by this developer
-        push({ kind: "thread", id: `t${t.id}`, replyTo: t.comments[0].id, path: t.path, line: t.line, author: last.author,
+        push({ kind: "thread", id: `t${t.id}`, lastId: last.id, replyTo: t.comments[0].id, path: t.path, line: t.line, author: last.author,
           body: t.comments.map((c) => `${c.author}: ${c.body}`).join("\n---\n"), url: t.comments[0].url });
       }
       for (const c of (await gh.prConversation?.(f.repo, f.num)) ?? []) {
@@ -299,7 +348,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
           // the run's own uploaded report (the log is cut off; the report holds every difference) – read like a person would
           let report = "";
           try { report = ((await gh.checkReports?.(f.repo, c)) ?? []).slice(0, 1).map((x) => `### ${x.artifact}/${x.path}\n${P.reportDigest(x.text)}`).join("\n\n"); } catch { /* the log only */ }   // Markdown first
-          const info = await P.explainPersonCheck(ctx, { check: c.name, output: log, report: report || undefined, cwd: ctx.project.local.path, head: pr.headSha });
+          const info = await P.explainPersonCheck(ctx, { check: c.name, output: log, report: report || undefined, cwd: ctx.task.worktree && fs.existsSync(ctx.task.worktree) ? ctx.task.worktree : ctx.project.local.path, head: pr.headSha });
           ciNotes.human.push(`${c.name} – ${d.needs}${info ? `\n${P.personCheckText(ctx.task.source_ref ?? ctx.task.id, info, c.name, d.needs ?? "")}` : ""}`);
           continue;
         }
@@ -355,7 +404,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     // a job beside a ticket gets its own folder: the ticket's build folder (same item id) is never replaced
     // 2.2 (E1): packages as a ticket's folder gets them (lockfile env / own install, asynchronous) – no blocking npm ci
     const wt = G.createWorktree(repo, ctx.project.id, scoped ? jobFolderId(ctx.task.id, "fix", f.num) : ctx.task.id, branch, sha, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
-    { const { ensureNodePackages } = await import("./nodeEnv.js"); await ensureNodePackages(wt, repo); }
+    // 2.5 (B6): packages only when something will run here now (a project fix command); a code fix installs them in
+    // fix_apply, and a job with replies only never needs them
+    if (items.some((x) => x.ciClass === "auto" && x.fixCommand)) { const { ensureNodePackages } = await import("./nodeEnv.js"); await ensureNodePackages(wt, repo); }
     ctx.task = { ...ctx.task, worktree: wt, branch };
 
     // W9: lint / format checks and vulnerable dependencies with a local fix command are fixed by that command here – no AI
@@ -441,15 +492,28 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     const others =(getProject(ctx.project.id)?.group ? (await import("./routing.js")).groupMembers(ctx.project) : [ctx.project]).filter((p) => p.id !== ctx.project.id);
     const brain = buildContextPack(ctx.project.id, `${d.ticket?.title ?? ""}\n${d.ticket?.description ?? ""}\n${items.map((i) => i.body).join("\n")}`, 8000).text;
     const diff = truncate(G.git(ctx.task.worktree!, ["diff", `refs/aiw/base/${pr.baseRef}...HEAD`], { allowFail: true }) || pr.files.map((x) => `### ${x.path}\n${x.patch ?? ""}`).join("\n\n"), 30_000);
-    const list = items.map((i) => `**${i.n}.** ${i.kind === "issue" ? `QA issue #${i.issue}` : i.kind === "check" ? `failing CI check "${i.check}"` : i.kind === "thread" ? `on \`${i.path}\`${i.line ? ` line ${i.line}` : ""}` : i.kind === "request" ? "request from the other repository" : "general comment"} – ${i.author}\n${untrusted(`comment:${i.id}`, truncate(i.body, i.kind === "check" ? 14_000 : 3000))}`).join("\n\n");
+    // 2.6 (C4): back after your answers – only the items that were waiting for a decision are decided again; the rest keep
+    // their decisions (the resolver does not re-read every item, the diff and the Brain for them)
+    const prevPlan: any[] = d.fixPlan?.items ?? [];
+    const openNs = new Set(prevPlan.filter((x: any) => x.action === "needs_decision").map((x: any) => x.n));
+    const resumeOpen = prevPlan.length > 0 && openNs.size > 0 && (d.clarifications ?? []).length > Number(d.fixPlanClarAt ?? 0);
+    const toDecide = resumeOpen ? items.filter((i) => openNs.has(i.n)) : items;
+    const list = toDecide.map((i) => `**${i.n}.** ${i.kind === "issue" ? `QA issue #${i.issue}` : i.kind === "check" ? `failing CI check "${i.check}"` : i.kind === "thread" ? `on \`${i.path}\`${i.line ? ` line ${i.line}` : ""}` : i.kind === "request" ? "request from the other repository" : "general comment"} – ${i.author}\n${untrusted(`comment:${i.id}`, i.kind === "check" ? truncateMiddle(i.body, 14_000, 0.3) : truncateMiddle(i.body, 4000, 0.3))}`).join("\n\n");
+    // 2.4 (P2): what a fix must keep – the ticket's design document (decisions, contract, criteria) and the team's rules
+    const design = ticketDesignFor(ctx);
+    const rules = rulesBlock(ctx.project, 3000);
     const prompt = [
       ticketBlock(ctx.task),
+      design.doc ? `## The ticket's design document (decisions and contract – a fix keeps them unless an item changes them)\n${design.doc}` : "",
+      rules ? `## The team's rules\n${rules}` : "",
       `## Product requirements and project knowledge (PRD sections, standards, past tasks)\n${brain}`,
       d.contract ? `## Contract between the repositories\n${contractText(d.contract)}` : "",
       others.length ? `## Other repositories of this product (read-only, for context)\n${others.map((o) => `- ${o.id}: ${o.local.path}`).join("\n")}` : "",
       `## The pull request #${pr.number}: ${pr.title}\n${untrusted(`pr-description:${pr.number}`, truncate(pr.body, 3000))}\n\n## Its change\n${untrusted("diff", diff)}`,
       drift.block,
-      `## Items to handle (${items.length})\n${list}`,
+      resumeOpen
+        ? `## Already decided (keep these – context only)\n${prevPlan.filter((x: any) => x.action !== "needs_decision").map((x: any) => `- item ${x.n}: ${x.action}${x.instruction ? ` – ${x.instruction}` : ""}`).join("\n")}\n\n## Items to decide now, using the developer's answers in the ticket block (${toDecide.length})\n${list}`
+        : `## Items to handle (${items.length})\n${list}`,
       (d.feedback ?? []).length ? `## What the developer wants changed in your previous decisions\n${d.feedback.map((x: string) => `- ${x}`).join("\n")}` : "",
       "If a comment asks for something the ticket does not cover (new scope), use action needs_decision, start the question with \"Outside the ticket:\" and offer the options \"Do it in this PR\" and \"Suggest a separate ticket\".",
       "The PR's code is the current directory (read-only in this step). Do not modify anything.",
@@ -463,7 +527,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     const creep = decideGate("scope_creep", ctx.task, { settings: ctx.settings, project: ctx.project });
     const outsideOk = !!(directives.scope_creep === "do" || directives.no_questions || (creep.auto && creep.proceed));
     const autoNotes: string[] = [];
-    let decisions = (r.data.items ?? []).filter((x: any) => items.some((i) => i.n === x.n)).map((x: any) => {
+    let decisions = (r.data.items ?? []).filter((x: any) => toDecide.some((i) => i.n === x.n)).map((x: any) => {
       if (x.action !== "needs_decision" || !OUTSIDE_TICKET.test(x.question ?? "")) return x;
       if (outsideOk && creep.auto && !(directives.scope_creep === "do" || directives.no_questions)) autoNotes.push(`comment ${x.n}: did the extra request in this PR`);
       return outsideOk ? { ...x, action: "fix", scope: "outside", instruction: x.instruction || x.question.replace(OUTSIDE_TICKET, "").replace(/^[\s:–-]+/, ""), reply: x.reply || "Done in this PR." } : { ...x, scope: "outside" };
@@ -479,9 +543,11 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       return { ...x, action: "fix", decidedBy: "auto_mode", instruction: `${x.instruction || x.question} – use the recommended option: ${pick}`, reply: x.reply || "Changed as discussed." };
     });
     if (autoNotes.length) await recordAutoDecision(ctx.task, "comment_fix", "the comment resolver recommended it and it was sure enough", { what: `decided ${autoNotes.length} review point${autoNotes.length === 1 ? "" : "s"} (${truncate(autoNotes.join("; "), 200)})`, sha: String(pr.headSha ?? pr.number) });
+    // 2.6 (C4): the items decided in the earlier round keep their decision
+    if (resumeOpen) decisions = [...prevPlan.filter((x: any) => x.action !== "needs_decision" && x.action !== "auto" && !decisions.some((y: any) => y.n === x.n)), ...decisions];
     const ask = decisions.filter((x: any) => x.action === "needs_decision" && x.question);
     if (ask.length && clarifyRoundsLeft(ctx.task, ctx.settings) > 0) {
-      ctx.save({ fixPlan: { summary: r.data.summary, items: [...decisions, ...autoDone] } });
+      ctx.save({ fixPlan: { summary: r.data.summary, items: [...decisions, ...autoDone] }, fixPlanClarAt: (ctx.task.data.clarifications ?? []).length });
       return { status: "need_info", questions: normaliseQuestions(ask.map((x: any) => ({ question: `Comment ${x.n} (${items.find((i) => i.n === x.n)?.author}): ${x.question}`, options: x.options ?? [] })), 3), context: `While working through the comments on PR #${pr.number}` };
     }
     // still undecided after the questions: outside the ticket → reply with a new-ticket suggestion; otherwise the recommended option
@@ -501,8 +567,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     ctx.save({
       fixPlan: { summary: r.data.summary, items: final, cross },
       plan: { summary: items.every((i) => i.kind === "check") ? `Make the failing CI checks pass on PR #${pr.number}` : `Address the review feedback on PR #${pr.number}`, steps: fixes.map((x: any) => { const i = items.find((y) => y.n === x.n)!; return `Item ${x.n}${i.check ? ` (CI check "${i.check}")` : i.path ? ` (${i.path}${i.line ? `:${i.line}` : ""})` : ""}: ${x.instruction}`; }), files: [], tests: ["Add or update tests for every behaviour change"], risks: [] },
-      requirements: { acceptanceCriteria: fixes.map((x: any) => `Item ${x.n} is addressed: ${x.instruction}`) },
-      contextPack: brain,
+      // 2.4 (P2): the ticket's own criteria stay next to the items – a fix must not break what the ticket promised
+      requirements: { acceptanceCriteria: [...fixes.map((x: any) => `Item ${x.n} is addressed: ${x.instruction}`), ...design.criteria.map((c: string) => `Still true (from the ticket): ${c}`)] },
+      contextPack: [rules ? `## The team's rules\n${rules}` : "", design.doc ? `## The ticket's design document\n${design.doc}` : "", brain].filter(Boolean).join("\n\n"),
       // the implementer gets the failing CI output itself, not only the instruction
       ciFailures: items.filter((i) => i.kind === "check" && fixes.some((x: any) => x.n === i.n)).map((i) => truncate(i.body, 8000)),
     });
@@ -511,6 +578,8 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
 
   /** Make the code changes (the normal implement + test loop), only when something needs a change. */
   async fix_apply(ctx) {
+    // 2.5 (B6): the code is about to change and be tested – the folder needs its packages now (idempotent)
+    if (ctx.task.worktree && fs.existsSync(ctx.task.worktree)) { try { const { ensureNodePackages } = await import("./nodeEnv.js"); await ensureNodePackages(ctx.task.worktree, ctx.project.local.path); } catch { /* the tests report a missing package */ } }
     // A fix planned before the CI rules (W9) existed has check items without a class: "needs a person" checks
     // (baselines, evals) and lock-file updates would be handed to the code agent, which can never make them pass.
     // Look at the PR again with today's rules (fresh checks, fresh classes, fresh plan) before changing any code.
@@ -678,6 +747,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     const general: string[] = [];
     const posted: string[] = [];
     const ids: string[] = [];
+    const agreed: string[] = [];
     for (const x of plan) {
       const i = items.find((y) => y.n === x.n);
       if (!i) continue;
@@ -685,6 +755,9 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       if (x.action === "skip" || !x.reply?.trim()) continue;
       const reply = stripAttribution(`${x.reply.trim()}${x.action === "fix" && pushed ? ` (${pushed})` : ""}`);
       if (attributionHits(reply).length) continue;
+      const where = i.kind === "thread" ? `${i.path ?? ""}${i.line ? `:${i.line}` : ""}` : i.kind;
+      const asked = (String(i.body ?? "").split("\n---\n").pop() ?? "").replace(/\s+/g, " ").slice(0, 160);
+      agreed.push(`${where} (${i.author}): ${asked} → ${x.action}: ${reply.replace(/\s+/g, " ").slice(0, 200)}`);
       if (i.kind === "thread" && i.replyTo && gh.replyToReviewComment) { await gh.replyToReviewComment(d.fix.repo, d.fix.num, i.replyTo, reply); posted.push(`thread ${x.n}`); }
       else if (i.kind === "issue" && i.issue && gh.commentOnIssue) { await gh.commentOnIssue(d.fix.repo, i.issue, `${reply}\n\nIn PR #${d.fix.num}.`); posted.push(`issue #${i.issue}`); }
       else if (i.kind === "comment") general.push(`- @${i.author}: ${reply}`);
@@ -692,6 +765,8 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     }
     if (general.length && gh.commentOnPr) { await gh.commentOnPr(d.fix.repo, d.fix.num, stripAttribution(`Thanks for the review – updates:\n${general.join("\n")}`)); posted.push("one general reply"); }
     setMeta(handledKey(d.fix.repo, d.fix.num), JSON.stringify([...new Set([...handled(d.fix.repo, d.fix.num), ...ids])].slice(-500)));
+    rememberReplies(d.fix.repo, d.fix.num, agreed);
+    { const last = handledLast(d.fix.repo, d.fix.num); for (const i of items) if (i.kind === "thread" && i.lastId !== undefined && ids.includes(i.id)) last[i.id] = i.lastId; setMeta(handledLastKey(d.fix.repo, d.fix.num), JSON.stringify(last)); }
     // 21 Nov (lessons): each failing CI check fixed here – the check, its first error line and what fixed it – goes into the
     // repository's Brain; it is verified when CI goes green on the PR (ci_watch)
     if (changed) { try { ciFixLessons(ctx, items, plan); } catch { /* a lesson never breaks the push */ } }

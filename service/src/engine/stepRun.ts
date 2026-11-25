@@ -228,7 +228,11 @@ export async function runWithAskDesk(fn: (ctx: StepCtx) => Promise<import("./ste
       else kept.push(q);
     }
     if (answered.length) {
-      ctx.save({ decided: [...(ctx.task.data.decided ?? []), ...answered.map((a) => ({ ...a, at: new Date().toISOString() }))] });
+      // 2.5 (A5): one entry per question – a re-run that finds the same answers again does not add them again
+      const prev: any[] = ctx.task.data.decided ?? [];
+      const key = (q: string) => String(q ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const fresh = answered.filter((a) => !prev.some((p) => key(p.question) === key(a.question)));
+      if (fresh.length) ctx.save({ decided: [...prev, ...fresh.map((a) => ({ ...a, at: new Date().toISOString() }))] });
       logger.info("ask-desk: answered from earlier decisions", { task: ctx.task.id, n: answered.length });
     }
     if (kept.length) return { ...need, questions: kept };

@@ -978,7 +978,7 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
       const planned = sc.plan.tickets.find((t) => t.key === key);
       if (children[key] && getItem(children[key])) continue;
       const project = (planned && getProject(planned.repo)) ?? projectOfKey(key) ?? ctx.project;
-      const note = { root: ctx.task.id, ref: refOf(ctx.task), title: sc.title, wave: waveOf(key), contracts: sc.plan.contracts.filter((c) => c.producer === key || c.consumers.includes(key)), summary: sc.plan.summary };
+      const note = { root: ctx.task.id, ref: refOf(ctx.task), title: sc.title, wave: waveOf(key), contracts: sc.plan.contracts.filter((c) => c.producer === key || c.consumers.includes(key)), summary: sc.plan.summary, ...(planned?.repo ? { repo: planned.repo } : {}) };
       const child = createItem({
         projectId: project.id, source: "jira", sourceId: i.id, sourceRef: i.key, title: i.title, kind: "assigned", level: "ticket", parentId: ctx.task.id,
         areas: planned?.areas ?? [], priority: prio(i),

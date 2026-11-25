@@ -13,7 +13,7 @@
  * Anything unexpected (no session, busy → later, diverged or dirty worktree, turn failed) → the old agent path.
  */
 import fs from "node:fs";
-import { truncate } from "../../core/util.js";
+import { truncate, truncateMiddle } from "../../core/util.js";
 import { untrusted } from "../../agents/runner.js";
 import * as G from "../../git/git.js";
 import { getTask, partsOf, type Task } from "../tasks.js";
@@ -63,12 +63,14 @@ function itemLabel(i: any): string {
 }
 
 /** The fix brief for the session: the PR, its folder, each item (CI log excerpt / comment with file:line) and how to finish. */
-export function fixBrief(o: { repo: string; num: number; title?: string; folder: string; branch: string; projectId: string; items: any[]; feedback?: string[]; answers?: { questions: string[]; answer: string }[] }): string {
+export function fixBrief(o: { repo: string; num: number; title?: string; body?: string; folder: string; branch: string; projectId: string; items: any[]; feedback?: string[]; answers?: { questions: string[]; answer: string }[]; earlier?: string[] }): string {
   const checks = o.items.filter((i) => i.kind === "check");
   const rest = o.items.filter((i) => i.kind !== "check");
-  const block = (i: any) => `**Item ${i.n} – ${itemLabel(i)}**${i.url ? ` (${i.url})` : ""}\n${untrusted(i.kind === "check" ? `ci-log:${i.check}` : `comment:${i.id}`, truncate(String(i.body ?? ""), i.kind === "check" ? 12_000 : 3000))}`;
+  const block = (i: any) => `**Item ${i.n} – ${itemLabel(i)}**${i.url ? ` (${i.url})` : ""}\n${untrusted(i.kind === "check" ? `ci-log:${i.check}` : `comment:${i.id}`, (i.kind === "check" ? truncateMiddle(String(i.body ?? ""), 12_000, 0.3) : truncateMiddle(String(i.body ?? ""), 4000, 0.3)))}`;
   return [
     `Pull request #${o.num} in ${o.repo}${o.title ? ` – ${o.title}` : ""} (repository ${o.projectId}).`,
+    o.body ? `## The pull request description\n${untrusted(`pr-description:${o.num}`, truncate(o.body, 3000))}` : "",
+    o.earlier?.length ? `## Already handled in earlier rounds (do not redo; keep what was agreed)\n${o.earlier.map((x) => `- ${x}`).join("\n")}` : "",
     `Work ONLY in ${o.folder} (branch ${o.branch} – the PR's branch, already at the PR's latest commit). Do not change the other repositories in this turn; if an item needs a change there, say so in gaps.`,
     checks.length ? `## Failing CI checks (${checks.length}) – with the failing log\n${checks.map(block).join("\n\n")}` : "",
     rest.length ? `## Review comments / requests (${rest.length})\n${rest.map(block).join("\n\n")}` : "",
@@ -164,7 +166,7 @@ export async function claudeFix(ctx: StepCtx): Promise<StepResult | null> {
     }
   }
 
-  const brief = fixBrief({ repo: d.fix?.repo ?? "", num: Number(d.fix?.num ?? d.prInfo?.number ?? 0), title: d.prInfo?.title, folder: pwt, branch: part.branch ?? d.prHeadRef ?? "", projectId: ctx.project.id, items: open, feedback, answers });
+  const brief = fixBrief({ repo: d.fix?.repo ?? "", num: Number(d.fix?.num ?? d.prInfo?.number ?? 0), title: d.prInfo?.title, body: d.prInfo?.body, earlier: d.fix?.repo ? (await import("../prFix.js")).earlierRepliesFor(d.fix.repo, Number(d.fix.num)) : [], folder: pwt, branch: part.branch ?? d.prHeadRef ?? "", projectId: ctx.project.id, items: open, feedback, answers });
   const r = await hooks.leadTurn(part.id, brief, "fix");
   if (r.busy) return { status: "later", reason: "the ticket's session is working right now", retryAt: new Date(Date.now() + 2 * 60_000).toISOString() };
   if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");   // tokens and cost are added to the ticket by leadTurn

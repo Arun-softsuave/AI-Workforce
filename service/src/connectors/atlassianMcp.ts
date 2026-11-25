@@ -5,7 +5,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { readSecure, writeSecure, deleteSecure } from "../core/secureStore.js";
 import { logger } from "../core/log.js";
-import { mapJiraIssue, JIRA_FIELDS, registerJiraMcpFactory, type JiraClient } from "./jira.js";
+import { mapJiraIssue, jiraFields, registerJiraMcpFactory, type JiraClient } from "./jira.js";
 import type { WorkItem } from "./types.js";
 
 /**
@@ -153,14 +153,14 @@ export function createJiraMcpClient(site: string, cloudId: string): JiraClient {
       const out: WorkItem[] = [];
       let nextPageToken: string | undefined;
       do {
-        const r = await callAtlassian("searchJiraIssuesUsingJql", { cloudId, jql, fields: JIRA_FIELDS, maxResults: Math.min(100, max - out.length), ...(nextPageToken ? { nextPageToken } : {}) });
+        const r = await callAtlassian("searchJiraIssuesUsingJql", { cloudId, jql, fields: jiraFields(), maxResults: Math.min(100, max - out.length), ...(nextPageToken ? { nextPageToken } : {}) });
         for (const i of issues(r)) out.push(mapJiraIssue(base, i));
         nextPageToken = r?.nextPageToken;
       } while (nextPageToken && out.length < max);
       return out;
     },
     async getIssue(key) {
-      try { const r = await callAtlassian("getJiraIssue", { cloudId, issueIdOrKey: key, fields: JIRA_FIELDS }); return r?.key ? mapJiraIssue(base, r) : undefined; }
+      try { const r = await callAtlassian("getJiraIssue", { cloudId, issueIdOrKey: key, fields: jiraFields() }); return r?.key ? mapJiraIssue(base, r) : undefined; }
       catch (e: any) { if (/404|does not exist|not found/i.test(e.message)) return undefined; throw e; }
     },
     async addComment(key, text) { await callAtlassian("addCommentToJiraIssue", { cloudId, issueIdOrKey: key, commentBody: text }); },

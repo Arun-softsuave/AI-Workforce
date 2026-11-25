@@ -148,7 +148,7 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     const branch = G.uniqueBranch(repo, `aiw-rebase/${pr0.num}`);
     // 2.2 (E1): packages as a ticket's folder gets them (lockfile env / own install, asynchronous) – no blocking npm ci
     const wt = G.createWorktree(repo, ctx.project.id, jobFolderId(ctx.task.id, "rebase", pr0.num), branch, headSha, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
-    { const { ensureNodePackages } = await import("../nodeEnv.js"); await ensureNodePackages(wt, repo); }
+    // 2.5 (B6): packages are installed only when a conflict must be resolved and tested (rebase_apply) – a clean merge needs none
     ctx.task = { ...ctx.task, worktree: wt, branch };
     ctx.save({ rebase: { ...info, wt, ahead: 0 }, baseSha: headSha });
     return done(`PR #${pr0.num} checked out`);
@@ -239,6 +239,8 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       }
     }
     const big = !simple;
+    // 2.5 (B6): now that the conflicts are resolved by an agent and tested, the folder needs its packages
+    { const { ensureNodePackages } = await import("../nodeEnv.js"); await ensureNodePackages(wt, ctx.project.local.path); }
     const blocks = big
       ? `Conflicted files (${names.length}) – open each one with Read:\n${names.map((n) => `- ${n}`).join("\n")}`
       : files.map((f) => `### ${f.path}\n${untrusted(`conflict:${f.path}`, truncate(fs.readFileSync(path.join(wt, f.path), "utf8"), 8000))}`).join("\n\n");

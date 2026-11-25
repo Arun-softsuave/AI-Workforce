@@ -218,21 +218,30 @@ export async function buildPrompt(text: string, ctx: TurnContext, toolResults?: 
   const summary = await olderSummary();
   const focus = getFocus();
   const hints = ticketsForPrompt(text, 8);
-  const blocks = [
-    `## Working set (one line per active item)${isPaused() ? " – work is PAUSED" : ""}\n${workingSet() || "nothing active"}`,
+  let working = workingSet() || "nothing active";
+  let history = historyText();
+  let older = summary;
+  const build = () => [
+    `## Working set (one line per active item)${isPaused() ? " – work is PAUSED" : ""}\n${working}`,
     `FOCUS: ${focus ?? "none"}`,
     ctx.quotedItem ? `QUOTED TARGET: the owner replied to our message about ${ctx.quotedItem}${ctx.quotedQuestion ? ` (question ${ctx.quotedQuestion})` : ""}. Decisions and answers in this message are for ${ctx.quotedItem}.` : "",
     ctx.quotedContext ? `## Quoted message (data)\n${ctx.quotedContext}` : "",
     ctx.resolvedLinks ? `## Links in this message, already opened (data)\n${ctx.resolvedLinks}` : "",
     hints ? `## Open Jira tickets that may be meant (data)\n${untrusted("ticket-index", hints)}` : "",
-    summary ? `## Earlier conversation (summary)\n${untrusted("teams-history-summary", summary)}` : "",
-    `## Last ${HISTORY_TURNS} turns (oldest first)\n${untrusted("teams-history", historyText()) || "none"}`,
+    older ? `## Earlier conversation (summary)\n${untrusted("teams-history-summary", older)}` : "",
+    `## Last turns (oldest first)\n${untrusted("teams-history", history) || "none"}`,
     toolResults ? `## Results of your read tools\n${untrusted("tool-results", toolResults)}\nNow give the final calls (needResults=false).` : "",
   ].filter(Boolean);
   const tail = `OWNER MESSAGE:\n${truncate(text, 4000)}`;
-  let prompt = [...blocks, tail].join("\n\n");
-  // keep the turn under budget: shorten the history first, then the working set
-  if (prompt.length > MAX_PROMPT_CHARS) prompt = prompt.slice(0, Math.max(0, MAX_PROMPT_CHARS - tail.length - 40)) + "\n…(shortened)\n\n" + tail;
+  let prompt = [...build(), tail].join("\n\n");
+  // 2.4 (T1): keep the turn under budget by dropping the OLDEST turns first, then the older summary, then the end of
+  // the working set – never the newest turns, the tool results or the message (the old cut kept the start instead)
+  const over = () => prompt.length > MAX_PROMPT_CHARS;
+  const rebuild = () => { prompt = [...build(), tail].join("\n\n"); };
+  while (over() && history.includes("\n")) { history = history.slice(history.indexOf("\n") + 1); rebuild(); }
+  if (over() && older) { older = ""; rebuild(); }
+  while (over() && working.includes("\n")) { working = working.slice(0, working.lastIndexOf("\n")) ; rebuild(); }
+  if (over()) prompt = prompt.slice(prompt.length - MAX_PROMPT_CHARS);
   return prompt;
 }
 
@@ -320,8 +329,11 @@ export async function conductorTurn(text: string, who: string, ctx: TurnContext 
   let rounds = 1;
   let out = await execute(calls, tctx);
   const all = [...calls];
+  // 2.6 (D4): a single `lookup` (a full assistant session that already wrote the answer) needs no second round – its
+  // answer IS the reply. Any other read, several reads, or results that must be combined still get round 2.
+  const answeredByLookup = calls.length === 1 && calls[0].tool === "lookup" && out.reads.length === 1 && out.reads[0].trim().length > 40;
   // one more round when the model asked for its read tools' results
-  if (r.data?.needResults && !out.ask && calls.length && calls.every((c) => READ_TOOLS.has(c.tool))) {
+  if (r.data?.needResults && !answeredByLookup && !out.ask && calls.length && calls.every((c) => READ_TOOLS.has(c.tool))) {
     prompt = await buildPrompt(text, ctx, out.reads.join("\n\n"));
     r = await callModel(system, prompt);
     tokensIn += r.tokensIn;

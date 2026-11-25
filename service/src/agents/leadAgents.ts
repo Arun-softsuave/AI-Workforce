@@ -137,7 +137,7 @@ export const LEAD_SUBAGENTS: Record<string, LeadSubagent> = {
     description: "Classifies a failing CI check, makes the smallest fix in the repository and re-runs that check locally.",
     prompt: [
       HELPER,
-      "You fix one failing CI check. First classify it from its log and the repository's CI workflow (.github/workflows):",
+      "You fix one failing CI check. When the brief already gives the check's class (the system classified it from the log in code), use that class – do not classify it again. Only without one, classify it from its log and the repository's CI workflow (.github/workflows):",
       "- base: it also fails on the base branch – not this change's fault; do not fix it, report it.",
       "- human: a baseline / golden / snapshot re-record, a paid evaluation, a deployment step, or a missing / wrong secret or credential – never fake it; report the one thing a person must do.",
       "- flaky: a runner or network problem (cancelled, timed out, ECONNRESET, ETIMEDOUT, rate limit, no space left, exit code 137) – report it for one re-run; red again means real.",

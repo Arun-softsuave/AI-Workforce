@@ -1,4 +1,5 @@
 import { slotPlan } from "../kernel/slots.js";
+import { phaseCost } from "../engine/budget.js";
 import { db, getMeta } from "../core/db.js";
 import { loadSettings } from "../core/config.js";
 import { safeJson } from "../core/util.js";
@@ -347,6 +348,8 @@ export interface BoardCard {
   id: string; ref: string; title: string; size: string | null; state: State; label: string; tone: Tone; stage: StageKey;
   now: string; parts: { repo: string; pct: number; state: string }[]; prs: { url: string; label: string }[];
   tokens: number; cost: number; updated: string; ticketUrl?: string;
+  /** 2.6 (G6): tokens (billed), cost and minutes per phase. */
+  phases?: { phase: string; tokens: number; cost: number; minutes: number }[];
   /** The ticket's status in Jira right now (e.g. "In Progress", "Blocked"). */
   jiraStatus?: string;
   /** Dashboard v2: the sprint / epic / batch it belongs to, its wave, merge position and the PR it is stacked on. */
@@ -382,6 +385,8 @@ export function boardCard(t: Task): BoardCard {
     prs: prUrls(t).map((url) => ({ url, label: prLabel(url) })),
     tokens: t.tokens_used + parts.reduce((n, p) => n + p.tokens_used, 0),
     cost: Math.round((t.cost_usd + parts.reduce((n, p) => n + p.cost_usd, 0)) * 100) / 100,
+    // 2.6 (G6): where this ticket's tokens and time went, per phase (billable tokens)
+    phases: phaseCost([t.id, ...parts.map((p) => p.id)]),
     updated: t.updated_at, ticketUrl: t.data.ticket?.url, jiraStatus: t.source === "jira" ? t.data.ticket?.status : undefined, ...scopeOfCard(t),
   };
 }

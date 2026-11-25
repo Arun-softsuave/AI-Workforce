@@ -76,7 +76,15 @@ export async function ticketDetail(key: string): Promise<string> {
   const t = getTask(key.toUpperCase());
   if (!t) return `No ticket ${key} here.`;
   const out = [await ticketStatus(t)];
-  try { const DD = await import("../knowledge/designDoc.js"); const s = DD.summary(t.id); if (s) out.push(`**Design document (summary)**\n${s}`); } catch { /* no document */ }
+  try {
+    const DD = await import("../knowledge/designDoc.js");
+    const id = t.data?.leadId ?? t.id;
+    const s = DD.summary(id);
+    if (s) out.push(`**Design document (summary)**\n${s}`);
+    // 2.4 (T3): the decisions themselves, not only how many there are
+    const decisions = DD.readDoc(id)?.sections.Decisions.trim();
+    if (decisions) out.push(`**Decisions**\n${truncate(decisions, 2500)}`);
+  } catch { /* no document */ }
   const ev: any[] = t.data.criteriaEvidence ?? t.data.leadResult?.criteria ?? [];
   if (ev.length) out.push(`**Acceptance criteria – evidence**\n${ev.map((e) => `- ${e.criterion}: ${truncate(e.evidence, 200)}`).join("\n")}`);
   const gaps: string[] = t.data.leadResult?.gaps ?? [];
@@ -155,7 +163,7 @@ export async function askSession(key: string, question: string): Promise<string>
   if (!t) return `No ticket ${key} here.`;
   const CL = await import("../engine/steps/claudeLead.js");
   if (!CL.leadOf(t.id)?.data?.lead?.sessionId) return `${refOf(t)} has no Claude session (it runs on the fixed steps) – answer from ticket_detail instead.`;
-  const r = await CL.leadTurn(t.id, question, "chat");
+  const r = await CL.leadTurn(t.id, question, "chat", { answerAsText: true });
   if (r.busy) { const { queueLeadMessage } = await import("../agents/tools/leadTools.js"); queueLeadMessage(t.id, question); return `${refOf(t)}'s session is working right now – the question was passed to it and it will answer in Teams.`; }
   if (!r.ok) return `Could not reach ${refOf(t)}'s session: ${truncate(r.error ?? "unknown", 200)}`;
   return r.text?.trim() ? truncate(r.text.trim(), 3000) : `${refOf(t)}'s session answered in Teams directly.`;

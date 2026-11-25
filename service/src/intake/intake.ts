@@ -20,7 +20,7 @@ import { runTimed } from "../core/timers.js";
 export type EventType = "assigned" | "unassigned" | "description_changed" | "status_changed" | "closed" | "ready_for_qa" | "epic_created" | "deleted";
 export interface GateEvent { type: EventType; item: WorkItem; idemKey: string }
 
-interface Snapshot { issue_id: string; desc_hash: string; fields_hash: string; assignee: string | null; status: string | null; issue_key: string; summary: string }
+interface Snapshot { issue_id: string; desc_hash: string; fields_hash: string; assignee: string | null; status: string | null; issue_key: string; summary: string; updated_at?: string | null }
 
 const descHash = (i: WorkItem) => sha256(i.description.trim());
 const fieldsHash = (i: WorkItem) => sha256(JSON.stringify([i.title, i.description.trim(), i.priority, i.labels, i.status, i.assignee]));
@@ -33,7 +33,10 @@ export function diffItem(prev: Snapshot | undefined, item: WorkItem, me: string,
   // Finished tickets never start work, even if they are (re)assigned to me.
   if (mine && item.statusCategory !== "done" && (!prev || prev.assignee !== me)) ev.push({ type: "assigned", item, idemKey: k("assigned") });
   if (prev && prev.assignee === me && !mine) ev.push({ type: "unassigned", item, idemKey: k("unassigned") });
-  if (prev && prev.desc_hash !== descHash(item)) ev.push({ type: "description_changed", item, idemKey: k("description_changed") });
+  // 2.4: a real edit also moves Jira's `updated`. A different hash with the same `updated` means OUR text conversion
+  // changed (richer links, tables, images) – the snapshot is refreshed, nothing is re-triaged or re-planned.
+  const edited = !prev?.updated_at || !item.updated || prev.updated_at !== item.updated;
+  if (prev && prev.desc_hash !== descHash(item) && edited) ev.push({ type: "description_changed", item, idemKey: k("description_changed") });
   if (prev && prev.status !== item.status) {
     ev.push({ type: item.statusCategory === "done" ? "closed" : "status_changed", item, idemKey: k(item.statusCategory === "done" ? "closed" : "status_changed") });
   }
@@ -64,7 +67,11 @@ function recordEvent(e: GateEvent, projectId: string): boolean {
   return r.changes > 0;
 }
 
-const ticketData = (i: WorkItem) => ({ key: i.key, id: i.id, title: i.title, description: i.description, url: i.url, status: i.status, priority: i.priority, labels: i.labels, comments: i.comments ?? [], ...(i.parentKey ? { parentKey: i.parentKey, parentType: i.parentType } : {}), ...(i.links?.length ? { links: i.links } : {}) });
+const ticketData = (i: WorkItem) => ({ key: i.key, id: i.id, title: i.title, description: i.description, url: i.url, status: i.status, priority: i.priority, labels: i.labels, comments: i.comments ?? [], ...(i.parentKey ? { parentKey: i.parentKey, parentType: i.parentType } : {}), ...(i.links?.length ? { links: i.links } : {}),
+  // 2.4: everything else the ticket says reaches the agents (ticketText)
+  ...(i.parentTitle ? { parentTitle: i.parentTitle } : {}), ...(i.linkedIssues?.length ? { linkedIssues: i.linkedIssues } : {}),
+  ...(i.acceptanceCriteria ? { acceptanceCriteria: i.acceptanceCriteria } : {}), ...(i.attachments?.length ? { attachments: i.attachments } : {}),
+  ...(i.subtasks?.length ? { subtasks: i.subtasks } : {}), ...(i.fixVersions?.length ? { fixVersions: i.fixVersions } : {}), issueType: i.issueType });
 const priorityOf = (i: WorkItem) => PRIORITY_RANK[i.priority ?? "Medium"] ?? 3;
 
 /** Route a project's items into tasks. Returns tasks created in this pass. */
@@ -168,7 +175,11 @@ const AFTER_PR = ["PR_OPEN", "BLOCKED", "MERGED", "CLOSED"];
 async function applyDescriptionChange(t: Task, i: WorkItem, major: boolean, idemKey: string): Promise<void> {
   {
     {
-      if (t.state === "NEEDS_INFO" || t.state === "DETECTED" || t.state === "TRIAGED") {
+      if (t.state === "NEEDS_INFO" && (!major || (t.data.needInfoFrom && t.data.needInfoFrom !== "triage"))) {
+        // 2.4: a typo fix (or an edit while a step or the lead waits for your answers) keeps the open questions –
+        // only the ticket text is refreshed; nothing is re-triaged or asked again
+        mergeData(t.id, { ticket: ticketData(i) });
+      } else if (t.state === "NEEDS_INFO" || t.state === "DETECTED" || t.state === "TRIAGED") {
         mergeData(t.id, { ticket: ticketData(i), questions: null });
         if (t.state === "NEEDS_INFO") transition(t.id, "DETECTED", "ticket updated – re-triage");
       } else if (t.state === "AWAITING_APPROVAL" && major) {
@@ -285,7 +296,17 @@ async function checkDeletedIssues(): Promise<void> {
   const jira = clients.jira();
   if (!jira) return;
   const active = (db().prepare("SELECT id FROM tasks WHERE source='jira' AND state NOT IN ('DONE','CANCELLED','FAILED')").all() as any[]).map((r) => getTask(r.id)!).filter(Boolean);
+  // 2.6 (E3): ONE search for all active keys (was one Jira call per task); only a key the search does not return is
+  // looked up on its own before it is treated as deleted – a search hiccup never cancels work
+  const keys = [...new Set(active.map((t) => jiraKey(t)).filter((k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k)))];
+  const found = new Set<string>();
+  for (let i = 0; i < keys.length; i += 80) {
+    const chunk = keys.slice(i, i + 80);
+    try { for (const it of await jira.search(`key in (${chunk.join(",")})`, chunk.length)) found.add(it.key); }
+    catch { for (const k of chunk) found.add(k); }      // search failed: treat them as present this round
+  }
   for (const t of active) {
+    if (found.has(jiraKey(t))) continue;
     const issue = await jira.getIssue(jiraKey(t));
     if (!issue) {
       await cancelTask(t.id, "ticket deleted");

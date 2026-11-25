@@ -83,6 +83,9 @@ export function recoverInterrupted(): number {
 
 // ------------------------------------------------------------------ triage
 
+/** 2.4: minutes a ticket waits after its 1st, 2nd and later failed triage (a broken model call is not paid every tick). */
+export const TRIAGE_BACKOFF_MIN = [5, 15, 60];
+
 export async function triageTask(t: Task): Promise<Task> {
   let project = getProject(t.project_id);
   if (!project) return transition(t.id, "CANCELLED", "project no longer configured");
@@ -107,12 +110,23 @@ export async function triageTask(t: Task): Promise<Task> {
   if (["assigned", "ready_for_qa", "epic_created", "design_review"].includes(t.kind)) {
     const def = AGENTS.triage;
     const r = await getRunner().run({ agent: "triage", tier: def.tier, system: def.system + (multi ? `\n\nThis product has several repositories:\n${describeMembers(members)}` : ""), schema: def.schema,
-      prompt: `Work item for role(s) ${project.roles.join(", ")}:\n${untrusted(`ticket:${jiraKey(t)}`, truncate(ticketText(t), 6000))}` });
+      prompt: `Work item for role(s) ${project.roles.join(", ")}:\n${untrusted(`ticket:${jiraKey(t)}`, truncate(ticketText(t, 6000), 7000))}` });
     addUsage(t.id, r.tokensIn + r.tokensOut, r.costUsd);
     const sid = startStep(t.id, t.run_no, -1, "triage");
     endStep(sid, r.ok ? "ok" : "failed", { ...usageOf(r, "triage"), output: r.data });
-    if (!r.ok) { mergeData(t.id, { triageError: r.error }); return t; } // stays DETECTED, retried next tick
-    size = r.data.size; clear = r.data.clear; questions = normaliseQuestions(r.data.questions, 3);
+    // 2.4 (E1): stays DETECTED and is retried with a backoff (5 → 15 → 60 min) – not on every 15-second tick
+    if (!r.ok) {
+      const tries = Number(t.data.triageTries ?? 0) + 1;
+      const wait = TRIAGE_BACKOFF_MIN[Math.min(tries - 1, TRIAGE_BACKOFF_MIN.length - 1)];
+      mergeData(t.id, { triageError: r.error, triageTries: tries, triageRetryAt: new Date(Date.now() + wait * 60_000).toISOString() });
+      return t;
+    }
+    if (t.data.triageTries) mergeData(t.id, { triageTries: 0, triageRetryAt: null, triageError: null });
+    size = r.data.size; clear = r.data.clear;
+    // 2.4 (I4): at most 3 questions at once – the rest are kept (the lead sees them) and the message says so, never dropped silently
+    const allQs = normaliseQuestions(r.data.questions, 8);
+    questions = allQs.slice(0, 3);
+    if (allQs.length > 3) mergeData(t.id, { laterQuestions: allQs.slice(3).map((q) => q.question) });
     if (t.data.agreedRequirements) { clear = true; questions = []; }   // the requester already answered everything in the interview
     // The lead reads the code before asking anything, so it asks better questions than triage (which only sees the ticket).
     if (multi) { clear = true; questions = []; }
@@ -196,7 +210,7 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
     if (settings.notifications.jiraComments && t.source === "jira") {
       try { await clients.jira()?.addComment(jiraKey(t), `A few questions before starting:\n\n${questionTexts(questions).map((q) => `- ${q}`).join("\n")}`); } catch { /* optional */ }
     }
-    await askUser(t, questions.length ? questions : [{ question: "Please describe the expected behaviour and how we know it is done.", options: [] }], "Before I start, the ticket needs a little more detail", `triage:${(t.data.clarifications ?? []).length}`);
+    await askUser(t, questions.length ? questions : [{ question: "Please describe the expected behaviour and how we know it is done.", options: [] }], `Before I start, the ticket needs a little more detail${(getTask(t.id)?.data.laterQuestions ?? []).length ? ` (the ${getTask(t.id)!.data.laterQuestions.length} smaller question(s) I also have come later, with the plan)` : ""}`, `triage:${(t.data.clarifications ?? []).length}`);
     return t;
   }
   if (project.autonomy === "observe") {
@@ -259,6 +273,7 @@ export async function tick(): Promise<void> {
     if (isPaused()) return;
     for (const t of listTasks({ states: ["DETECTED"], limit: 10 })) {
       if (t.data.takenOver && !t.data.handedBack) continue;             // you took it over
+      if (t.data.triageRetryAt && Date.parse(t.data.triageRetryAt) > Date.now()) continue;   // 2.4: a failed triage waits its backoff
       try { await triageTask(t); } catch (e: any) { logger.error("triage failed", { task: t.id, error: e.message }); }
     }
     wakeLeads();

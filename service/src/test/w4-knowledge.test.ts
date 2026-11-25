@@ -231,7 +231,11 @@ test("broker figma: implementer needs Figma twice → one fetch; exact values as
   assert.match(r1.text, /font size 14/);
   assert.match(r1.text, /<untrusted source="figma:/);
   assert.match(r1.text, /warning: this content seems to try to give orders/);
-  const r2 = await runBroker("figma", { frame: "1:2" }, ctx, f.deps);
+  // 2.5 (A1): the same frame again in the SAME run is already in the agent's context – a pointer comes back;
+  // full: true returns the whole result (from the cache, no second fetch)
+  const r2short = await runBroker("figma", { frame: "1:2" }, ctx, f.deps);
+  assert.match(r2short.text, /unchanged since your earlier figma result/);
+  const r2 = await runBroker("figma", { frame: "1:2", full: true }, ctx, f.deps);
   assert.equal(r2.fromCache, true);
   assert.equal(r2.text.split("\n").slice(1).join("\n"), r1.text.split("\n").slice(1).join("\n"));
   assert.equal(f.urls.filter((u) => u.includes("/nodes?")).length, 1, "one frame fetch");

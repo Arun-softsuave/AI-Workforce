@@ -261,6 +261,8 @@ async function review(ctx: StepCtx, t: Task, sides: SideInput[], their: TheirSid
   const diffOf = (s: SideInput) => { try { return truncate(G.diffAgainst(s.dir, s.baseSha!), 20_000); } catch { return ""; } };
   const r = await ctx.agent("integration-reviewer", [
     S.ticketBlock(t),
+    // 2.4 (P7): this ticket's decisions and contract – what the two changes are measured against
+    S.designDocFor(t, "review"),
     `## Related ticket ${hit.ref} in ${hit.projectId} (another ticket – related because: ${hit.why.join("; ")})`,
     `## Acceptance criteria of this ticket\n${JSON.stringify(t.data.requirements?.acceptanceCriteria ?? [], null, 1)}`,
     stat.length ? `## Static findings from a code scan (they already count – confirm or refute each, then look for what a scan cannot see)\n${staticLines(stat).join("\n")}` : "",

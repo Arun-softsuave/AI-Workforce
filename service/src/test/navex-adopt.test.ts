@@ -229,11 +229,11 @@ test("build session: starts fresh from the handoff, the plan sections and the pr
   assert.match(p, /feat\/N-6\/notes/, "its folders and branch");
 });
 
-test("fix session: a new fix job starts fresh from the handoff and the fix sections; its follow-up rounds resume it", () => {
+test("fix session: a new fix job starts fresh from the handoff and the fix sections; its follow-up rounds resume it", async () => {
   const { lead: t, part } = lead("N-7");
   createDoc(t.id, { title: "Order notes", sections: { "Approach": "FIX-NEEDS-APPROACH", "Inputs from you": "INPUT-LINE", "Open questions": "OPEN-Q" } });
   writeHandoff(t.id, "build", "HANDOFF-FOR-FIXES");
-  const p = fixSessionPrompt(t, [part], "## Work on your pull request\nFix the lint error.", "## What you already know about the code\nNOTE");
+  const p = await fixSessionPrompt(t, [part], "## Work on your pull request\nFix the lint error.", "## What you already know about the code\nNOTE");
   assert.match(p, /^## Work on your pull request/);
   assert.match(p, /HANDOFF-FOR-FIXES/);
   assert.match(p, /FIX-NEEDS-APPROACH/);
@@ -262,13 +262,13 @@ test("helpers: the design-checker only with Figma frames; chat turns get the rea
   for (const n of ["explorer", "planner", "memory-keeper", "reviewer", "qa-verifier", "design-checker"]) assert.ok(LEAD_SUBAGENTS[n].tools?.includes("Skill"), `${n} can load a lead-kit skill`);
 });
 
-test("models: planner and ci-fixer on sonnet; builders and reviewer keep the lead's model; report-writer and goldfish small", () => {
+test("models: planner and ci-fixer on sonnet; builders and reviewer keep the lead's model; report-writer and goldfish on medium (2.4: quality first)", () => {
   assert.equal(LEAD_SUBAGENTS.planner.model, "sonnet");
   assert.equal(LEAD_SUBAGENTS["ci-fixer"].model, "sonnet");
   for (const n of ["backend-dev", "frontend-dev", "reviewer"]) assert.equal(LEAD_SUBAGENTS[n].model, undefined, `${n} inherits`);
-  assert.equal(AGENTS["report-writer"].tier, "small");
-  assert.equal(goldfishTier("S"), "small");
-  assert.equal(goldfishTier("M"), "small");
+  assert.equal(AGENTS["report-writer"].tier, "medium");
+  assert.equal(goldfishTier("S"), "medium");
+  assert.equal(goldfishTier("M"), "medium");
   assert.equal(goldfishTier("L"), "medium");
   // the checklists live in the lead-kit skills, pointed to by name
   assert.match(LEAD_SUBAGENTS.reviewer.prompt, /skill aiw-quality-checks/);
@@ -276,14 +276,14 @@ test("models: planner and ci-fixer on sonnet; builders and reviewer keep the lea
   assert.match(LEAD_SUBAGENTS["frontend-dev"].prompt, /skill aiw-design-check/);
 });
 
-test("goldfish: a size-S ticket gets one round (its profile), on the small model", async () => {
+test("goldfish: a size-S ticket gets one round (its profile), on the medium tier (2.4)", async () => {
   const { lead: t } = lead("N-8", "S");
   createDoc(t.id, { title: "Small", sections: { "Approach": "Change one label.", "Tests": "label test" } });
   const reqs: AgentRequest[] = [];
   setRunner({ run: async (req): Promise<AgentResult> => { reqs.push(req); return { ok: true, data: { ready: true, understanding: "Change a label.", questions: [] }, text: "", tokensIn: 1, tokensOut: 1, costUsd: 0 } as any; } });
   const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder: {} });
   assert.match(text(await h.goldfish_review({})), /round 1/);
-  assert.equal(reqs[0].tier, "small");
+  assert.equal(reqs[0].tier, "medium");
   assert.match(text(await h.goldfish_review({})), /Round limit reached \(1\)/);
 });
 

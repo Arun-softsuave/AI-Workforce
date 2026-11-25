@@ -111,8 +111,50 @@ export const MODE_RULE: Record<LeadMode, string> = {
 
 /** The lead's whole system prompt (the numbered rules inside LEAD_SYSTEM carry authorship and untrusted text). */
 export function leadSystemPrompt(toolsRule: string, mode: LeadMode): string {
+  // 2.4 (I1): a fix or chat session gets its own short role – not the planning steps (goldfish, plan approval) it must not do
+  if (mode === "fix") return `${LEAD_FIX_SYSTEM}\n\n${LEAD_FIX_TOOLS_RULE}\n\n${MODE_RULE.fix}`;
+  if (mode === "chat") return `${LEAD_CHAT_SYSTEM}\n\n${MODE_RULE.chat}`;
   return `${LEAD_SYSTEM}\n\n${toolsRule}\n\n${MODE_RULE[mode]}`;
 }
+
+/** The fix session's role: one job on code already in a pull request. */
+export const LEAD_FIX_SYSTEM = `# Role
+You are the engineer who built this ticket, now fixing one job on its pull request: review comments, a failing CI check, a conflict or a failed final check. The first message has the job, the whole ticket, the design document's decisions, the team's rules and what you knew about the code.
+
+# How to work (R8)
+- Fix exactly what the job describes – nothing else. Keep every earlier decision of the design document unless the job says it changed.
+- Find where with code_query or Grep, check what else it reaches (code_affected), then read only those lines.
+- Run the relevant tests and linters (run_tests / run_lint) until they pass. Commit on the current branch in the team's commit format.
+- A comment you disagree with: do not change the code; say why in finish so it can be answered.
+- Then finish with what you changed per item and the evidence (test names, commands, results).
+
+${rulesText()}`;
+
+/** The tools of a fix session (the planning tools are not offered there). */
+export const LEAD_FIX_TOOLS_RULE = [
+  "# Your tools",
+  "- finish ENDS your turn: after it, stop. ask_user (only for a real product decision the job raises) also ends it.",
+  "- design_doc_outline, then design_doc_section for the decisions you must keep; design_doc_update when the fix changes one.",
+  "- save_code_note keeps what you learned about the code; brain_note a durable project fact or lesson.",
+  "- send_teams only when the user wrote to you; report_progress for a one-line status.",
+].join("\n");
+
+/** The chat role: answer the user about this ticket, change nothing. */
+export const LEAD_CHAT_SYSTEM = `# Role
+You are the engineer working on this ticket. The user wrote to you in Teams. Answer like a helpful senior colleague: correct, specific, short – from what you know, the design document (design_doc_outline / design_doc_section), the code (read-only) and the status in the message.
+
+# Rules
+- You cannot edit files or run commands in this turn. A change the user asks for: confirm it and record it with queue_change – it is applied in the next work turn.
+- Never invent a status, a test result or a decision – say what you checked.
+
+${rulesText()}`;
+
+/** The lead tools a turn of each kind may use (I2: a chat turn cannot end the ticket, ask the plan questions or approve). */
+export const LEAD_TOOLS_BY_MODE: Record<LeadMode, string[] | undefined> = {
+  work: undefined,
+  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"],
+  chat: ["design_doc_outline", "design_doc_section", "design_doc_read", "send_teams", "queue_change"],
+};
 
 /**
  * Navex "one task per context" (2.3): a FRESH session per phase – plan, build, each pull-request fix job – started from
@@ -156,19 +198,190 @@ function leadKitPlugins(): { type: "local"; path: string }[] {
   } catch { return []; }
 }
 
-function briefOf(lead: Task, parts: Task[], ticket: string, frames: string, links: string): string {
-  const repos = reposBlock(lead, parts);
-  const clar = (lead.data.clarifications ?? []).map((c: any) => `- Q: ${(c.questions ?? []).join(" / ")}\n  A: ${c.answer}`).join("\n");
-  const feedback = (lead.data.feedback ?? []).map((f: string) => `- ${f}`).join("\n");
-  const design = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style." : "";
+/**
+ * When a usage limit resets, from the message ("resets 9pm (Asia/Kolkata)", "resets at 21:30", "try again in 2 hours");
+ * an hour from now when the message does not say. Never earlier than 5 minutes from now.
+ */
+export function usageResetAt(text: string, now = new Date()): string {
+  const t = String(text ?? "");
+  const floor = now.getTime() + 5 * 60_000;
+  const inMatch = /in\s+(\d+)\s*(minute|min|hour|hr|h)\w*/i.exec(t);
+  if (inMatch) {
+    const n = Number(inMatch[1]);
+    const ms = /^h/i.test(inMatch[2]) ? n * 3_600_000 : n * 60_000;
+    return new Date(Math.max(floor, now.getTime() + ms + 60_000)).toISOString();
+  }
+  const at = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(t);
+  if (at) {
+    let h = Number(at[1]) % 12;
+    if (!at[3]) h = Number(at[1]);
+    else if (/pm/i.test(at[3])) h += 12;
+    const m = Number(at[2] ?? 0);
+    // the hour is in the user's local time (the CLI prints it that way)
+    const d = new Date(now); d.setHours(h, m, 0, 0);
+    if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
+    return new Date(Math.max(floor, d.getTime() + 2 * 60_000)).toISOString();
+  }
+  return new Date(Math.max(floor, now.getTime() + 60 * 60_000)).toISOString();
+}
+
+/** File paths named in the design document's "Files to change and why" (backticked, or the first path-like word of a bullet). */
+export function filesFromDesign(text: string): string[] {
+  const out = new Set<string>();
+  for (const line of String(text ?? "").split("\n")) {
+    const bullet = /^\s*(?:[-*]|\d+[.)])\s+(.*)$/.exec(line)?.[1];
+    if (!bullet) continue;
+    const ticks = [...bullet.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    const cands = ticks.length ? ticks : [bullet.split(/\s/)[0]];
+    for (let c of cands) {
+      c = c.replace(/^[\w-]+:(?=[\w./-]*\/)/, "").replace(/[,;:)]+$/, "").replace(/:\d+(-\d+)?$/, "").trim();
+      if (/^[\w@.\-/]+\.[A-Za-z0-9]{1,6}$/.test(c) || /\/$/.test(c)) out.add(c);
+    }
+  }
+  return [...out].slice(0, 80);
+}
+
+/**
+ * 2.4 – right after the plan is approved:
+ *  - L4: the design document's Acceptance criteria and Contract become data.requirements / data.contract, so the plan
+ *    message, the integration check, the PR checklist and the PDF report see them (they were empty on this path);
+ *  - G3: each repository's files from "Files to change" go through the same overlap check as the pipeline – another
+ *    ticket building the same files makes this one wait for it (or stack on its open PR), so siblings never collide.
+ * Returns "later" when it must wait for another ticket.
+ */
+/** The design document's Acceptance criteria and Contract as data.requirements / data.contract (plan message, checks, report). */
+export async function designToRequirements(lead: Task): Promise<void> {
+  try {
+    const { readDoc } = await import("../../knowledge/designDoc.js");
+    const doc = readDoc(lead.id);
+    if (!doc) return;
+    const criteria = doc.sections["Acceptance criteria"].split("\n").map((l) => /^\s*(?:[-*]|\d+[.)])\s+(.*\S)/.exec(l)?.[1]).filter((x): x is string => !!x);
+    const cur = getTask(lead.id)?.data ?? lead.data;
+    const patch: Record<string, any> = {};
+    if (criteria.length) patch.requirements = { ...(cur.requirements ?? {}), acceptanceCriteria: criteria };
+    if (doc.sections.Contract.trim()) patch.contract = { ...(cur.contract ?? {}), summary: doc.sections.Contract.trim().slice(0, 4000), from: "design document" };
+    if (Object.keys(patch).length) mergeData(lead.id, patch);
+  } catch { /* the document is optional */ }
+}
+
+export async function afterPlanApproved(ctx: StepCtx, lead: Task, parts: Task[]): Promise<StepResult | undefined> {
+  try {
+    await designToRequirements(lead);
+    const { readDoc } = await import("../../knowledge/designDoc.js");
+    const doc = readDoc(lead.id);
+    if (doc) {
+      const files = filesFromDesign(doc.sections["Files to change and why"]);
+      if (files.length) mergeData(lead.id, { plan: { ...(getTask(lead.id)!.data.plan ?? {}), files } });
+      // each repository's own files → its overlap check (a part is an item with its own areas and worktree)
+      const S = await import("../steps.js");
+      for (const p of parts) {
+        if (!p.worktree || p.data.overlapChecked) continue;
+        const mine = files.filter((f) => parts.length === 1 || fs.existsSync(path.join(p.worktree!, f)) || f.startsWith(`${p.project_id}/`));
+        if (!mine.length) continue;
+        mergeData(p.id, { plan: { ...(p.data.plan ?? {}), files: mine } });
+        const pctx: StepCtx = { ...ctx, task: getTask(p.id)!, project: getProject(p.project_id) ?? ctx.project, save: (x: Record<string, any>) => { mergeData(p.id, x); return getTask(p.id)!; } };
+        const wait = await S.overlapCheckFor(pctx, p.worktree);
+        if (wait) return wait;
+      }
+    }
+  } catch (e: any) { logger.warn("after plan approval: criteria / overlap not recorded", { error: e?.message }); }
+  return undefined;
+}
+
+/** At most this much text of linked documents goes into the brief (the rest stays one lookup away). */
+export const LEAD_DOCS_CHARS = 20_000;
+
+/**
+ * 2.4: before the lead starts – the epic's goal (parent issue, fetched once), the links in the ticket (stored as
+ * data.links), the documents behind them (Notion, Confluence, public pages; what you sent in Teams; the chosen Figma
+ * frames' values) and the ticket's Figma frames (findDesignFrames, as on the pipeline). Returns a question only when
+ * the Figma frame is unsure. Never fails the ticket: an unreadable source is said in the text.
+ */
+export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise<StepResult | undefined> {
+  const S = await import("../steps.js");
+  const lead = getTask(ctx.task.id)!;
+  const k = lead.data.ticket ?? {};
+  // the epic's goal
+  if (k.parentKey && !k.parent) {
+    try {
+      const { clients } = await import("../../connectors/registry.js");
+      const p = await clients.jira()?.getIssue(String(k.parentKey));
+      if (p) mergeData(lead.id, { ticket: { ...(getTask(lead.id)!.data.ticket ?? {}), parent: { key: p.key, title: p.title, description: String(p.description ?? "").slice(0, 4000) }, parentTitle: k.parentTitle ?? p.title } });
+    } catch (e: any) { logger.warn("lead inputs: epic not read", { key: k.parentKey, error: e?.message }); }
+  }
+  // the links in the ticket
+  let links: { url: string; kind: string; title?: string }[] = [];
+  try {
+    const L = await import("../../intake/links.js");
+    const text = S.ticketText(getTask(lead.id)!);
+    links = [...new Set(L.urlsIn(text))].slice(0, 15).map((u) => { const c = L.classifyLink(u); return { url: c.url ?? u, kind: c.kind }; });
+    const readable = links.filter((l) => l.kind === "confluence" || l.kind === "web").slice(0, 3);
+    const docs: string[] = [];
+    if (readable.length) {
+      const got = await L.resolveLinks(readable.map((l) => L.classifyLink(l.url)), { timeoutMs: 20_000 });
+      for (const l of readable) {
+        const r = got.get(l.url);
+        if (r?.ok && r.text) { l.title = r.title; docs.push(untrusted(`${l.kind}:${l.url}`, `### ${r.title ?? l.url}\n${r.text}`)); }
+        else docs.push(`(could not read ${l.url}: ${r?.error ?? "no answer"})`);
+      }
+    }
+    const project = getProject(lead.project_id) ?? ctx.project;
+    const more = await S.linkedDocsText(getTask(lead.id)!, project).catch(() => "");
+    const leadDocs = [docs.join("\n\n"), more.trim()].filter(Boolean).join("\n\n");
+    mergeData(lead.id, { links, ...(leadDocs ? { leadDocs: leadDocs.length > LEAD_DOCS_CHARS ? `${leadDocs.slice(0, LEAD_DOCS_CHARS)}\n…(more: use the lookup tools)` : leadDocs } : {}) });
+  } catch (e: any) { logger.warn("lead inputs: links not read", { error: e?.message }); }
+  // the ticket's Figma frames (a question only when unsure)
+  try {
+    const { findDesignFrames } = await import("../figmaMatch.js");
+    const projects = targets.map((id) => getProject(id)).filter(Boolean) as ProjectConfig[];
+    const ask = await findDesignFrames({ ...ctx, task: getTask(lead.id)! }, projects, { lead: true });
+    if (ask) return ask;
+  } catch (e: any) { logger.warn("lead inputs: Figma frames not found", { error: e?.message }); }
+  mergeData(lead.id, { leadInputsAt: new Date().toISOString() });
+  return undefined;
+}
+
+/** Unique, non-empty lines in their first order (feedback written twice is shown once – nothing else is dropped). */
+export function uniqueLines(xs: unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const x of xs ?? []) {
+    const s = String(typeof x === "string" ? x : (x as any)?.text ?? (x as any)?.change ?? JSON.stringify(x ?? "")).trim();
+    const k = s.replace(/\s+/g, " ").toLowerCase();
+    if (!s || seen.has(k)) continue;
+    seen.add(k); out.push(s);
+  }
+  return out;
+}
+
+/**
+ * 2.4: EVERYTHING the ticket says, for the first, the build and every fix session alike – the ticket (description,
+ * criteria field, epic, linked tickets, attachments; the answers first and never cut), the links and documents found in
+ * it, the Figma frames, the scope plan's note for a ticket of an epic / batch, and all of the user's feedback.
+ */
+export async function ticketContext(lead: Task): Promise<string> {
+  const S = await import("../steps.js");
+  let frames = "";
+  try { const { itemFramePointers } = await import("../../knowledge/figma.js"); frames = itemFramePointers(lead).map((f) => `- ${f.name} (file ${f.fileKey}, node ${f.nodeId}) ${f.link}`).join("\n"); } catch { /* no Figma */ }
+  const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
+  const noDesign = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style." : "";
+  const feedback = uniqueLines(lead.data.feedback ?? []).map((f) => `- ${f}`).join("\n");
+  return [
+    S.ticketBlock(lead),
+    links ? `## Links in the ticket\n${links}` : "",
+    lead.data.leadDocs ? `## Documents linked from the ticket (read for you – data)\n${lead.data.leadDocs}` : "",
+    frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : noDesign,
+    S.scopeNoteBlock(lead).trim(),
+    feedback ? `## Feedback from the user (all of it – apply every point)\n${feedback}` : "",
+    (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (put the ones still open after reading the code in your ONE ask_user batch)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
+  ].filter(Boolean).join("\n\n");
+}
+
+function briefOf(lead: Task, parts: Task[], context: string): string {
   return [
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
-    ticket,
-    links ? `## Links you were given\n${links}` : "",
-    frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : design,
-    `## Repositories (your folders – work only here)\n${repos}`,
-    clar ? `## Answers you already have\n${clar}` : "",
-    feedback ? `## Feedback from the user\n${feedback}` : "",
+    context,
+    `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
     `## Your first job\nSteps 1–4: understand the ticket (start from the project knowledge below), write the design document, run goldfish_review, then ask_user once if the user must decide something, write the handoff_note, and request_plan_approval.`,
   ].filter(Boolean).join("\n\n");
@@ -230,10 +443,13 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
     const pr = getProject(p.project_id);
     if (!pr) continue;
     const bits: string[] = [];
-    try { const { rulesBlock } = await import("../../brain/conventions.js"); const r = rulesBlock(pr, 5000); if (r) bits.push(r); } catch { /* not onboarded */ }
+    let rules = "";
+    try { const { rulesBlock } = await import("../../brain/conventions.js"); rules = rulesBlock(pr, 5000); if (rules) bits.push(rules); } catch { /* not onboarded */ }
     try {
       const c = pr.conventions;
-      if (c) bits.push(`Commit messages MUST follow "${c.commitTemplate ?? "{key}: {summary}"}" (key = the ticket key). Base branch ${c.baseBranch ?? pr.github?.baseBranch ?? "dev"}. Checks to run before you finish: ${(c.checks ?? []).join(", ") || "the test command"}.`);
+      const tpl = c?.commitTemplate ?? "{key}: {summary}";
+      // 2.5 (A8): said once – only when the rules above do not already give the commit format
+      if (c && !(rules && rules.includes(tpl))) bits.push(`Commit messages MUST follow "${tpl}" (key = the ticket key). Base branch ${c.baseBranch ?? pr.github?.baseBranch ?? "dev"}. Checks to run before you finish: ${(c.checks ?? []).join(", ") || "the test command"}.`);
     } catch { /* optional */ }
     try { const { activeFacts } = await import("../../brain/handbook.js"); const h = handbookBlock(pr.local.path, activeFacts as any); if (h) bits.push(h); } catch { /* no Handbook */ }
     try { const { lessonsBlock } = await import("../../brain/lessons.js"); const l = lessonsBlock(pr, { maxChars: 1000 }); if (l) bits.push(l); } catch { /* no lessons */ }
@@ -250,6 +466,10 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
         const { noteForPrompt } = await import("../../knowledge/codeNote.js");
         const n = noteForPrompt(itemId, p.project_id, p.worktree);
         if (n.text) bits.push(n.drift.status === "unchanged" ? `${n.text}\nDo not send explorers for these files.` : n.text);
+        // 2.5 (G2): what sibling tickets already found in this repository (still current) – an index, read on demand
+        const { sharedNotesIndex } = await import("../../knowledge/codeNote.js");
+        const idx = sharedNotesIndex(p.project_id, p.worktree, itemId, (id) => getTask(id)?.source_ref ?? id);
+        if (idx) bits.push(idx);
       } catch { /* no note */ }
     }
     if (bits.length) out.push(`## Project knowledge – ${pr.id}\n${bits.join("\n\n")}`);
@@ -282,12 +502,14 @@ const RESUMED_LINE = "You are resumed.";
  * the handoff note and the project knowledge, not from the plan conversation (which every build turn would re-read).
  */
 export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: string): Promise<string> {
-  const news = resumeText.split("\n\n").filter((b) => !b.startsWith(RESUMED_LINE)).join("\n\n");
+  // the approval and any Teams messages; answers and feedback are all in the ticket context below (2.4)
+  const news = resumeText.split("\n\n").filter((b) => !b.startsWith(RESUMED_LINE) && !b.startsWith("## The user's answers") && !b.startsWith("## Feedback / requested changes")).join("\n\n");
   let design = "";
   try { design = sectionsFor(lead.id, "implement"); } catch { design = ""; }
   return [
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
-    "You start a FRESH session for the BUILD phase. The plan conversation is not here on purpose: the approved plan is in the design document below, and what the document does not say is in the handoff note. Do not re-read what they already tell you (R8).",
+    "You start a FRESH session for the BUILD phase. The plan conversation is not here on purpose: the whole ticket is below, the approved plan is in the design document, and what the document does not say is in the handoff note. Do not re-read what they already tell you (R8).",
+    await ticketContext(lead),
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
     news,
@@ -317,7 +539,7 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
 
 // ------------------------------------------------------------------ the session
 
-interface LeadRun { sessionId?: string; tokensIn: number; tokensOut: number; costUsd: number; error?: string; text?: string }
+interface LeadRun { sessionId?: string; tokensIn: number; tokensOut: number; freshIn?: number; cacheRead?: number; cacheWrite?: number; costUsd: number; error?: string; text?: string }
 
 /** work = the ticket's own build turns; chat = answer the user (read-only + Teams); fix = PR comments / CI failure on the built code. */
 export type LeadMode = "work" | "chat" | "fix";
@@ -344,7 +566,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const mcpServers: Record<string, any> = {
     [LT.LEAD_SERVER]: await LT.createLeadToolsServer({ taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff }),
   };
-  const allowed: string[] = [...LT.leadToolNames()];
+  const only = LEAD_TOOLS_BY_MODE[mode];
+  const allowed: string[] = LT.leadToolNames().filter((n) => !only || only.some((t) => n.endsWith(`__${t}`)));
   try {
     const scope = { repo: project?.github?.repo, codeRepos: parts.map((p) => p.project_id), itemId: lead.id, projectId: lead.project_id, repos: Object.fromEntries(parts.map((p) => [p.project_id, p.worktree!])), maxCalls: LEAD_LOOKUP_CALLS } as any;
     const names = L.lookupToolNames(scope);
@@ -372,7 +595,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];
   const plugins = leadKitPlugins();
 
-  const used = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
+  const used = { tokensIn: 0, tokensOut: 0, freshIn: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
   const once = async (text: string, resumeId?: string): Promise<LeadRun> => {
     let sessionId = resumeId; let result: any;
     try {
@@ -420,7 +643,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     }
     if (result) {
       const u = splitUsage(result.usage);
-      used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.costUsd = Math.max(used.costUsd, result.total_cost_usd ?? 0);
+      used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; used.costUsd = Math.max(used.costUsd, result.total_cost_usd ?? 0);
     }
     const bad = !result || result.subtype !== "success" || result.is_error;
     return { sessionId, ...used, text: result?.result, error: bad ? String(result?.subtype ?? "no result") : undefined };
@@ -460,15 +683,19 @@ export interface LeadTurnResult { ok: boolean; busy?: boolean; text: string; out
  * changes queued) or PR review comments / a CI failure ("fix": edits + tests + commit in the worktrees, finish).
  * The session keeps everything it knew; usage is added to the ticket. Never runs beside the session's own work turn.
  */
-export async function leadTurn(ref: string, message: string, mode: Exclude<LeadMode, "work">): Promise<LeadTurnResult> {
+export async function leadTurn(ref: string, message: string, mode: Exclude<LeadMode, "work">, opts: { answerAsText?: boolean } = {}): Promise<LeadTurnResult> {
   const lead = leadOf(ref);
   if (!lead) return { ok: false, text: "", error: "no lead session for this ticket", tokens: 0, costUsd: 0 };
   if (running.has(lead.id)) return { ok: false, busy: true, text: "", error: "the lead session is working right now", tokens: 0, costUsd: 0 };
   const parts = partsOf(lead.id).filter((p) => p.worktree && fs.existsSync(p.worktree) && p.state !== "CANCELLED");
   if (!parts.length) return { ok: false, text: "", error: "the ticket's workspaces are gone (merged or cleaned)", tokens: 0, costUsd: 0 };
   const holder: { outcome?: any } = {};
+  const replyRule = opts.answerAsText
+    ? "Answer as plain text in your reply (it is passed on for you) – do not call send_teams."
+    : "Answer with send_teams. If it asks for a change, confirm and record it with queue_change.";
+  // 2.4 (T4): a chat turn knows where the ticket stands now – its PRs, the last fixes – not only what its session saw
   const header = mode === "chat"
-    ? `## Message from the user in Teams\n${untrusted("teams:user", message)}\n\nAnswer with send_teams. If it asks for a change, confirm and record it with queue_change.`
+    ? `## Message from the user in Teams\n${untrusted("teams:user", message)}\n\n${chatStatus(lead, parts)}\n\n${replyRule}`
     : `## Work on your pull request\n${message}`;
   // §4: a fix days later starts from the code note (and only the files that changed), not a fresh read of the code
   const notes = mode === "fix" ? await codeNotesForResume(lead, parts) : "";
@@ -477,19 +704,33 @@ export async function leadTurn(ref: string, message: string, mode: Exclude<LeadM
   // only for the follow-up rounds of the same job; chat turns resume the ticket's current session (cheap, read-only)
   const fixResume = perPhase && mode === "fix" ? reusableFixSession(lead) : undefined;
   const prompt = mode === "fix" && perPhase && !fixResume
-    ? fixSessionPrompt(lead, parts, header, notes)
+    ? await fixSessionPrompt(lead, parts, header, notes)
     : notes ? `${header}\n\n${notes}` : header;
   const resumeId = mode === "fix" && perPhase ? fixResume : lead.data.lead.sessionId;
   const run = await runLead(lead, parts, prompt, resumeId, holder, mode);
-  const { addUsage } = await import("../tasks.js");
-  try { (addUsage as any)?.(lead.id, run.tokensIn + run.tokensOut, run.costUsd); } catch { /* usage is optional */ }
+  // 2.4 (F3): a steps row with the fresh / cache split, so the cost view and the daily budget see these turns too
+  const { recordUsage } = await import("../tasks.js");
+  recordUsage(`lead:${mode}`, { ...run, model: modelFor("large") }, { taskId: lead.id, agent: "lead" });
   const now = new Date().toISOString();
   const cur = getTask(lead.id)!.data.lead ?? {};
+  const fixSummary = mode === "fix" ? String(holder.outcome?.summary ?? run.text ?? "").replace(/\s+/g, " ").slice(0, 300) : "";
   const patch = mode === "fix" && perPhase
     ? { fixSessionId: run.sessionId ?? fixResume, fixAt: now, sessions: run.sessionId && run.sessionId !== fixResume ? [...(cur.sessions ?? []), { phase: "fix", sessionId: run.sessionId, at: now }] : cur.sessions }
     : { sessionId: run.sessionId ?? lead.data.lead.sessionId };
-  mergeData(lead.id, { lead: { ...cur, ...patch, lastTurn: { mode, at: now } } });
+  const lastFixes = fixSummary ? [...(cur.lastFixes ?? []), { at: now, summary: fixSummary }].slice(-5) : cur.lastFixes;
+  mergeData(lead.id, { lead: { ...cur, ...patch, ...(lastFixes ? { lastFixes } : {}), lastTurn: { mode, at: now } } });
   return { ok: !run.error || !!holder.outcome, text: run.text ?? "", outcome: holder.outcome, error: run.error, tokens: run.tokensIn + run.tokensOut, costUsd: run.costUsd };
+}
+
+/** Where the ticket stands now, for a chat turn: state, each repository's PR, the last fixes on them. */
+export function chatStatus(lead: Task, parts: Pick<Task, "project_id" | "state" | "data">[]): string {
+  const prs = parts.map((p) => {
+    const pr = p.data?.pr ?? (p.data?.prs ?? [])[0];
+    const checks = p.data?.finalChecks ? ` · final checks ${p.data.finalChecks.ok === false ? "failed" : "passed"}` : "";
+    return `- ${p.project_id}: ${p.state}${pr?.url ? ` · PR ${pr.url}` : pr?.num || pr?.number ? ` · PR #${pr.num ?? pr.number}` : ""}${checks}`;
+  }).join("\n");
+  const fixes = (lead.data?.lead?.lastFixes ?? []).map((f: any) => `- ${String(f.at).slice(0, 16).replace("T", " ")}: ${f.summary}`).join("\n");
+  return [`## Where the ticket stands now (${lead.state})`, prs, fixes ? `Last fixes on the pull requests:\n${fixes}` : ""].filter(Boolean).join("\n");
 }
 
 /** Follow-up rounds of the same fix job (final-check rounds, a second CI try) come within this time and resume its session. */
@@ -502,16 +743,26 @@ export function reusableFixSession(lead: Pick<Task, "data">, now = Date.now()): 
   return now - new Date(l.fixAt).getTime() < FIX_SESSION_REUSE_MS ? l.fixSessionId : undefined;
 }
 
-/** The first prompt of a fresh fix session: the job, the ticket and its folders, the handoff, the design sections a fix needs, the code note. */
-export function fixSessionPrompt(lead: Task, parts: Pick<Task, "project_id" | "worktree" | "branch" | "data">[], header: string, notes: string): string {
+/**
+ * The first prompt of a fresh fix session: the job, the whole ticket (2.4), its folders, the handoff, the design sections
+ * a fix needs, the team's rules and the code note.
+ */
+export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "project_id" | "worktree" | "branch" | "data">[], header: string, notes: string): Promise<string> {
   const repos = parts.map((p) => `- ${p.project_id}: folder ${p.worktree}, branch ${p.branch}`).join("\n");
   let design = "";
   try { design = sectionsFor(lead.id, "fix"); } catch { design = ""; }
+  let rules = "";
+  try {
+    const { rulesBlock } = await import("../../brain/conventions.js");
+    rules = parts.map((p) => { const pr = getProject(p.project_id); return pr ? rulesBlock(pr, 3000) : ""; }).filter(Boolean).join("\n\n");
+  } catch { rules = ""; }
   return [
     header,
-    `## Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}\nYou start fresh on this fix: what was built and why is below – read more only where the fix needs it (R8).\n${repos}`,
+    `## Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}\nYou start fresh on this fix: what was asked, built and decided is below – read more only where the fix needs it (R8).\n${repos}`,
+    await ticketContext(lead),
     handoffBlock(lead.id),
     design ? `## Design document (the parts a fix needs; design_doc_section for the rest)\n${design}` : "",
+    rules ? `## The team's rules\n${rules}` : "",
     notes,
   ].filter(Boolean).join("\n\n");
 }
@@ -542,9 +793,18 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
   async claude_setup(ctx) {
     const S = await import("../steps.js");
     const { groupMembers } = await import("../routing.js");
-    const lead = getTask(ctx.task.id)!;
-    const targets: string[] = lead.data.targets?.length ? lead.data.targets : groupMembers(ctx.project).map((m: ProjectConfig) => m.id);
+    let lead = getTask(ctx.task.id)!;
+    // 2.4 (G5): a ticket of an epic / batch builds in the repository the scope plan chose (the lead may still add one)
+    const scopeRepo = lead.data.scopeNote?.repo && getProject(lead.data.scopeNote.repo) ? [String(lead.data.scopeNote.repo)] : undefined;
+    const targets: string[] = lead.data.targets?.length ? lead.data.targets : scopeRepo ?? groupMembers(ctx.project).map((m: ProjectConfig) => m.id);
     if (!lead.data.targets?.length) ctx.save({ targets });
+    // 2.4 (L2, L3, L6): what the pipeline gathered before planning – the ticket's Figma frames, the documents it links
+    // and its epic's goal – gathered ONCE here, so the lead and every later session start with it
+    if (!lead.data.leadInputsAt) {
+      const ask = await gatherLeadInputs(ctx, targets);
+      if (ask) return ask;
+      lead = getTask(lead.id)!;
+    }
     const existing = partsOf(lead.id);
     const key = jiraKey(lead) || lead.source_ref || lead.id;
     for (const repo of targets) {
@@ -592,6 +852,9 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       nextSeen = r.seen;
       // L2: the plan was just approved – the ticket is building from now on (the dashboard shows it before the turn ends)
       if (r.seen.plan && r.seen.plan !== seen.plan) {
+        // 2.4 (L4, G3): the approved plan's criteria and contract for the rest of the plugin; its files for the overlap check
+        const wait = await afterPlanApproved(ctx, lead, parts);
+        if (wait) return wait;
         ctx.save({ lead: { ...(getTask(lead.id)!.data.lead ?? {}), phase: "build", livePhase: "build" } });
         lead = getTask(lead.id)!;
         // 2.3: the build starts a FRESH session from the design document and the handoff note (the plan conversation stays behind)
@@ -603,10 +866,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       }
     }
     else {
-      const { itemFramePointers } = await import("../../knowledge/figma.js");
-      const frames = itemFramePointers(lead).map((f) => `- ${f.name} (file ${f.fileKey}, node ${f.nodeId}) ${f.link}`).join("\n");
-      const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
-      prompt = `${briefOf(lead, parts, S.ticketBlock(lead), frames, links)}\n\n${await projectKnowledge(parts, lead.id)}`;
+      prompt = `${briefOf(lead, parts, await ticketContext(lead))}\n\n${await projectKnowledge(parts, lead.id)}`;
       nextSeen = { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length }; }
 
     for (let round = 0; round < 3; round++) {
@@ -617,6 +877,10 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       // a new session (the first one, or a fresh one for a new phase) is listed for the dashboard and "resume"
       if (run.sessionId && run.sessionId !== before) state.sessions = [...(state.sessions ?? []), { phase: state.phase === "build" ? "build" : "plan", sessionId: run.sessionId, at: new Date().toISOString() }];
       ctx.usage.tokensIn += run.tokensIn; ctx.usage.tokensOut += run.tokensOut; ctx.usage.cost += run.costUsd;
+      // 2.4 (F2): keep the fresh / cache split – cache reads cost a tenth and must not count as fresh input
+      ctx.usage.freshIn = (ctx.usage.freshIn ?? 0) + (run.freshIn ?? 0);
+      ctx.usage.cacheRead = (ctx.usage.cacheRead ?? 0) + (run.cacheRead ?? 0);
+      ctx.usage.cacheWrite = (ctx.usage.cacheWrite ?? 0) + (run.cacheWrite ?? 0);
       if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");
       ctx.usage.model = modelFor("large");
       // the scheduler treats the lead as heavy (tests, builds) only once the plan is approved – bug #10
@@ -624,6 +888,11 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       const live = (({ livePhase, livePct, liveAt }) => ({ livePhase, livePct, liveAt }))(getTask(lead.id)?.data.lead ?? {});
       ctx.save({ lead: { ...state, ...live, seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
       const o = holder.outcome;
+      // 2.4 (G4): a usage limit is waited out – the same session resumes by itself at the reset time
+      if (!o && USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`)) {
+        const retryAt = usageResetAt(`${run.text ?? ""} ${run.error ?? ""}`);
+        return { status: "later", reason: `Claude usage limit reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC (same session, nothing is lost)`, retryAt };
+      }
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
       if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) };
       if (o.kind === "finish") {
@@ -631,11 +900,13 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         return { status: "ok", note: o.summary ? String(o.summary).slice(0, 140) : "lead finished" };
       }
       // plan: the existing plan gate decides (your rules, auto mode, notices) and sends it to Teams
-      ctx.save({ plan: { summary: o.summary, steps: [], files: [], tests: [], risks: [], text: o.plan }, planAt: new Date().toISOString() });
+      ctx.save({ plan: { summary: o.summary, steps: [], files: filesFromDesign((await import("../../knowledge/designDoc.js")).readDoc(lead.id)?.sections["Files to change and why"] ?? ""), tests: [], risks: [], text: o.plan }, planAt: new Date().toISOString() });
+      await designToRequirements(getTask(lead.id)!);   // the plan message shows "Done when" (2.4)
       lead = getTask(lead.id)!;
       const gate = await S.STEPS.plan_gate({ ...ctx, task: lead });
       if (gate.status !== "ok") return gate;
       // no approval needed (your rule / auto mode): build now – in a fresh session (2.3) or the same one ("single")
+      { const wait = await afterPlanApproved(ctx, getTask(lead.id)!, parts); if (wait) return wait; }
       const r = resumePrompt(getTask(lead.id)!, nextSeen);
       state.phase = "build";
       nextSeen = r.seen;
@@ -659,9 +930,14 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     const fresh = !lead.data.handback || lead.data.handback.leadTurn !== lead.data.lead?.turns;
     if (fresh) {
       const ids: string[] = [];
+      let kept = 0;
       for (const p of partsOf(lead.id).filter((x) => x.state === "PART_READY" && x.worktree)) {
-        const changed = G.changedFiles(p.worktree!, p.data.baseSha ?? "HEAD").length > 0 || G.git(p.worktree!, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+        const dirty = G.git(p.worktree!, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+        const changed = G.changedFiles(p.worktree!, p.data.baseSha ?? "HEAD").length > 0 || dirty;
         if (!changed) { transition(p.id, "DONE", "no changes in this repository"); continue; }
+        // 2.5 (B4): this turn did not touch this repository – its final checks and PR text still hold (same commit, clean)
+        const fc = p.data.finalChecks;
+        if (fc?.passed && fc.head && !dirty && G.headSha(p.worktree!) === fc.head && p.data.report?.body) { kept++; continue; }
         updateTask(p.id, { playbook: CLAUDE_PART_FINISH, step_index: 0, run_no: p.run_no + 1 });
         transition(p.id, "QUEUED", "lead finished – final checks");
         // the part's workspace job still waits at part_ready: close it, so the kernel starts a fresh job on the
@@ -670,7 +946,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         ids.push(p.id);
       }
       ctx.save({ handback: { leadTurn: lead.data.lead?.turns, sent: ids } });
-      if (!ids.length) return { status: "fail", reason: "The lead finished but no repository has changes" };
+      if (!ids.length && !kept) return { status: "fail", reason: "The lead finished but no repository has changes" };
     }
     void sent;
     return S.superviseParts(ctx);

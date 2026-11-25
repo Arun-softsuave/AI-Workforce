@@ -22,6 +22,13 @@ export interface WorkItem {
   updated: string;
   created?: string;
   comments?: { author: string; body: string; created: string }[];
+  /** 2.4: the rest of the ticket – the parent's title, linked tickets with title/status, the acceptance-criteria field, attachments, sub-tasks, fix versions. */
+  parentTitle?: string;
+  linkedIssues?: { key: string; title: string; status: string; how: string }[];
+  acceptanceCriteria?: string;
+  attachments?: { name: string; mime: string; size: number; url: string }[];
+  subtasks?: { key: string; title: string; status: string }[];
+  fixVersions?: string[];
 }
 
 export interface CiRun {

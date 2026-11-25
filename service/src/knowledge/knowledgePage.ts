@@ -373,7 +373,9 @@ function mtime(file: string): number { try { return Math.floor(fs.statSync(file)
  */
 export function inputFingerprint(): string {
   const parts: unknown[] = [VERSION, readRuntime()?.version ?? ""];
-  try { parts.push(db().prepare("SELECT MAX(updated_at) AS u, COUNT(*) AS n FROM tasks").get()); } catch { parts.push(null); }
+  // 2.6 (E5): what the page shows of the tickets (each recent ticket's state and title) – not every task update, which
+  // changed while any work ran and rebuilt the page every few minutes
+  try { parts.push(db().prepare("SELECT COUNT(*) AS n, GROUP_CONCAT(x, '|') AS s FROM (SELECT id || ':' || state || ':' || COALESCE(title, '') AS x FROM tasks WHERE kind != 'part' ORDER BY created_at DESC LIMIT ?)").get(MAX_TICKETS)); } catch { parts.push(null); }
   try { parts.push(db().prepare("SELECT MAX(updated_at) AS u, COUNT(*) AS n, GROUP_CONCAT(status) AS s FROM connections").get()); } catch { parts.push(null); }
   try {
     const ids = db().prepare("SELECT id FROM tasks WHERE kind != 'part' ORDER BY updated_at DESC LIMIT ?").all(MAX_TICKETS) as { id: string }[];

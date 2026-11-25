@@ -152,6 +152,8 @@ export async function distil(source: string, version: string, text: string, need
     system: DISTILLER.system, schema: DISTILLER.schema,
     prompt: `What the agent needs: ${need || "the main points"}\n\n${wrapUntrusted(source, text, 60_000)}`,
   });
+  // 2.4 (F4): this model call runs inside an agent's tool – it was recorded nowhere
+  try { const { recordUsage } = await import("../engine/tasks.js"); recordUsage("broker:distil", r as any, { agent: "distiller" }); } catch { /* usage is best effort */ }
   const out = String(r.data?.text ?? r.text ?? "").trim();
   if (!r.ok || !out) return { text: truncate(text, RETURN_CHARS), distilled: false, tokens: r.tokensIn + r.tokensOut };
   brokerStats.distilled++;
@@ -468,6 +470,22 @@ export async function docSection(args: { doc?: string; heading: string; repo?: s
   return result(source, sha256(text).slice(0, 16), wrapUntrusted(source, truncate(text, RETURN_CHARS), Infinity), false);
 }
 
+/** 2.5 (G2): another ticket's code note for a repository – only while its files are unchanged here. */
+export async function codeNoteOf(args: { ticket: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
+  const roots = repoRoots(ctx);
+  const repo = args.repo && roots[args.repo] ? args.repo : Object.keys(roots).length === 1 ? Object.keys(roots)[0] : undefined;
+  if (!repo) return fail("code_note", `Which repository? One of: ${Object.keys(roots).join(", ")}`);
+  const want = String(args.ticket ?? "").trim().toUpperCase();
+  if (!want) return fail("code_note", "Pass the ticket key from the list of current code notes.");
+  const { sharedNotes } = await import("./codeNote.js");
+  const ref = (id: string) => String(itemRow(id)?.source_ref ?? id).toUpperCase();
+  const n = sharedNotes(repo, roots[repo], ctx.itemId, 40).find((x) => ref(x.itemId) === want || ref(x.itemId).startsWith(`${want}@`) || x.itemId.toUpperCase() === want);
+  if (!n) return fail("code_note", `No current code note from ${want} in ${repo} (its files changed since, or it has none).`);
+  const body = `${repo} – code note from ${want} (${n.createdAt.slice(0, 10)}, files unchanged since)\n${n.text}\n\nFiles: ${Object.keys(n.files).join(", ")}`;
+  const source = `codenote:${want}:${repo}`;
+  return result(source, n.sha || sha256(body).slice(0, 16), fenceCode(source, truncate(body, RETURN_CHARS)), false);
+}
+
 /** All facts of one Handbook kind (the first prompt carries only an outline of the Handbook). */
 export async function handbookSection(args: { kind: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
   const pid = docProject(ctx, args.repo);
@@ -555,6 +573,13 @@ export const BROKER_TOOLS: BrokerTool[] = [
     run: (a, ctx) => docSection(a, ctx),
   },
   {
+    name: "code_note",
+    description: "Read another ticket's code note for a repository (what it found: files, lines, how it works) – only while those files are unchanged. The list of current notes is in your first message.",
+    shape: { ticket: z.string().describe("the ticket key from the list"), repo: repoArg },
+    available: hasRepo,
+    run: (a, ctx) => codeNoteOf(a, ctx),
+  },
+  {
     name: "handbook_section",
     description: "All Brain facts of one kind for a repository (overview, architecture, standards, decisions, glossary, lessons) – your first message has only an outline.",
     shape: { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lessons"]), repo: repoArg },
@@ -602,15 +627,32 @@ export async function runBroker(name: string, args: any, ctx: BrokerCtx, deps: B
   calls.set(ctx, n);
   if (n > (ctx.maxCalls ?? DEFAULT_MAX_CALLS)) return fail(name, "Lookup budget for this step is used up – work with what you have and list what is missing.");
   brokerStats.calls++;
-  try { return await t.run(args ?? {}, ctx, deps); } catch (e: any) { return fail(name, `Lookup failed: ${truncate(e?.message ?? String(e), 300)}`); }
+  const { full, ...rest } = args ?? {};
+  let r: BrokerResult;
+  try { r = await t.run(rest, ctx, deps); } catch (e: any) { return fail(name, `Lookup failed: ${truncate(e?.message ?? String(e), 300)}`); }
+  // 2.5 (A1): the same source at the same version was already returned in THIS run – it is in the agent's context, so
+  // only a pointer comes back (full: true returns it again, e.g. after the context was compacted)
+  if (!r.isError && r.source && r.version) {
+    const key = `${r.source}#${r.version}`;
+    const seen = returned.get(ctx) ?? new Set<string>();
+    if (seen.has(key) && !full) return { ...r, text: `[unchanged since your earlier ${name} result for ${r.source} in this run – it is above in your context. Ask again with full: true if you no longer have it.]`, tokens: 30 };
+    seen.add(key); returned.set(ctx, seen);
+  }
+  return r;
 }
+
+/** Per run: the source#version pairs already returned (A1). */
+const returned = new WeakMap<BrokerCtx, Set<string>>();
+
+/** The optional argument every broker tool takes (A1). */
+export const FULL_ARG = z.boolean().optional().describe("true = return the whole result again even if it was returned earlier in this run");
 
 /** In-process MCP server (Claude Agent SDK) with the broker tools for one agent run. */
 export async function brokerServer(ctx: BrokerCtx, deps: BrokerDeps = {}): Promise<any> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   return createSdkMcpServer({
     name: BROKER_SERVER, version: "1.0.0",
-    tools: availableBrokerTools(ctx).map((t) => tool(t.name, t.description, t.shape as any, async (args: any) => {
+    tools: availableBrokerTools(ctx).map((t) => tool(t.name, t.description, { ...t.shape, full: FULL_ARG } as any, async (args: any) => {
       const r = await runBroker(t.name, args, ctx, deps);
       return { content: [{ type: "text" as const, text: r.text }], isError: !!r.isError };
     }, { annotations: { readOnlyHint: true } })),

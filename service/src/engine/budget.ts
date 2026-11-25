@@ -11,13 +11,29 @@ export function taskBudget(project: ProjectConfig, size: string | null): number 
   return project.budget.perTaskTokens[s] ?? project.budget.perTaskTokens.M;
 }
 
+/**
+ * 2.4 (F1): tokens as they are BILLED – fresh input + output at full weight, cache writes at 1.25 and cache reads at 0.1
+ * (what they cost). A long Claude session is mostly cache reads; counting them as fresh input made the daily budget
+ * look several times used up and cut the parallel slots to 1. Rows without the split count all input as fresh.
+ */
+export const BILLABLE_SQL = "(CASE WHEN COALESCE(s.fresh_in, 0) + COALESCE(s.cache_read, 0) + COALESCE(s.cache_write, 0) = 0 THEN s.tokens_in "
+  + "ELSE COALESCE(s.fresh_in, 0) + 1.25 * COALESCE(s.cache_write, 0) + 0.1 * COALESCE(s.cache_read, 0) END) + s.tokens_out";
+
 export function tokensToday(projectId: string): number {
   const since = new Date(); since.setHours(0, 0, 0, 0);
   const r = db().prepare(
-    `SELECT COALESCE(SUM(s.tokens_in + s.tokens_out), 0) AS n FROM steps s JOIN tasks t ON t.id = s.task_id
+    `SELECT COALESCE(SUM(${BILLABLE_SQL}), 0) AS n FROM steps s JOIN tasks t ON t.id = s.task_id
      WHERE t.project_id = ? AND s.started_at >= ?`,
   ).get(projectId, since.toISOString()) as { n: number };
-  return r.n;
+  return Math.round(r.n);
+}
+
+/** One task's billable tokens (its steps rows), for the per-task budget; falls back to the task's raw total. */
+export function taskTokens(task: Pick<Task, "id" | "tokens_used">): number {
+  try {
+    const r = db().prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(${BILLABLE_SQL}), 0) AS n FROM steps s WHERE s.task_id = ?`).get(task.id) as { c: number; n: number };
+    return r.c ? Math.round(r.n) : task.tokens_used;
+  } catch { return task.tokens_used; }
 }
 
 /** Called before every AI step. Pauses at 80% of the task budget (once) and hard-stops at 100% / daily cap. */
@@ -25,14 +41,46 @@ export function checkBudget(project: ProjectConfig, task: Task): BudgetCheck {
   // Default: budgets never stop work – the cost is shown in Teams instead (settings.workflow.stopForBudget).
   if (!project?.budget) return { ok: true, warn: false, used: task.tokens_used, limit: Infinity };
   const limit = taskBudget(project, task.size) * (task.data.budgetExtensions ?? 1);
+  const used = taskTokens(task);
   // E12: without budget stops (the default) the work never stops – but you are still told once at 80 %
-  if (!loadSettings().workflow.stopForBudget) return { ok: true, warn: task.tokens_used >= 0.8 * limit && !task.data.budgetWarned, used: task.tokens_used, limit };
-  const used = task.tokens_used;
+  if (!loadSettings().workflow.stopForBudget) return { ok: true, warn: used >= 0.8 * limit && !task.data.budgetWarned, used, limit };
   const day = tokensToday(project.id);
   if (day >= project.budget.dailyTokens) return { ok: false, warn: false, used: day, limit: project.budget.dailyTokens, reason: `daily token budget for ${project.id} reached` };
   if (used >= limit) return { ok: false, warn: false, used, limit, reason: "task token budget exhausted" };
   const warn = used >= 0.8 * limit && !task.data.budgetWarned;
   return { ok: true, warn, used, limit };
+}
+
+/** 2.6 (G6): the phase a steps row belongs to (by its step name). */
+export function phaseOfStep(name: string): string {
+  const n = String(name ?? "");
+  if (n === "triage") return "triage";
+  if (n.startsWith("goldfish")) return "fresh-eyes review";
+  if (n === "claude_lead" || n === "claude_setup" || /^(understand|analy|plan|lead_plan|contract|implement|explore|doc_)/.test(n)) return "plan & build";
+  if (/^(prepublish|report|claude_handback|self_review|review)/.test(n)) return "final checks";
+  if (n.startsWith("integration")) return "integration check";
+  if (/^(request_approval|publish|ticket_report|record_memory|close|pr_)/.test(n)) return "publish & report";
+  if (n === "lead:fix" || /fix/.test(n)) return "fixes";
+  if (n === "lead:chat" || /chat|askdesk|knowledge/.test(n)) return "questions & chat";
+  return "other";
+}
+
+/** Tokens (billable), cost and minutes per phase for these tasks (a ticket and its repository parts). */
+export function phaseCost(taskIds: string[]): { phase: string; tokens: number; cost: number; minutes: number }[] {
+  if (!taskIds.length) return [];
+  try {
+    const rows = db().prepare(`SELECT s.name AS name, ${BILLABLE_SQL} AS tokens, s.cost_usd AS cost, s.started_at AS a, s.ended_at AS b FROM steps s WHERE s.task_id IN (${taskIds.map(() => "?").join(",")})`).all(...taskIds) as any[];
+    const by = new Map<string, { tokens: number; cost: number; minutes: number }>();
+    for (const r of rows) {
+      const p = phaseOfStep(r.name);
+      const cur = by.get(p) ?? { tokens: 0, cost: 0, minutes: 0 };
+      cur.tokens += Number(r.tokens) || 0; cur.cost += Number(r.cost) || 0;
+      if (r.a && r.b) cur.minutes += Math.max(0, (Date.parse(r.b) - Date.parse(r.a)) / 60_000);
+      by.set(p, cur);
+    }
+    const order = ["triage", "plan & build", "fresh-eyes review", "final checks", "integration check", "publish & report", "fixes", "questions & chat", "other"];
+    return order.filter((p) => by.has(p)).map((p) => ({ phase: p, tokens: Math.round(by.get(p)!.tokens), cost: Math.round(by.get(p)!.cost * 100) / 100, minutes: Math.round(by.get(p)!.minutes) }));
+  } catch { return []; }
 }
 
 export interface CostRow { scope: string; tasks: number; tokens: number; cost: number }

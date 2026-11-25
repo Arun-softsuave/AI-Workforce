@@ -617,6 +617,20 @@ export function targetedCoverageOff(cmd: string, cwd: string, mode: TestProfile[
 
 export const COVERAGE_SKIPPED_NOTE = "\n(coverage gate skipped for this targeted run – the whole-suite threshold applies only when the full suite runs)";
 
+/**
+ * 2.5 (B3): remember that these commands passed on this folder's exact code (git/cmdCache.ts) – under the forms the final
+ * check uses (the project's command, and the locked-Python form). Only a clean tree has a key; never throws.
+ */
+async function rememberWholeSuite(cwd: string, cmds: (string | undefined)[]): Promise<void> {
+  try {
+    const { commandKey, rememberPass } = await import("../../git/cmdCache.js");
+    const { useLockedPython } = await import("../../engine/localStack.js");
+    const forms = new Set<string>();
+    for (const c of cmds) { if (!c) continue; forms.add(c); try { forms.add(useLockedPython(c, cwd)); } catch { /* not python */ } }
+    for (const c of forms) rememberPass(commandKey(c, cwd, {}, ""));
+  } catch { /* a cache is a convenience */ }
+}
+
 /** Run one compact tool the way an agent would (also used by tests). Never throws: problems become short text. */
 export async function runCompactTool(name: string, args: { files?: string[] } | undefined, cwd: string, profile: CompactProfile): Promise<{ text: string; isError: boolean }> {
   try {
@@ -634,6 +648,9 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       const full = !targeted ? cmd : `${cov.cmd} ${mode === "after-dashdash" ? "-- " : ""}${[...cov.flags, ...files].join(" ")}`;
       const { withTestDbLock, testDbLockKey } = await import("../../engine/localStack.js");
       const r = await withTestDbLock(testDbLockKey(profile.env), () => runTests(cwd, full, { env: profile.env, ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}) }));
+      // 2.5 (B3): a whole-suite pass on a clean tree is remembered – the final check does not run the same suite again on
+      // the same code (anything that changes the tree – a rebase onto a moved base, a fix – runs it again)
+      if (!targeted && r.ok && !r.timedOut) await rememberWholeSuite(cwd, [cmd, profile.testCommand]);
       return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note, isError: false };
     }
     if (name === "run_lint") {
@@ -647,6 +664,7 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
         if (!cmd) continue;
         ran++;
         const r = await runLint(cwd, cmd, profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {});
+        if (r.ok && !files.length) await rememberWholeSuite(cwd, [cmd]);   // 2.5 (B3): same command, same code = same result
         out.push(r.ok ? `${raw}: OK` : `${raw}:\n${r.text}`);
       }
       if (!ran) return { text: "No check applies to the changed files.", isError: false };

@@ -11,6 +11,19 @@ export function truncate(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max) + `\n…[truncated ${s.length - max} chars]`;
 }
 
+/**
+ * 2.4: keep the START and the END, cut the middle – for text whose end matters (the newest reply of a thread, the
+ * last lines of a log, the end of a comment). `headShare` of the room goes to the start.
+ */
+export function truncateMiddle(s: string, max: number, headShare = 0.4): string {
+  if (!s) return "";
+  if (s.length <= max) return s;
+  const note = `\n…[${s.length - max} chars cut from the middle]…\n`;
+  const room = Math.max(0, max - note.length);
+  const head = Math.floor(room * headShare);
+  return s.slice(0, head) + note + s.slice(s.length - (room - head));
+}
+
 export function slugify(s: string, max = 40): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "") || "task";
 }

@@ -128,8 +128,9 @@ export function goldfishGate(taskId: string): string | undefined {
 }
 
 /** The model tier the goldfish reviewers run on: reading one document is a small job (S / M → small; L → medium). */
-export function goldfishTier(size?: string | null): "small" | "medium" {
-  return String(size ?? "").toUpperCase() === "L" ? "medium" : "small";
+export function goldfishTier(_size?: string | null): "small" | "medium" {
+  // 2.4: quality first – fresh eyes are a check, so every size keeps the reviewers' medium tier (2.3 used small for S / M)
+  return "medium";
 }
 
 /** The phase a handoff note belongs to: plan until the plan is approved, then build. */
@@ -209,12 +210,16 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const { partsOf, addUsage } = await import("../../engine/tasks.js");
       const roots = partsOf(t.id).filter((p) => p.worktree).map((p) => ({ id: p.project_id, path: p.worktree! }));
       const checks = profile.checks.length ? profile.checks : (["readiness"] as const);
-      // small models for a small job: fresh-eyes reading of one document (S / M → small, L / two-repo → medium)
+      // the reviewers' model tier (medium – quality first, 2.4)
       const call = G.runnerCall(getRunner(), goldfishTier(t.size));
       const results: { check: string; understanding?: string; findings: ReturnType<typeof G.significantQuestions> }[] = [];
-      for (const c of checks) {
-        const r = await call(G.agentFor(c), G.goldfishPrompt(itemId, c, roots));
-        try { addUsage(t.id, (r.tokensIn ?? 0) + (r.tokensOut ?? 0), r.costUsd ?? 0); } catch { /* usage is best effort */ }
+      // 2.6: the reviewers are independent (each reads only the document) – they run at the same time, not one after another
+      const runs = await Promise.all(checks.map(async (c) => ({ c, r: await call(G.agentFor(c), G.goldfishPrompt(itemId, c, roots)) })));
+      for (const { c, r } of runs) {
+        // 2.4 (F3): a steps row with the cache split – the cost view and the daily budget see the goldfish too
+        try { const { recordUsage } = await import("../../engine/tasks.js"); recordUsage(`goldfish:${c}`, r as any, { taskId: t.id, agent: G.agentFor(c) }); } catch { try { addUsage(t.id, (r.tokensIn ?? 0) + (r.tokensOut ?? 0), r.costUsd ?? 0); } catch { /* usage is best effort */ } }
+      }
+      for (const { c, r } of runs) {
         if (!r.ok) return reply(`The ${c} reviewer could not run (${errMsg(r.error)}). Try goldfish_review once more; if it fails again, say so in the plan.`);
         results.push({ check: c, understanding: typeof r.data?.understanding === "string" ? r.data.understanding : undefined, findings: G.significantQuestions(c, r.data) });
       }

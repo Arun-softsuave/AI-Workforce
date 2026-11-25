@@ -228,6 +228,8 @@ export async function ask(question: string, ctx: AskCtx = {}, deps: AskDeps = {}
         prompt: `## Question\n${q}${ctx.options?.length ? `\n\nOptions the asker sees: ${ctx.options.join(" / ")}` : ""}\n\n## Evidence found so far\n${ev.blocks.join("\n\n") || "(none – use the lookup tools)"}`,
       });
       tokens = (r.tokensIn ?? 0) + (r.tokensOut ?? 0);
+      // 2.4 (F4): recorded on the ticket that asked (it used to be counted nowhere)
+      try { const { recordUsage } = await import("../engine/tasks.js"); recordUsage("knowledge", r as any, { taskId: ctx.itemId, agent: "knowledge" }); } catch { /* usage is best effort */ }
       const d = r.data ?? {};
       if (r.ok && typeof d.answer === "string") {
         a = {

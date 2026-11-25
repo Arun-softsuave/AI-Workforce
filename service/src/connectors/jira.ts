@@ -1,6 +1,7 @@
 import { httpJson } from "../core/util.js";
 import { getSecret } from "../core/secrets.js";
-import { db } from "../core/db.js";
+import { db, getMeta, setMeta } from "../core/db.js";
+import { loadSettings } from "../core/config.js";
 import type { WorkItem, ConnectionTest } from "./types.js";
 
 /**
@@ -42,10 +43,44 @@ export function jiraConfig(): { site: string; email: string } | undefined {
   return m.site && m.email ? { site: m.site, email: m.email } : undefined;
 }
 
-export const JIRA_FIELDS = ["summary", "description", "status", "assignee", "priority", "labels", "issuetype", "updated", "created", "project", "comment", "parent", "issuelinks"];
+export const JIRA_FIELDS = ["summary", "description", "status", "assignee", "priority", "labels", "issuetype", "updated", "created", "project", "comment", "parent", "issuelinks", "attachment", "subtasks", "fixVersions"];
+
+/** Meta key of the discovered acceptance-criteria custom field (one lookup of the field catalogue, then cached). */
+export const AC_FIELD_META = "jira.acField";
+/** A field whose NAME says it holds acceptance criteria / definition of done. */
+export const AC_FIELD_NAME = /acceptance\s*criteria|definition\s*of\s*done|\bAC\b/i;
+
+/** The acceptance-criteria field id: settings.jira.acceptanceCriteriaField, else the discovered one. */
+export function acceptanceField(): string | undefined {
+  try { const set = (loadSettings() as any)?.jira?.acceptanceCriteriaField; if (set) return String(set); } catch { /* settings optional */ }
+  try { const v = getMeta(AC_FIELD_META); return v && v !== "none" ? v : undefined; } catch { return undefined; }
+}
+
+/** The fields to ask Jira for: the fixed list plus the acceptance-criteria field when one is known. */
+export function jiraFields(): string[] {
+  const ac = acceptanceField();
+  return ac ? [...JIRA_FIELDS, ac] : JIRA_FIELDS;
+}
+
+/** A custom field value as text: ADF, a plain string, or a list of strings / options. */
+function fieldText(v: any): string {
+  if (!v) return "";
+  if (typeof v === "string") return v;
+  if (Array.isArray(v)) return v.map((x) => (typeof x === "string" ? x : x?.value ?? x?.name ?? "")).filter(Boolean).map((x) => `- ${x}`).join("\n");
+  if (v.type === "doc") return adfToText(v);
+  return String(v.value ?? v.name ?? "");
+}
 
 /** Map a Jira REST issue (also what Atlassian's MCP tools return) to a WorkItem. */
-export function mapJiraIssue(base: string, i: any): WorkItem {
+export function mapJiraIssue(base: string, i: any, acField: string | undefined = acceptanceField()): WorkItem {
+  const f = i.fields ?? {};
+  const linked = Array.isArray(f.issuelinks) ? f.issuelinks.map((l: any) => {
+    const other = l?.outwardIssue ?? l?.inwardIssue;
+    if (!other?.key) return undefined;
+    const how = l?.outwardIssue ? l?.type?.outward : l?.type?.inward;
+    return { key: String(other.key), title: String(other.fields?.summary ?? ""), status: String(other.fields?.status?.name ?? ""), how: String(how ?? l?.type?.name ?? "relates to") };
+  }).filter(Boolean) : [];
+  const ac = acField ? fieldText(f[acField]).trim() : "";
   return {
     provider: "jira",
     id: String(i.id),
@@ -68,7 +103,30 @@ export function mapJiraIssue(base: string, i: any): WorkItem {
     comments: (i.fields?.comment?.comments ?? []).slice(-10).map((c: any) => ({
       author: c.author?.displayName ?? "?", body: adfToText(c.body), created: c.created,
     })),
+    // 2.4: the rest of what the ticket says – none of it was reaching the agents
+    ...(f.parent?.fields?.summary ? { parentTitle: String(f.parent.fields.summary) } : {}),
+    ...(linked.length ? { linkedIssues: linked } : {}),
+    ...(ac ? { acceptanceCriteria: ac } : {}),
+    ...(Array.isArray(f.attachment) && f.attachment.length ? { attachments: f.attachment.map((a: any) => ({ name: String(a.filename ?? "file"), mime: String(a.mimeType ?? ""), size: Number(a.size ?? 0), url: String(a.content ?? "") })) } : {}),
+    ...(Array.isArray(f.subtasks) && f.subtasks.length ? { subtasks: f.subtasks.map((s: any) => ({ key: String(s.key), title: String(s.fields?.summary ?? ""), status: String(s.fields?.status?.name ?? "") })) } : {}),
+    ...(Array.isArray(f.fixVersions) && f.fixVersions.length ? { fixVersions: f.fixVersions.map((v: any) => String(v.name ?? "")).filter(Boolean) } : {}),
   };
+}
+
+/**
+ * Find the acceptance-criteria custom field once from the instance's field catalogue (by name) and remember it
+ * ("none" when the instance has none – not looked up again for a day). Never throws.
+ */
+export async function discoverAcceptanceField(base: string, headers: Record<string, string>): Promise<string | undefined> {
+  try {
+    const known = getMeta(AC_FIELD_META); const at = getMeta(`${AC_FIELD_META}.at`);
+    if (known && (known !== "none" || (at && Date.now() - Date.parse(at) < 86_400_000))) return known === "none" ? undefined : known;
+    const fields: any[] = await httpJson(`${base}/rest/api/3/field`, { headers });
+    const hit = (fields ?? []).find((x: any) => x?.custom && AC_FIELD_NAME.test(String(x?.name ?? "")));
+    const value = hit?.id ? String(hit.id) : "none";
+    setMeta(AC_FIELD_META, value); setMeta(`${AC_FIELD_META}.at`, new Date().toISOString());
+    return value === "none" ? undefined : value;
+  } catch { return undefined; }
 }
 
 let mcpFactory: ((site: string, cloudId: string) => JiraClient) | undefined;
@@ -91,7 +149,9 @@ export function createJiraClient(site?: string, email?: string, token?: string):
     Accept: "application/json",
     "Content-Type": "application/json",
   };
-  const FIELDS = JIRA_FIELDS;
+  // 2.4: the acceptance-criteria field is looked up once (field catalogue) and then asked for with every issue
+  let acLookup: Promise<unknown> | undefined;
+  const fields = async (): Promise<string[]> => { acLookup ??= discoverAcceptanceField(base, headers); await acLookup; return jiraFields(); };
   const map = (i: any): WorkItem => mapJiraIssue(base, i);
   return {
     site: base,
@@ -105,7 +165,7 @@ export function createJiraClient(site?: string, email?: string, token?: string):
       do {
         const r = await httpJson(`${base}/rest/api/3/search/jql`, {
           method: "POST", headers,
-          body: JSON.stringify({ jql, fields: FIELDS, maxResults: Math.min(100, max - out.length), nextPageToken }),
+          body: JSON.stringify({ jql, fields: await fields(), maxResults: Math.min(100, max - out.length), nextPageToken }),
         });
         for (const i of r.issues ?? []) out.push(map(i));
         nextPageToken = r.nextPageToken;
@@ -114,7 +174,7 @@ export function createJiraClient(site?: string, email?: string, token?: string):
     },
     async getIssue(key) {
       try {
-        return map(await httpJson(`${base}/rest/api/3/issue/${encodeURIComponent(key)}?fields=${FIELDS.join(",")}`, { headers }));
+        return map(await httpJson(`${base}/rest/api/3/issue/${encodeURIComponent(key)}?fields=${(await fields()).join(",")}`, { headers }));
       } catch (e: any) {
         if (e?.status === 404) return undefined;
         throw e;
@@ -148,7 +208,7 @@ export function createJiraClient(site?: string, email?: string, token?: string):
       const out: WorkItem[] = [];
       let startAt = 0;
       while (out.length < max) {
-        const r = await httpJson(`${base}/rest/agile/1.0/sprint/${sprintId}/issue?fields=${FIELDS.join(",")}&startAt=${startAt}&maxResults=${Math.min(50, max - out.length)}`, { headers });
+        const r = await httpJson(`${base}/rest/agile/1.0/sprint/${sprintId}/issue?fields=${(await fields()).join(",")}&startAt=${startAt}&maxResults=${Math.min(50, max - out.length)}`, { headers });
         const page = r.issues ?? [];
         for (const i of page) out.push(map(i));
         if (!page.length || startAt + page.length >= Number(r.total ?? 0)) break;
@@ -281,23 +341,71 @@ export function normaliseJiraSite(site: string): string {
 }
 
 /** Atlassian Document Format -> plain text (good enough for prompts and hashing). */
+/**
+ * Atlassian Document Format → readable markdown. 2.4: nothing an agent needs is dropped – link addresses
+ * ([text](url)), smart-link cards (Figma / Notion / Confluence pasted as cards), images and attachments
+ * ([image: name]), tables (as markdown tables), numbered and nested lists, status lozenges, emoji, panels.
+ */
 export function adfToText(node: any): string {
   if (!node) return "";
   if (typeof node === "string") return node;
-  const walk = (n: any): string => {
+  const cell = (s: string) => s.replace(/\n+/g, " ").replace(/\|/g, "\\|").trim();
+  const walk = (n: any, depth = 0): string => {
     if (!n) return "";
-    if (n.type === "text") return n.text ?? "";
-    if (n.type === "hardBreak") return "\n";
-    if (n.type === "mention") return n.attrs?.text ?? "@user";
-    const inner = (n.content ?? []).map(walk).join("");
     switch (n.type) {
-      case "paragraph": case "heading": return inner + "\n";
-      case "listItem": return "- " + inner.trim() + "\n";
-      case "codeBlock": return "```\n" + inner + "\n```\n";
-      default: return inner;
+      case "text": {
+        const t = n.text ?? "";
+        const link = (n.marks ?? []).find((m: any) => m?.type === "link")?.attrs?.href;
+        const code = (n.marks ?? []).some((m: any) => m?.type === "code");
+        const shown = code ? `\`${t}\`` : t;
+        return link && link !== t ? `[${shown}](${link})` : shown;
+      }
+      case "hardBreak": return "\n";
+      case "mention": return n.attrs?.text ?? "@user";
+      case "emoji": return n.attrs?.text ?? n.attrs?.shortName ?? "";
+      case "status": return n.attrs?.text ? `[${n.attrs.text}]` : "";
+      case "date": return n.attrs?.timestamp ? new Date(Number(n.attrs.timestamp)).toISOString().slice(0, 10) : "";
+      case "inlineCard": case "blockCard": case "embedCard": {
+        const url = n.attrs?.url ?? n.attrs?.data?.url ?? "";
+        return url ? (n.type === "inlineCard" ? url : `${url}\n`) : "";
+      }
+      case "media": case "mediaInline": {
+        const name = n.attrs?.alt ?? n.attrs?.__fileName ?? n.attrs?.id ?? "attachment";
+        return `[image: ${name}]`;
+      }
+      case "mediaSingle": case "mediaGroup": return (n.content ?? []).map((c: any) => walk(c, depth)).join(" ") + "\n";
+      case "rule": return "---\n";
+      case "table": {
+        const rows: string[][] = (n.content ?? []).map((r: any) => (r.content ?? []).map((c: any) => cell((c.content ?? []).map((x: any) => walk(x, depth)).join(" "))));
+        if (!rows.length) return "";
+        const width = Math.max(...rows.map((r) => r.length));
+        const pad = (r: string[]) => [...r, ...Array(width - r.length).fill("")];
+        const head = pad(rows[0]);
+        return [`| ${head.join(" | ")} |`, `| ${head.map(() => "---").join(" | ")} |`, ...rows.slice(1).map((r) => `| ${pad(r).join(" | ")} |`)].join("\n") + "\n\n";
+      }
+      case "bulletList": case "orderedList": {
+        const start = Number(n.attrs?.order ?? 1);
+        return (n.content ?? []).map((li: any, i: number) => {
+          const marker = n.type === "orderedList" ? `${start + i}.` : "-";
+          const parts = (li.content ?? []).map((c: any) => walk(c, depth + 1));
+          const [first = "", ...rest] = parts;
+          return `${"  ".repeat(depth)}${marker} ${first.trim()}\n${rest.join("")}`;
+        }).join("") + (depth === 0 ? "\n" : "");
+      }
+      case "listItem": return (n.content ?? []).map((c: any) => walk(c, depth)).join("");
+      case "heading": {
+        const inner = (n.content ?? []).map((c: any) => walk(c, depth)).join("");
+        return `${"#".repeat(Math.min(6, Number(n.attrs?.level ?? 2)))} ${inner.trim()}\n`;
+      }
+      case "paragraph": return (n.content ?? []).map((c: any) => walk(c, depth)).join("") + "\n";
+      case "codeBlock": return "```" + (n.attrs?.language ?? "") + "\n" + (n.content ?? []).map((c: any) => c.text ?? "").join("") + "\n```\n";
+      case "blockquote": return (n.content ?? []).map((c: any) => walk(c, depth)).join("").split("\n").map((l: string) => (l ? `> ${l}` : l)).join("\n") + "\n";
+      case "panel": { const inner = (n.content ?? []).map((c: any) => walk(c, depth)).join(""); return `> **${String(n.attrs?.panelType ?? "note")}:** ${inner.trim()}\n`; }
+      case "expand": case "nestedExpand": return `${n.attrs?.title ? `**${n.attrs.title}**\n` : ""}${(n.content ?? []).map((c: any) => walk(c, depth)).join("")}`;
+      default: return (n.content ?? []).map((c: any) => walk(c, depth)).join("");
     }
   };
-  return walk(node).replace(/\n{3,}/g, "\n\n").trim();
+  return walk(node).replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function textToAdf(text: string): any {

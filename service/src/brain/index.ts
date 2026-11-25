@@ -13,7 +13,41 @@ import { reindexDocuments } from "./docs.js";
  */
 export interface Hit { kind: "knowledge" | "diary" | "code"; ref: string; title: string; body: string; score: number }
 
-export function rebuildIndex(projectId: string, repoPath: string): number {
+/** Names, sizes and times of every file under these folders (no content read) – changes when anything there changes. */
+function inputsFingerprint(dirs: string[], extra: string): string {
+  const parts: string[] = [extra];
+  const walk = (dir: string, depth = 0) => {
+    if (depth > 3 || !fs.existsSync(dir)) return;
+    for (const f of fs.readdirSync(dir).sort()) {
+      const p = path.join(dir, f);
+      try { const s = fs.statSync(p); if (s.isDirectory()) walk(p, depth + 1); else parts.push(`${p}:${s.size}:${s.mtimeMs}`); } catch { /* gone */ }
+    }
+  };
+  for (const d of dirs) walk(d);
+  return parts.join("|");
+}
+
+/**
+ * 2.6 (E4): rebuilt only when the Handbook, the diary, the documents or the code map changed since the last rebuild
+ * (a stat of their files – nothing is read). `force` rebuilds anyway (a deleted index, a repair).
+ */
+export function rebuildIndex(projectId: string, repoPath: string, force = false): number {
+  const d = db();
+  let fp = "";
+  try {
+    const map = loadCodeMap(projectId);
+    fp = inputsFingerprint([paths.knowledgeDir(repoPath), paths.diaryDir(projectId), path.join(paths.projectDir(projectId), "docs")], `${map?.generatedAt ?? ""}:${map?.files?.length ?? 0}`);
+    const key = `brainIndex.fp:${projectId}`;
+    const row = d.prepare("SELECT value FROM meta WHERE key=?").get(key) as { value?: string } | undefined;
+    const have = (d.prepare("SELECT COUNT(*) AS n FROM brain_index WHERE project_id=?").get(projectId) as { n: number }).n;
+    if (!force && have > 0 && row?.value === fp) return have;
+  } catch { fp = ""; }
+  const n = rebuildIndexNow(projectId, repoPath);
+  if (fp) { try { d.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(`brainIndex.fp:${projectId}`, fp); } catch { /* best effort */ } }
+  return n;
+}
+
+function rebuildIndexNow(projectId: string, repoPath: string): number {
   const d = db();
   d.prepare("DELETE FROM brain_index WHERE project_id=?").run(projectId);
   const ins = d.prepare("INSERT INTO brain_index (project_id, kind, ref, title, body) VALUES (?,?,?,?,?)");

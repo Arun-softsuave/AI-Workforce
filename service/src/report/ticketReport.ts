@@ -8,6 +8,7 @@ import { db, audit } from "../core/db.js";
 import { stripAttribution } from "../core/attribution.js";
 import { getTask, jiraKey, partsOf, stepsFor, listTasks, mergeData, addUsage, type Task } from "../engine/tasks.js";
 import { getProject, loadSettings } from "../core/config.js";
+import { phaseCost } from "../engine/budget.js";
 import { getRunner } from "../agents/runner.js";
 import { notify } from "../notify/router.js";
 import type { StepCtx } from "../engine/steps.js";
@@ -168,6 +169,14 @@ function testsText(t: Task): string {
 
 // ------------------------------------------------------------------ HTML
 
+/** 2.6 (G6): where the ticket's tokens and time went, per phase (billable tokens: cache reads at their real weight). */
+function phaseTable(ids: string[]): string {
+  const rows = phaseCost(ids);
+  if (!rows.length) return "";
+  const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
+  return `<h2>Where the effort went</h2><table><tr><th>Phase</th><th>Tokens (billed)</th><th>Cost</th><th>Minutes</th></tr>${rows.map((r) => `<tr><td>${esc(r.phase)}</td><td>${k(r.tokens)}</td><td>$${r.cost.toFixed(2)}</td><td>${r.minutes}</td></tr>`).join("")}</table>`;
+}
+
 export function reportHtml(lead: Task, w: any, parts: Task[]): string {
   const d = lead.data;
   const key = jiraKey(lead) || lead.source_ref || lead.id;
@@ -250,6 +259,7 @@ ${integ}
 ${(w.followUps ?? []).length ? `<h2>Follow-ups</h2><ul>${w.followUps.map((x: string) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
 <h2>What happened</h2><div class="diagram">${tl}</div>
 <p class="meta">Effort: ${tokens >= 1e6 ? `${(tokens / 1e6).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`} tokens · $${usd.toFixed(2)} · started ${esc(new Date(lead.created_at).toLocaleString("en-GB"))}</p>
+${phaseTable([lead.id, ...parts.map((p) => p.id)])}
 </body></html>`;
 }
 
@@ -306,12 +316,14 @@ export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; p
   const input = {
     // what the ticket's session recorded: its summary, the evidence per criterion, gaps – and the design document
     session: d.leadResult ? { summary: d.leadResult.summary, criteria: d.leadResult.criteria, gaps: d.leadResult.gaps } : undefined,
-    design: design ? { approach: truncate(design.approach, 2500), today: truncate(design.today, 1500), decisions: truncate(design.decisions, 1500) } : undefined,
+    // 2.6 (C3): the contract too (it was read but never passed)
+    design: design ? { approach: truncate(design.approach, 2500), today: truncate(design.today, 1500), decisions: truncate(design.decisions, 1500), contract: truncate(design.contract, 1500) } : undefined,
     ticket: { key, title: lead.title, description: truncate(d.ticket?.description ?? "", 3000) },
     acceptanceCriteria: d.requirements?.acceptanceCriteria ?? [],
     answers: (d.clarifications ?? []).map((c: any) => ({ q: c.questions, a: c.answer, delegated: !!c.delegated })),
     decisions: d.understanding?.decisions ?? [], plan: d.plan?.summary, contract: d.contract ? { summary: d.contract.summary, items: (d.contract.items ?? []).slice(0, 12) } : undefined,
-    repositories: repos.map((p) => ({ repo: p.project_id, summary: p.data.implementation?.summary ?? p.data.plan?.summary, files: (p.data.changedFiles ?? []).slice(0, 40), planFiles: p.data.plan?.files ?? [], tests: testsText(p) })),
+    // 2.6 (C3): each repository's PR text is its real description (a Claude-led part's plan summary is only the title)
+    repositories: repos.map((p) => ({ repo: p.project_id, summary: p.data.implementation?.summary ?? p.data.plan?.summary, prTitle: p.data.report?.title, prText: p.data.report?.body ? truncate(String(p.data.report.body), 2500) : undefined, files: (p.data.changedFiles ?? []).slice(0, 40), planFiles: p.data.plan?.files ?? [], tests: testsText(p) })),
     prs: d.prs ?? (d.pr ? [d.pr] : []),
   };
   let w: any = {};

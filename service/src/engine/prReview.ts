@@ -242,7 +242,7 @@ export const REVIEW_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     try { docs = await linkedDocsText(ticketish, ctx.project); } catch { /* optional */ }
     const prompt = [
       `## Pull request #${pr.number}: ${pr.title}\nAuthor: ${pr.author} · ${pr.baseRef} ← ${pr.headRef} · ${pr.url}\n${untrusted(`pr-description:${pr.number}`, truncate(pr.body, 6000))}`,
-      t ? `## Jira ticket ${t.key} (with comments)\n${untrusted(`ticket:${t.key}`, truncate(ticketText(ticketish), 8000))}` : "## Jira ticket\nNone linked in the title, branch or description – judge the change by its description and the PRD; use jira_search if the PR clearly belongs to a ticket.",
+      t ? `## Jira ticket ${t.key} (with comments)\n${untrusted(`ticket:${t.key}`, truncate(ticketText(ticketish, 8000), 9000))}` : "## Jira ticket\nNone linked in the title, branch or description – judge the change by its description and the PRD; use jira_search if the PR clearly belongs to a ticket.",
       `## Product requirements and project knowledge (PRD sections from the project documents, team standards, past tasks)\n${brain}`,
       docs.trim(),
       rulesBlock(ctx.project, 3000),

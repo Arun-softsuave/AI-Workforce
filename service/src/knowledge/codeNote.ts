@@ -76,6 +76,33 @@ export function readCodeNote(itemId: string, repo: string): CodeNote | undefined
   return safeJson<CodeNote | undefined>(r.text, undefined);
 }
 
+/**
+ * 2.5 (G2): notes OTHER tickets wrote for this repository whose files are all still the same in `root` (hash check – no
+ * model, no re-read). A sibling ticket starts from them instead of sending an explorer over the same files.
+ */
+export function sharedNotes(repo: string, root: string, excludeItem?: string, max = 6): CodeNote[] {
+  try {
+    const rows = db().prepare("SELECT text FROM context_cache WHERE key LIKE ? ORDER BY created_at DESC LIMIT 40").all(`codenote:%:${repo}`) as { text: string }[];
+    const out: CodeNote[] = [];
+    for (const r of rows) {
+      const n = safeJson<CodeNote | undefined>(r.text, undefined);
+      if (!n || n.itemId === excludeItem || n.repo !== repo) continue;
+      const files = Object.keys(n.files ?? {});
+      if (!files.length || !n.text.trim()) continue;
+      if (files.every((f) => fileHash(root, f) === n.files[f])) out.push(n);
+      if (out.length >= max) break;
+    }
+    return out;
+  } catch { return []; }
+}
+
+/** The index of the shared notes for a prompt: whose, which files – the text is one code_note lookup away. */
+export function sharedNotesIndex(repo: string, root: string, excludeItem?: string, refOf: (id: string) => string = (id) => id): string {
+  const notes = sharedNotes(repo, root, excludeItem);
+  if (!notes.length) return "";
+  return `### Code notes from other tickets that are still current in ${repo} (read one with the code_note lookup – instead of sending an explorer over these files)\n${notes.map((n) => `- ${refOf(n.itemId)} (${n.createdAt.slice(0, 10)}): ${Object.keys(n.files).slice(0, 8).join(", ")}${Object.keys(n.files).length > 8 ? ", …" : ""}`).join("\n")}`;
+}
+
 /** New files since the note's SHA in the folders the note covers (a new sibling may matter). Empty when the SHA is gone. */
 function addedNearby(root: string, note: CodeNote): string[] {
   if (!note.sha) return [];

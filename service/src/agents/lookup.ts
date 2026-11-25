@@ -1,11 +1,12 @@
 import { z } from "zod";
-import { truncate } from "../core/util.js";
+import fs from "node:fs";
+import { truncate, sha256 } from "../core/util.js";
 import { clients, isConnected } from "../connectors/registry.js";
 import { figmaFileSummary, figmaKeyFromText, notionPageText } from "../connectors/docs.js";
 import { figmaNodeFromText } from "../connectors/figmaDesktop.js";
 import { untrusted } from "./runner.js";
-import { hasGraph, graphQuery, graphExplain, graphAffected, graphPath } from "../brain/graph.js";
-import { BROKER_TOOLS, BROKER_RULE, runBroker, type BrokerCtx } from "../knowledge/broker.js";
+import { hasGraph, graphQuery, graphExplain, graphAffected, graphPath, graphFile } from "../brain/graph.js";
+import { BROKER_TOOLS, BROKER_RULE, runBroker, cacheGet, cachePut, FULL_ARG, type BrokerCtx } from "../knowledge/broker.js";
 
 /**
  * What one agent run may look up: its GitHub repository and the repositories whose code graph it may query.
@@ -173,12 +174,45 @@ export const availableLookups = (ctx: LookupScope = {}) => LOOKUP_TOOLS.filter((
 export const lookupToolNames = (ctx: LookupScope = {}) => availableLookups(ctx).map((t) => `mcp__${LOOKUP_SERVER}__${t.name}`);
 
 /** Run one lookup the way an agent would (also used by tests). Errors become readable text, never exceptions. */
+/** 2.5 (A2): per run, the non-broker lookups already answered (tool + arguments → result hash) and how many were made. */
+const lookupSeen = new WeakMap<LookupScope, Map<string, string>>();
+const lookupCalls = new WeakMap<LookupScope, number>();
+/** Non-broker lookups one run may make (the broker has its own cap; the lead passes a larger maxCalls). */
+export const DEFAULT_LOOKUP_CALLS = 60;
+
+/** A code-graph answer is the same until the graph is rebuilt: cached by the graph file's time (no model, no rebuild). */
+function graphVersion(ctx: LookupScope, repo?: string): string | undefined {
+  try {
+    const id = pickRepo(ctx, repo);
+    if (!id) return undefined;
+    const f = graphFile(id);
+    return fs.existsSync(f) ? `${id}:${fs.statSync(f).mtimeMs}` : undefined;
+  } catch { return undefined; }
+}
+
 export async function runLookup(name: string, args: any, ctx: LookupScope = {}): Promise<{ text: string; isError: boolean }> {
   const t = LOOKUP_TOOLS.find((x) => x.name === name);
   if (!t || !t.available(ctx)) return { text: `${name} is not available (the service is not connected).`, isError: true };
+  if (t.raw) {
+    // broker tools: the broker counts, caches and answers repeats itself
+    try { return { text: await t.run(args ?? {}, ctx), isError: false }; }
+    catch (e: any) { return { text: `Lookup failed: ${truncate(e.message ?? String(e), 300)}`, isError: true }; }
+  }
+  const { full, ...rest } = args ?? {};
+  const n = (lookupCalls.get(ctx) ?? 0) + 1;
+  lookupCalls.set(ctx, n);
+  if (n > Math.max(DEFAULT_LOOKUP_CALLS, ctx.maxCalls ?? 0)) return { text: "Lookup budget for this run is used up – work with what you have and list what is missing.", isError: true };
+  const callKey = `${name}:${JSON.stringify(rest)}`;
   try {
-    const out = await t.run(args ?? {}, ctx);
-    return { text: t.raw ? out : untrusted(`lookup:${name}`, truncate(out, 12_000)), isError: false };
+    let out: string | undefined;
+    const gv = name.startsWith("code_") ? graphVersion(ctx, rest.repo) : undefined;
+    if (gv) out = cacheGet(`lookup:${callKey}`, gv)?.text;
+    if (out === undefined) { out = await t.run(rest, ctx); if (gv) cachePut(`lookup:${callKey}`, gv, out); }
+    const hash = sha256(out).slice(0, 16);
+    const seen = lookupSeen.get(ctx) ?? new Map<string, string>();
+    if (seen.get(callKey) === hash && !full) return { text: `[unchanged since your earlier ${name} result with the same arguments in this run – it is above in your context. Ask again with full: true if you no longer have it.]`, isError: false };
+    seen.set(callKey, hash); lookupSeen.set(ctx, seen);
+    return { text: untrusted(`lookup:${name}`, truncate(out, 12_000)), isError: false };
   } catch (e: any) {
     return { text: `Lookup failed: ${truncate(e.message ?? String(e), 300)}`, isError: true };
   }
@@ -189,7 +223,7 @@ export async function lookupServer(ctx: LookupScope): Promise<any> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   return createSdkMcpServer({
     name: LOOKUP_SERVER, version: "1.0.0",
-    tools: availableLookups(ctx).map((t) => tool(t.name, t.description, t.shape as any, async (args: any) => {
+    tools: availableLookups(ctx).map((t) => tool(t.name, t.description, { ...t.shape, full: FULL_ARG } as any, async (args: any) => {
       const r = await runLookup(t.name, args, ctx);
       return { content: [{ type: "text" as const, text: r.text }], isError: r.isError };
     }, { annotations: { readOnlyHint: true } })),

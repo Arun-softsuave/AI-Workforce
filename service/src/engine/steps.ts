@@ -3,7 +3,7 @@ import path from "node:path";
 import { loadSettings, getProject, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
 import { paths, ensureDir } from "../core/paths.js";
-import { truncate, slugify, sha256 } from "../core/util.js";
+import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
 import { audit, getMeta, setMeta } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { type Runner, type AgentResult, untrusted, outOfTurns } from "../agents/runner.js";
@@ -163,15 +163,49 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
 
 // ---------------------------------------------------------------- helpers
 
-export function ticketText(t: Task): string {
+/**
+ * The whole ticket as an agent reads it. 2.4: nothing the ticket says is dropped – acceptance-criteria field, epic,
+ * linked tickets, sub-tasks, attachments, priority / labels; the assignee's ANSWERS come right after the header and are
+ * never cut; when the text is over `max`, the description is shortened first (start + end kept), then the comments.
+ */
+export function ticketText(t: Task, max = Infinity): string {
   const k = t.data.ticket ?? {};
-  const comments = (k.comments ?? []).map((c: any) => `- ${c.author}: ${truncate(c.body, 400)}`).join("\n");
+  const seen = new Set<string>();
+  const once = (line: string) => { const key = line.replace(/\s+/g, " ").trim().toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; };
   const answers = [
     ...[...(t.data.leadClarifications ?? []), ...(t.data.clarifications ?? [])].map((c: any) => `- Q: ${c.questions?.join(" / ") || "(general)"}\n  A (${c.by}): ${c.answer}`),
     // answered from the decision log before it reached you (O4)
     ...(t.data.decided ?? []).map((d: any) => `- Q: ${d.question}\n  A (decided earlier): ${d.answer}`),
-  ].join("\n");
-  return `${k.key ?? t.source_ref ?? ""}: ${k.title ?? t.title ?? ""}\n\n${k.description ?? ""}${comments ? `\n\nRecent comments:\n${comments}` : ""}${answers ? `\n\nClarifications from the assignee (use these – they override assumptions):\n${answers}` : ""}`.trim();
+  ].filter(once).join("\n");
+  const meta = [
+    k.issueType ? `Type: ${k.issueType}` : "", k.priority ? `Priority: ${k.priority}` : "", k.labels?.length ? `Labels: ${k.labels.join(", ")}` : "",
+    k.fixVersions?.length ? `Fix version: ${k.fixVersions.join(", ")}` : "",
+    k.parentKey ? `Epic / parent: ${k.parentKey}${k.parentTitle ? ` – ${k.parentTitle}` : ""}` : "",
+  ].filter(Boolean).join(" · ");
+  const epic = k.parent?.description ? `\n\nEpic goal (${k.parentKey}):\n${truncateMiddle(String(k.parent.description), 1500)}` : "";
+  const linked = (k.linkedIssues ?? []).map((l: any) => `- ${l.how}: ${l.key} ${l.title}${l.status ? ` (${l.status})` : ""}`).join("\n");
+  const subtasks = (k.subtasks ?? []).map((s: any) => `- ${s.key} ${s.title}${s.status ? ` (${s.status})` : ""}`).join("\n");
+  const files = (k.attachments ?? []).map((a: any) => `- ${a.name}${a.mime ? ` (${a.mime})` : ""}`).join("\n");
+  const head = [
+    `${k.key ?? t.source_ref ?? ""}: ${k.title ?? t.title ?? ""}`,
+    meta,
+    answers ? `Clarifications from the assignee (use these – they override assumptions and the text below):\n${answers}` : "",
+    k.acceptanceCriteria ? `Acceptance criteria (from the ticket's field):\n${k.acceptanceCriteria}` : "",
+  ].filter(Boolean).join("\n\n");
+  const tail = [
+    linked ? `Linked tickets:\n${linked}` : "", subtasks ? `Sub-tasks:\n${subtasks}` : "", files ? `Attachments:\n${files}` : "",
+  ].filter(Boolean).join("\n\n");
+  let description = String(k.description ?? "");
+  let comments = (k.comments ?? []).map((c: any) => `- ${c.author}: ${truncateMiddle(String(c.body ?? ""), 600)}`).join("\n");
+  const build = () => [head, epic.trim(), description ? `Description:\n${description}` : "", comments ? `Recent comments:\n${comments}` : "", tail].filter(Boolean).join("\n\n").trim();
+  let text = build();
+  if (text.length > max) {
+    const over = text.length - max;
+    description = truncateMiddle(description, Math.max(800, description.length - over), 0.7);
+    text = build();
+    if (text.length > max) { comments = truncateMiddle(comments, Math.max(600, comments.length - (text.length - max)), 0.2); text = build(); }
+  }
+  return text;
 }
 
 /**
@@ -180,7 +214,9 @@ export function ticketText(t: Task): string {
  */
 export const clarifyRoundsLeft = (t: Task, s: Settings = loadSettings()) => s.workflow.questionRounds - (t.data.clarifications ?? []).length;
 
-export const ticketBlock = (t: Task) => untrusted(`ticket:${t.source_ref ?? t.id}`, truncate(ticketText(t), 8000));
+export const TICKET_BLOCK_CHARS = 9000;
+/** The ticket as data. 2.4: the description is shortened before anything else – the answers are never cut. */
+export const ticketBlock = (t: Task) => untrusted(`ticket:${t.source_ref ?? t.id}`, truncate(ticketText(t, TICKET_BLOCK_CHARS), TICKET_BLOCK_CHARS + 2000));
 const json = (o: unknown) => JSON.stringify(o, null, 1);
 
 /** The design document is the source of truth (W5a). Writing it never stops the work. */
@@ -213,7 +249,7 @@ export function designDocFor(t: Task, role: string): string {
   try { return docBlock(t.data.leadId ?? t.id, role); } catch { return ""; }
 }
 /** The scope plan's note for one child of an epic / sprint / batch (W8): title, wave, shared contracts. */
-const scopeNoteBlock = (t: Task) => (t.data.scopeNote ? `\n\n## Part of a larger scope (follow its shared contracts)\n${truncate(typeof t.data.scopeNote === "string" ? t.data.scopeNote : JSON.stringify(t.data.scopeNote), 2000)}` : "");
+export const scopeNoteBlock = (t: Task) => (t.data.scopeNote ? `\n\n## Part of a larger scope (follow its shared contracts)\n${truncate(typeof t.data.scopeNote === "string" ? t.data.scopeNote : JSON.stringify(t.data.scopeNote), 2000)}` : "");
 /** After understanding: a short code note per repository, so a fix days later re-reads only what changed (§9.1 drift check). */
 function noteCode(t: Task, findings: any, roots: Record<string, string>): void {
   docWrite(() => {
@@ -381,7 +417,8 @@ export function stuckResult(ctx: StepCtx, s: { step: string; failed: string; tri
 
 const feedbackBlock = (t: Task) => {
   const out: string[] = [];
-  if (t.data.feedback?.length) out.push(`\n## Human feedback from earlier review (must be addressed)\n${t.data.feedback.map((f: string) => `- ${f}`).join("\n")}`);
+  // 2.5 (A4): every point, each once – the same feedback written twice is shown once (nothing else is dropped)
+  if (t.data.feedback?.length) out.push(`\n## Human feedback from earlier review (must be addressed)\n${[...new Map((t.data.feedback as unknown[]).map((f) => [String(f).replace(/\s+/g, " ").trim().toLowerCase(), String(f)])).values()].filter((f) => f.trim()).map((f) => `- ${f}`).join("\n")}`);
   // D4: "yes, but skip the email part" – the owner approved with a change; it must be applied without another round
   const changes = [...new Set([
     ...(t.data.planChanges ?? []).map((c: any) => String(c?.text ?? c)),
@@ -480,6 +517,7 @@ function reportDiffRaw(ctx: StepCtx): string {
  * L2 / B8: before building, another ticket changing the same files in this repository either goes first (this one waits
  * and says so) or – when its PR is already open – this one is stacked on its branch. Checked once per build.
  */
+export async function overlapCheckFor(ctx: StepCtx, wt: string): Promise<StepResult | undefined> { return overlapCheck(ctx, wt); }
 async function overlapCheck(ctx: StepCtx, wt: string): Promise<StepResult | undefined> {
   if (ctx.task.data.overlapChecked || ctx.task.kind === "pr_fix") return undefined;
   const { areasFromFiles, overlappingItem, setAreas, stackOn } = await import("./overlap.js");
@@ -1312,6 +1350,8 @@ export function planDetails(t: Task): string {
   if (t.data.requirements?.acceptanceCriteria?.length) sections.push(section("✅ Done when", bullets(t.data.requirements.acceptanceCriteria)));
   sections.push(...existingNotes(t));
   if (p.steps?.length) sections.push(section("🛠️ Steps", numbered(p.steps)));
+  // 2.4 (L5): a Claude-led plan is written as text by the session – it was never shown in the plan message
+  else if (p.text) sections.push(section("🛠️ Plan", truncate(String(p.text), 3500)));
   if (p.files?.length) sections.push(section("📄 Files", bullets(p.files, 25)));
   if (p.tests?.length) sections.push(section("🧪 Tests", bullets(p.tests)));
   const risks = [...(p.risks ?? [])];
@@ -2127,7 +2167,8 @@ export const STEPS: Record<string, StepFn> = {
       const diff = truncate(G.diffAgainst(wt, ctx.task.data.baseSha), 30_000);
       const doc = designDocFor(ctx.task, "reviews");
       const out = await Promise.all(pending.map((k) => ctx.agent(`reviewer:${k}`,
-        `${focus[k] ?? ""}${k === "code" ? money : ""}\n\n${rulesBlock(ctx.project, 3000)}${lessons ? `\n\n${lessons}` : ""}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}`)));
+        // 2.5 (A7): the part every reviewer shares first (cacheable across the parallel reviewers), its own focus last
+        `${rulesBlock(ctx.project, 3000)}${lessons ? `\n\n${lessons}` : ""}\n\n${ticketBlock(ctx.task)}${doc ? `\n\n${doc}` : ""}\n\n## Acceptance criteria\n${json(ctx.task.data.requirements?.acceptanceCriteria ?? [])}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}${contract}\n\n## Diff\n${untrusted("diff", diff)}\n\n## Your review focus\n${focus[k] ?? ""}${k === "code" ? money : ""}`)));
       pending.forEach((k, i) => (results[k] = out[i].data));
       // 21 Nov (lessons): the first round's findings are counted per repository; one that comes back on a 2nd ticket becomes a lesson
       if (round === 0) { try { noteReviewFindings(ctx.project, ctx.task.source_ref ?? ctx.task.id, Object.fromEntries(pending.map((k) => [k, results[k] ?? {}]))); } catch { /* best effort */ } }
@@ -2300,9 +2341,15 @@ export const STEPS: Record<string, StepFn> = {
     { const nt: string[] = (ctx.task.data.selfReview?.notTested ?? []).filter((x: string) => !(ctx.task.data.testsUnavailable && /could not run on this computer/.test(x)));
       if (nt.length) warnings.push(`Not tested: ${nt.join("; ")}`); }
     // 2.2 (B1): what the final checks PROVED – the PR checklist is ticked from this (the Claude path has no earlier record)
-    ctx.save({ finalChecks: { passed: true, checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
+    ctx.save({ finalChecks: { passed: true, head: G.headSha(wt), checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
       preexisting: g.preexisting ?? [], notRun: g.notRun ?? [], at: new Date().toISOString() },
       scans: { ...(getTask(ctx.task.id)?.data.scans ?? {}), secrets: "clean", attribution: "clean" } });
+    // 2.4 (bug): the PR text, the integration check and Teams read data.tests – on the Claude path it was never set, so a
+    // passing full suite showed as "no test command". The final check's result is the test result.
+    if (!g.untested && !getTask(ctx.task.id)?.data.testsUnavailable) {
+      const prev = getTask(ctx.task.id)?.data.tests ?? {};
+      ctx.save({ tests: { ...prev, ran: true, passed: true, attempts: prev.attempts ?? (g.rounds ?? 0) + 1, scope: "full suite vs base", flaky: !!g.flaky || !!prev.flaky, ...(g.preexisting?.length ? { preexisting: g.preexisting.length } : {}) } });
+    }
     ctx.save({ diffStat: g.rounds ? G.diffStat(wt, ctx.task.data.baseSha) : stat, changedFiles: g.rounds ? G.changedFiles(wt, ctx.task.data.baseSha) : files, prepublishWarnings: warnings });
     return { status: "ok", note: warnings.join("; ") || "clean" };
   },
@@ -2319,9 +2366,20 @@ export const STEPS: Record<string, StepFn> = {
     }
     const d = ctx.task.data;
     const template = prTemplateText(ctx.project);
+    // 2.6 (C1, P8): a Claude-led repository has no plan / implementation record of its own – the ticket session's result,
+    // its evidence per criterion, the design document and this repository's final checks tell the story instead
+    const leadT = d.leadId ? getTask(String(d.leadId)) : undefined;
+    const lr = leadT?.data?.leadResult;
+    const story = [
+      lr?.summary ? `## What the ticket session built (its own summary)\n${truncate(String(lr.summary), 2000)}` : "",
+      (lr?.criteria ?? []).length ? `## Each acceptance criterion and its evidence\n${(lr.criteria as any[]).map((c) => `- ${c.criterion}: ${c.evidence}`).join("\n")}` : "",
+      (lr?.gaps ?? []).length ? `## Gaps the session reported\n${(lr.gaps as string[]).map((g) => `- ${g}`).join("\n")}` : "",
+      designDocFor(ctx.task, "report"),
+      d.finalChecks ? `## Final checks in this repository\n${json(d.finalChecks)}` : "",
+    ].filter(Boolean).join("\n\n");
     const r = await ctx.agent("reporter", [
       template ? `## The team's PR template – the body MUST follow it: keep every heading and checkbox, fill each section. Leave EVERY checkbox as "- [ ]" – the system ticks them from the recorded proof\n${template}` : "",
-      ticketBlock(ctx.task), `## Plan\n${json(d.plan ?? {})}`, `## Implementation\n${json(d.implementation ?? {})}`,
+      ticketBlock(ctx.task), story, `## Plan\n${json(d.plan ?? {})}`, `## Implementation\n${json(d.implementation ?? {})}`,
       `## Tests\n${json(d.tests ?? {})}`, `## Reviews\n${json(d.reviews ?? {})}`, `## Changed files\n${(d.changedFiles ?? []).join("\n")}`,
       reportDiff(ctx),
     ].filter(Boolean).join("\n\n"));
@@ -2702,6 +2760,10 @@ export const STEPS: Record<string, StepFn> = {
       ctx.task.data.contract ? `## Contract\n${contractText(ctx.task.data.contract)}` : "",
       `## Repositories (current directory = ${parts[0].project_id}; additional folders: ${parts.slice(1).map((p) => `${p.project_id} = ${p.worktree}`).join(", ")})`,
       stat.issues.length ? `## Static findings from a code scan (they already count – confirm or refute each, then look for what a scan cannot see)\n${CS.staticLines(stat.issues).join("\n")}` : "",
+      // 2.4 (C2): a later round confirms each earlier finding is fixed – and still reviews the whole change independently
+      (ctx.task.data.integrationRounds ?? 0) > 0 && (ctx.task.data.integration?.issues ?? []).length
+        ? `## Found in the previous round (confirm each one is fixed, then review everything again – new problems count too)\n${(ctx.task.data.integration.issues as any[]).slice(0, 20).map((x: any) => `- [${x.severity ?? "major"}] ${x.repo ? `${x.repo}: ` : ""}${x.description ?? x.message ?? ""}`).join("\n")}`
+        : "",
       `## The changes\n${changes}`,
       "Read the changed code where needed. Do not modify anything.",
     ].filter(Boolean).join("\n\n"), { cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 30 });
@@ -2732,7 +2794,12 @@ export const STEPS: Record<string, StepFn> = {
       if (failingTests.length) lines.push(...failingTests.map((p) => `- [${p.project_id}] the tests are failing – make them pass`));
       const viaSession = await sessionFix(ctx, "", `## The integration check of ${ids.join(" and ")} found problems (round ${rounds + 1})\nFix each one on the side it names, keep the contract identical on both sides, run the tests of every repository you change, commit, then finish.\n${untrusted("integration", lines.join("\n"))}`).catch(() => undefined);
       if (viaSession) {
-        for (const p of parts) reworkPart(p, "Re-check after the session fixed the integration problems", "prepublish");
+        // 2.5 (B4): only the repositories the session's fix moved go through the final checks again
+        for (const p of parts) {
+          const fc = getTask(p.id)?.data.finalChecks;
+          const moved = !fc?.head || !p.worktree || G.headSha(p.worktree) !== fc.head || G.git(p.worktree, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+          if (moved) reworkPart(p, "Re-check after the session fixed the integration problems", "prepublish");
+        }
         ctx.save({ integrationRounds: rounds + 1, integration: { ...integ, pass: false, rounds: rounds + 1, fixedBy: "session" } });
         return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${lines.length} integration point(s) – final checks again (round ${rounds + 1})` };
       }

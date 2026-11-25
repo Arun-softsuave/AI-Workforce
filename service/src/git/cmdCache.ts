@@ -41,7 +41,10 @@ export function commandKey(cmd: string, cwd: string, env: Record<string, string>
       try { side.push(`${f}:${sha256(fs.readFileSync(path.join(cwd, f)).toString("binary"))}`); } catch { /* unreadable: left out */ }
     }
   } catch { /* folder gone */ }
-  return sha256([tree, "clean", label, cmd, names.join(","), values, side.join(";"), `node${process.versions.node.split(".")[0]}`].join("\n"));
+  // 2.5 (B1, B2): the label is NOT part of the key – the same command on the same code with the same environment is one
+  // result, whichever step ran it (a CI job and the test command, a project check and the same CI lint step)
+  void label;
+  return sha256([tree, "clean", cmd.trim().replace(/\s+/g, " "), names.join(","), values, side.join(";"), `node${process.versions.node.split(".")[0]}`].join("\n"));
 }
 
 /** When this exact command last passed on this exact code (ISO time), or undefined. */

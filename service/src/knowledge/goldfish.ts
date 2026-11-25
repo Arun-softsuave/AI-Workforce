@@ -150,7 +150,33 @@ export function namedFiles(doc: DD.DesignDoc): string[] {
  * File content for the goldfish, read from the given roots (worktree first). "repo:path" picks the root of that repo.
  * Never outside a root, never a secrets file. A file that does not exist yet is shown as "(new file)".
  */
-export function namedFileBlocks(files: string[], roots: { id?: string; path: string }[]): string {
+/** Lines the document cites per file ("refund.ts:42" → 42), so the goldfish sees THOSE lines, not only the top of the file. */
+export function citedLines(text: string): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  for (const m of String(text ?? "").matchAll(/`?((?:[\w.-]+:)?(?:[\w@.-]+\/)*[\w@.-]+\.[A-Za-z][A-Za-z0-9]{0,5}):(\d+)(?:-\d+)?`?/g)) {
+    const f = m[1], n = Number(m[2]);
+    if (!n) continue;
+    out.set(f, [...new Set([...(out.get(f) ?? []), n])].slice(0, 6));
+  }
+  return out;
+}
+
+/** A window of the file around each cited line (with line numbers), within `room` characters. */
+function aroundLines(content: string, lines: number[], room: number, span = 25): string {
+  const all = content.split("\n");
+  const wins = [...lines].sort((a, b) => a - b).map((n) => [Math.max(1, n - span), Math.min(all.length, n + span)] as [number, number]);
+  const merged: [number, number][] = [];
+  for (const w of wins) { const last = merged[merged.length - 1]; if (last && w[0] <= last[1] + 1) last[1] = Math.max(last[1], w[1]); else merged.push([...w]); }
+  const text = merged.map(([a, b]) => `… lines ${a}-${b}:\n${all.slice(a - 1, b).map((l, i) => `${a + i}: ${l}`).join("\n")}`).join("\n");
+  return truncate(text, room);
+}
+
+/**
+ * 2.4 (I3): `cited` = the lines the document cites per file (the goldfish sees those lines); `planned` = the files the
+ * plan creates (only those may be missing – any other missing path is reported as not existing, so a mistyped path in
+ * "How the system works today" is caught instead of looking like a new file).
+ */
+export function namedFileBlocks(files: string[], roots: { id?: string; path: string }[], cited: Map<string, number[]> = new Map(), planned?: Set<string>): string {
   const blocks: string[] = [];
   let total = 0;
   for (const f of files.slice(0, MAX_FILES)) {
@@ -165,10 +191,15 @@ export function namedFileBlocks(files: string[], roots: { id?: string; path: str
       if (abs !== root && !abs.startsWith(root + path.sep)) continue;
       try { if (fs.statSync(abs).isFile()) { content = fs.readFileSync(abs, "utf8"); break; } } catch { /* not there */ }
     }
-    if (content === undefined) { blocks.push(`### ${f}\n(new file – does not exist yet)`); continue; }
+    if (content === undefined) {
+      const isNew = !planned || planned.has(f) || planned.has(rel);
+      blocks.push(`### ${f}\n${isNew ? "(new file – does not exist yet)" : "(DOES NOT EXIST in the repository – the document names it as existing code; check the path)"}`);
+      continue;
+    }
     const room = Math.max(0, Math.min(MAX_FILE_CHARS, MAX_TOTAL_CHARS - total));
     if (!room) { blocks.push(`### ${f}\n(not shown: size limit reached)`); continue; }
-    const body = truncate(content, room);
+    const lines = cited.get(f) ?? cited.get(rel) ?? [];
+    const body = lines.length ? aroundLines(content, lines, room) : truncate(content, room);
     total += body.length;
     blocks.push(`### ${f}\n${untrusted(`code:${f}`, body)}`);
   }
@@ -185,7 +216,11 @@ export function goldfishPrompt(itemId: string, check: GoldfishCheck, roots: { id
   if (!doc) return "";
   const sections = DD.sectionsFor(itemId, check, d);
   const files = namedFiles(doc);
-  const fileText = files.length ? namedFileBlocks(files, roots) : "(the document names no files)";
+  const cited = citedLines(["Files to change and why", "How the system works today", "Contract", "Tests"].map((s) => doc.sections[s as DD.Section] ?? "").join("\n"));
+  // files the plan itself creates may be missing; everything else the document names must exist
+  const planned = new Set<string>([...doc.sections["Files to change and why"].matchAll(/`([^`\s]+)`/g)].map((m) => m[1].replace(/:\d+$/, "")));
+  for (const m of doc.sections["Files to change and why"].matchAll(PATH_RE)) planned.add(m[1]);
+  const fileText = files.length ? namedFileBlocks(files, roots, cited, planned) : "(the document names no files)";
   const ask = check === "readiness"
     ? "Could you build this right the first time from only this document and these files? Restate it, then list your questions (empty when ready)."
     : "What will go wrong if this is built exactly as written? List the real problems (empty when it passes).";
