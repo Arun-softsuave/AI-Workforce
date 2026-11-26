@@ -175,3 +175,30 @@ test("untilLabel uses the local date (midnight in India is not the day before)",
   assert.match(untilLabel(new Date(2026, 10, 30, 0, 0).toISOString(), now), /^next Monday 00:00$/);
   assert.equal(untilLabel(new Date(2026, 11, 2, 9, 0).toISOString(), now), "2026-12-02 09:00");
 });
+
+// ------------------------------------------------------------------ 2.6.3: a prepared workspace is not work done
+
+test("2.6.3: a Claude-led ticket's repo bars follow the lead session – a prepared workspace never shows 100%, Reviewing or 'built and tested'", async () => {
+  const { boardCard } = await import("../api/dashboardData.js");
+  const { taskNow } = await import("../api/ops.js");
+  const t = lead("R-263");
+  running(t.id);
+  updateTask(t.id, { step_index: 1 } as any);   // dev-claude: claude_setup, claude_lead, … (as KAN-90 on 26 Nov)
+  mergeData(t.id, { lead: { livePhase: "understand", livePct: 5 } });
+  const part = (await import("../engine/tasks.js")).partsOf(t.id)[0];
+  updateTask(part.id, { playbook: "claude-part-ws" } as any);
+  running(part.id);
+  transition(part.id, "PART_READY", "test");
+  const p = getTask(part.id)!;
+  const card = boardCard(getTask(t.id)!);
+  assert.ok(card.parts[0].pct < 100, `bar shows ${card.parts[0].pct}%`);
+  assert.doesNotMatch(card.parts[0].state, /Ready, waiting for the others/);
+  assert.match(card.parts[0].state, /Workspace ready/);
+  assert.equal(stageOf(p), stageOf(getTask(t.id)!), "the repo sits in the lead's stage");
+  assert.notEqual(stageOf(p), "review");
+  assert.doesNotMatch(taskNow(p).now, /built and tested/);
+  assert.match(taskNow(p).now, /workspace ready – the lead session is/);
+  // a repo that finished its own work (claude-part-finish) is still 100%
+  updateTask(part.id, { playbook: "claude-part-finish" } as any);
+  assert.equal(boardCard(getTask(t.id)!).parts[0].pct, 100);
+});

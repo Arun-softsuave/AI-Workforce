@@ -51,6 +51,18 @@ function heldWhy(itemId: string): string | undefined {
   try { const a = (db().prepare("SELECT activity FROM jobs WHERE item_id=? AND state='queued' AND type<>'ci_watch' ORDER BY priority, created_at LIMIT 1").get(itemId) as any)?.activity; return a && /^(waiting|all slots|repo limit|retrying|budget|blocked)/i.test(a) ? a : undefined; } catch { return undefined; }
 }
 
+/**
+ * 2.6.3: a repo item of a Claude-led ticket that has only its workspace (playbook claude-part-ws, state PART_READY):
+ * nothing is built there yet – the lead session works in it. Its progress, stage and text follow the lead.
+ */
+export function workspaceOnly(t: Pick<Task, "state" | "playbook">): boolean {
+  return t.state === "PART_READY" && t.playbook === "claude-part-ws";
+}
+export function workspaceLead(t: Pick<Task, "data">): Task | undefined {
+  const id = (t.data as any)?.leadId;
+  return id ? getTask(id) : undefined;
+}
+
 export function taskNow(t: Task): { now: string; waitingFor?: string } {
   let total = 0, name = "";
   try { const pb = getPlaybook(t.playbook ?? ""); total = pb.steps.length; name = pb.steps[t.step_index]?.name ?? ""; } catch { /* not triaged yet */ }
@@ -71,7 +83,13 @@ export function taskNow(t: Task): { now: string; waitingFor?: string } {
     case "PAUSED": return { now: `paused: ${t.error ?? "needs attention"}`, waitingFor: "you to resume it" };
     case "STALE": return { now: "the approval went out of date (code changed)", waitingFor: "a refresh" };
     case "WAITING_PARTS": return { now: `${stepText || "building the repositories"} – ${partsOf(t.id).map((p) => `${p.project_id}: ${taskNow(p).now}`).join("; ") || "starting"}` };
-    case "PART_READY": return { now: "built and tested – waiting for the other repositories / the integration check" };
+    case "PART_READY": {
+      // 2.6.3: a Claude-led ticket's repo item only PREPARED the workspace – the lead session does the work. Never
+      // call that "built and tested": say where the lead really is.
+      const lead = workspaceLead(t);
+      if (workspaceOnly(t)) return { now: `workspace ready – the lead session is ${lead ? taskNow(lead).now : "working on it"}` };
+      return { now: "built and tested – waiting for the other repositories / the integration check" };
+    }
     case "ASKING_LEAD": return { now: "asked the lead engineer a question" };
     case "DONE": return { now: t.data.pr?.url ? `done – PR ${t.data.pr.url}` : t.data.prs?.length ? `done – PRs ${t.data.prs.map((x: any) => x.url).join(" ")}` : "done" };
     case "FAILED": return { now: `failed: ${t.error ?? "unknown error"}` };

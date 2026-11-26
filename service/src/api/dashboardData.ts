@@ -13,7 +13,7 @@ import { getRecipe } from "../kernel/recipes.js";
 import { isPaused, buildsTogether } from "../engine/engine.js";
 import { latestApproval } from "../approvals/approvals.js";
 import { AGENTS } from "../agents/catalog.js";
-import { taskNow, etaText } from "./ops.js";
+import { taskNow, etaText, workspaceOnly, workspaceLead } from "./ops.js";
 import { listTimers } from "../core/timers.js";
 import { listActivity, progressFrom, type ActivityRow } from "../live/activity.js";
 import { snapshot } from "../live/bus.js";
@@ -144,9 +144,10 @@ function steps(t: Task): string[] {
 }
 const currentStep = (t: Task) => steps(t)[t.step_index];
 
-export function stateLabel(t: Pick<Task, "state" | "data">): string {
+export function stateLabel(t: Pick<Task, "state" | "data"> & { playbook?: string | null }): string {
   const held = reviewHeld(t);
   if (held) return held;
+  if (workspaceOnly({ state: t.state, playbook: t.playbook ?? null })) return "Workspace ready – the lead session is working";
   if (t.state === "DONE" && hasOpenPr(t)) return STATE_LABEL.PR_OPEN;
   if (t.state === "PAUSED" && t.data?.stuck) return "Stuck";                // E13: an agent hit its round limit
   return STATE_LABEL[t.state] ?? t.state.toLowerCase().replace(/_/g, " ");
@@ -178,6 +179,7 @@ export function stageOf(t: Task): StageKey {
   if (t.state === "CANCELLED") return "done";
   if (["DETECTED", "TRIAGED", "AWAITING_START"].includes(t.state)) return "waiting";
   if (t.state === "PUBLISHING" || t.state === "FAILED_PUBLISH") return "pr";
+  if (workspaceOnly(t)) { const lead = workspaceLead(t); return lead && lead.id !== t.id ? stageOf(lead) : "plan"; }   // 2.6.3: follows the lead session
   if (t.state === "PART_READY") return "review";
   if (t.state === "WAITING_PARTS") return "build";
   if (t.state === "PR_OPEN") return "pr";                                   // #1: by state, not by a step index that can shift
@@ -190,6 +192,8 @@ export function stageOf(t: Task): StageKey {
 
 /** % of the recipe done for one task. */
 function pctOf(t: Task): number {
+  // 2.6.3: a workspace prepared for the lead session is not work done – the bar follows the lead's real progress
+  if (workspaceOnly(t)) { const lead = workspaceLead(t); return lead && lead.id !== t.id ? pctOf(lead) : 0; }
   if (["DONE", "PART_READY", "PR_OPEN"].includes(t.state)) return 100;
   const all = steps(t).length;
   // the Claude session is one long step: its own reported progress fills that step's share of the bar
