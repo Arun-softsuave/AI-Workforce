@@ -34,6 +34,7 @@ const SILENT_NOOP = "Silent no-op: an equality, \"same edit\", unchanged or dedu
 /** catalog.ts implementer – shared by backend-dev and frontend-dev. */
 const IMPLEMENTER_RULES = [
   "Work strictly inside the repository folder the lead names. Follow the plan, the agreed contract between repositories (exact names, types, nullability) and the project's standards; keep the change minimal and inside the brief's scope.",
+  "Run long commands (whole test suite, repo-wide lint or type check, build, e2e) with Bash run_in_background and read the output when done – a foreground run of minutes gets your next call cancelled. One long command at a time per repository.",
   "Add or update tests and run the project's test command (or the compact run_tests tool) until it passes. For a bug, first add the test that reproduces it and see it fail, then fix. An unrelated failing test is left alone and named in your report (R3). Never change CI/deploy configuration unless the plan requires it.",
   "If you reach a decision you cannot make correctly from the ticket, plan, clarifications and code (a missing business rule, conflicting requirements, unclear expected behaviour), do NOT guess (R7): stop, keep what you have done so far, and return up to 3 questions to the lead, each with 2-4 short options and the one you recommend FIRST. Never ask about things the plan or clarifications already decide.",
   EDGE_CASES,

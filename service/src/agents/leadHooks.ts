@@ -197,8 +197,35 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
     try { onToolUse?.(String(input?.tool_name ?? ""), input?.tool_input ?? {}); } catch { /* reporting never breaks the run */ }
     return {};
   };
+  // 2.6.5 (R9): a call Claude Code CANCELLED (after a long command went to the background) comes back worded like a
+  // person's refusal. Right after the failure the agent is told what it really was; and a helper or the lead that
+  // stops "because the user declined" is sent straight back to work instead of waiting for the next nudge.
+  const failed = async (input: any) => {
+    if (!isCancelledCall(input?.error)) return {};
+    return { hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: CANCELLED_CONTEXT } };
+  };
+  const stop = async (input: any) => {
+    if (input?.stop_hook_active || !stoppedForCancel(input?.last_assistant_message)) return {};
+    return { decision: "block" as const, reason: CONTINUE_AFTER_CANCEL };
+  };
   return {
     PreToolUse: [{ hooks: [pre], onFailure: "block" as const }],
     PostToolUse: [{ hooks: [post] }],
+    PostToolUseFailure: [{ hooks: [failed] }],
+    SubagentStop: [{ hooks: [stop] }],
+    Stop: [{ hooks: [stop] }],
   };
+}
+
+/** The runtime's wording for a call it cancelled (the same text as a person's refusal in an interactive session). */
+export const CANCELLED_CALL = /The user doesn't want to take this action right now|STOP what you are doing and wait for the user/i;
+export const isCancelledCall = (text: unknown): boolean => CANCELLED_CALL.test(String(text ?? ""));
+export const CANCELLED_CONTEXT = "That call was CANCELLED by the runtime (usually right after a long command was moved to the background) – nobody refused it; this session runs unattended and the owner answers only through ask_user / Teams (R9). Run the call again and carry on.";
+export const CONTINUE_AFTER_CANCEL = "Nobody asked you to stop (R9): the \"declined\" call was cancelled by the runtime, not by the user. Run that call again and continue your brief; report back only when it is done or you truly need a decision.";
+/** The agent's last words say it stopped because a call was declined / the user said no – the R9 misreading. */
+export function stoppedForCancel(last: unknown): boolean {
+  const t = String(last ?? "");
+  if (isCancelledCall(t)) return true;
+  return /\b(stopped|stopping|holding|paused|waiting)\b[^.]{0,80}\b(declined|refused|denied|rejected|you asked|as asked|the user (asked|said|doesn'?t want|declined))/i.test(t)
+    || /\b(declined|refused|rejected)\b[^.]{0,60}\b(stopped|holding|won'?t run|until you)/i.test(t);
 }

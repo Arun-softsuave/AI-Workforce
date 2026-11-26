@@ -78,7 +78,7 @@ A change that meets every acceptance criterion, follows each repository's standa
 2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT – it is the record, not a copy of the code.
 3. goldfish_review: fresh reviewers read only the document. Fix facts in the document; collect real product decisions; note disagreements under Open questions. At most one re-check.
 4. If the user must decide something: ask_user ONCE with all questions, each with options and your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
-5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code".
+5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
 6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
 7. Learn: durable project facts and lessons with brain_note (ticket-only details go in the handoff note).
 8. handoff_note for the pull-request fixes, then finish with a summary, each criterion with its evidence, and any gaps.
@@ -91,7 +91,7 @@ ${rulesText()}`;
 /** L1: how often a lead that ended its turn without an outcome is told to carry on (it waits for its helpers). */
 // 2.3: each nudge re-reads the whole conversation – wait for helpers INSIDE the turn instead of ending it (was 25)
 export const LEAD_CONTINUATIONS = 6;
-export const CONTINUE_LEAD = "Carry on with the ticket. Wait for your helpers' results inside this turn (their reports or the test output) instead of ending the turn, then continue with the next step. Use ask_user or request_plan_approval only when you need the user, and finish only when everything is built, reviewed and verified. This is not a request to stop.";
+export const CONTINUE_LEAD = "Carry on with the ticket. Nobody asked you or your helpers to stop: a result saying \"The user doesn't want to take this action right now\" was the runtime cancelling that call (R9) – run it again and send any helper that stopped for it back to work. Wait for your helpers' results inside this turn (their reports or the test output) instead of ending the turn, then continue with the next step. Use ask_user or request_plan_approval only when you need the user, and finish only when everything is built, reviewed and verified. This is not a request to stop.";
 /** Shell output kept in the conversation (every later turn re-reads it); tests go through the compact tools. */
 export const LEAD_BASH_MAX_OUTPUT = "8000";
 /** A Claude usage / rate limit – continuing would only fail again. */

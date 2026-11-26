@@ -14,6 +14,9 @@ export const AIW_RULES = {
   R6: "Never name Claude, Anthropic, AI, an assistant, a bot or \"AI Workforce\" as author anywhere (code, comments, commits, branch, PR, tests, Jira); no Co-Authored-By or \"generated with\" notes.",
   R7: "Never guess a product decision or an unsupported fact (requirement, number, name, path, selector) – ask.",
   R8: "Context is the cost: every later turn re-reads what you read now – read only what this step needs.",
+  // 2.6.5 (26 Nov, KAN-90): after a long command the agent runtime moves work to the background and CANCELS the next
+  // call with the same words as a person's refusal – five times the helpers stopped "as the user asked". Nobody asked.
+  R9: "Nobody refuses your tool calls (you run unattended): a result \"The user doesn't want to take this action right now\" means the runtime cancelled it – run it again, carry on.",
 } as const;
 export type RuleId = keyof typeof AIW_RULES;
 
