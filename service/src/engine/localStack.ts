@@ -10,7 +10,7 @@ import { getMeta, setMeta, audit } from "../core/db.js";
 import { sha256 } from "../core/util.js";
 import { logger } from "../core/log.js";
 import * as G from "../git/git.js";
-import { detectCiPipeline } from "../brain/ciPipeline.js";
+import { detectCiPipeline, durationSeconds } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
 import type { SignInCause, KeyCheck } from "./cloudKeys.js";
 import { requireFreeDisk } from "./machine.js";
@@ -422,7 +422,45 @@ async function dockerServer(kind: keyof typeof IMAGES, tag: string, image?: stri
  * job can run here (19 Nov: the regression eval needs pgvector Postgres + Redis). `env(job)` points the job's settings
  * that name localhost:<container port> at the local ports. stop() removes the containers. Undefined without Docker.
  */
-export async function startCiServices(services: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[] }[], tag: string): Promise<{ env: (e: Record<string, string>) => Record<string, string>; stop: () => void } | { error: string }> {
+/**
+ * 2.6.7: how long to wait for a service's health check, from its own options – the start period plus every retry
+ * (GitHub's rule), at least 90 s and at most 15 min.
+ */
+export function healthWaitSeconds(health: string[] = []): number {
+  const opt = (k: string) => { const i = health.indexOf(k); return i >= 0 ? health[i + 1] : undefined; };
+  const start = durationSeconds(opt("--health-start-period")) ?? 0;
+  const interval = durationSeconds(opt("--health-interval")) ?? 30;
+  const timeout = durationSeconds(opt("--health-timeout")) ?? 30;
+  const retries = Number(opt("--health-retries") ?? 3) || 3;
+  return Math.max(90, Math.min(15 * 60, Math.ceil(start + retries * (interval + timeout))));
+}
+
+/** Tests replace how a container's health is read (docker inspect). */
+let healthReader: ((name: string) => string) | undefined;
+export function setHealthReader(f: typeof healthReader): void { healthReader = f; }
+const healthOf = (name: string): string => {
+  if (healthReader) return healthReader(name);
+  try { return String(docker(["inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", name], 20_000) ?? "").trim(); } catch { return "gone"; }
+};
+
+/**
+ * 2.6.7: wait until docker reports the container "healthy" (its own --health-cmd). "unhealthy", a container that is gone
+ * or no answer in time: not ready – the job is then left to GitHub CI, never failed here.
+ */
+export async function waitHealthy(name: string, health: string[], what: string, pollMs = 3000): Promise<void> {
+  const limit = healthWaitSeconds(health);
+  const until = Date.now() + limit * 1000;
+  let last = "";
+  while (Date.now() < until) {
+    last = healthOf(name);
+    if (last === "healthy" || last === "none") return;
+    if (last === "unhealthy" || last === "gone") break;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw Object.assign(new Error(`${what} was not healthy after ${Math.round(limit / 60) || 1} min (its own health check: ${last || "no answer"}) – GitHub CI runs this job with its own service`), { notReady: true });
+}
+
+export async function startCiServices(services: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[]; health?: string[] }[], tag: string): Promise<{ env: (e: Record<string, string>) => Record<string, string>; stop: () => void } | { error: string }> {
   if (!services.length) return { env: (e) => e, stop: () => {} };
   if (!(await dockerReady())) return { error: "Docker is not available to start the job's services" };
   const names: string[] = [];
@@ -434,8 +472,11 @@ export async function startCiServices(services: { name: string; image: string; e
       try { docker(["rm", "-f", name], 30_000); } catch { /* not there */ }
       const ports: string[] = [];
       for (const p of s.ports) { const local = await freePort(); map.set(p.host, local); ports.push("-p", `127.0.0.1:${local}:${p.container}`); }
-      docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, s.image], 15 * 60_000);
+      docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, ...(s.health ?? []), s.image], 15 * 60_000);
       names.push(name);
+      // 2.6.7: the workflow's own readiness check first – a port that answers is not a service that works (Docker's port
+      // proxy on Windows answers at once, before the program inside listens)
+      if (s.health?.includes("--health-cmd")) await waitHealthy(name, s.health, `${s.name} (${s.image})`);
       for (const p of s.ports) for (let i = 0; i < 90 && !(await reachable("127.0.0.1", map.get(p.host)!)); i++) await new Promise((r) => setTimeout(r, 1000));
       // 2.6.6: a service that never opened its port is not ready (26 Nov: clamd downloads its virus database for minutes
       // before it listens, the job ran anyway and KAN-90 was "stuck" on "connection refused"). The job is then NOT run on

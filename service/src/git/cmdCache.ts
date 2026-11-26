@@ -67,5 +67,76 @@ export function rememberPass(key: string | undefined, at = new Date()): void {
   } catch { /* a cache is a convenience */ }
 }
 
+// ------------------------------------------------------------------ 2.6.7: a pass survives commits that change no code
+
+const LOOSE = "cmdpass-loose:";
+
+/** The command's key WITHOUT the code tree (environment, lockfiles and .env files still count). */
+function looseKey(cmd: string, cwd: string, env: Record<string, string>): string | undefined {
+  if (!cwd || !fs.existsSync(cwd)) return undefined;
+  const names = Object.keys(env).sort();
+  const side: string[] = [];
+  try {
+    for (const f of fs.readdirSync(cwd).filter((n) => SIDE_FILES.test(n) || LOCKFILES.includes(n)).sort()) {
+      try { side.push(`${f}:${sha256(fs.readFileSync(path.join(cwd, f)).toString("binary"))}`); } catch { /* unreadable */ }
+    }
+  } catch { return undefined; }
+  return sha256(["loose", cwd.toLowerCase(), cmd.trim().replace(/\s+/g, " "), names.join(","), sha256(names.map((k) => `${k}=${env[k]}`).join("\n")), side.join(";"), `node${process.versions.node.split(".")[0]}`].join("\n"));
+}
+
+/** Remember which commit a command passed on (clean tree only), so a later commit that changes no code can reuse it. */
+export function rememberLoosePass(cmd: string, cwd: string, env: Record<string, string> = {}, at = new Date()): void {
+  try {
+    if (gitOut(cwd, ["status", "--porcelain", "--untracked-files=normal"]) !== "") return;
+    const commit = gitOut(cwd, ["rev-parse", "HEAD"]);
+    const k = looseKey(cmd, cwd, env);
+    if (!k || !/^[0-9a-f]{40,64}$/.test(commit)) return;
+    setMeta(LOOSE + k, JSON.stringify({ at: at.toISOString(), commit }));
+  } catch { /* a cache is a convenience */ }
+}
+
+/** Documentation and repository metadata: never read by a build, a test or a type check. */
+const DOC_FILE = /(^|\/)(docs?\/.*|[^/]+\.(md|mdx|rst|adoc|txt)|LICEN[CS]E[^/]*|CHANGELOG[^/]*|\.editorconfig|\.gitattributes|CODEOWNERS)$/i;
+/** .gitignore decides which files a linter / formatter visits (ruff, eslint) – it counts as code for those jobs only. */
+const IGNORE_FILE = /(^|\/)\.gitignore$/i;
+
+/**
+ * Is every change between `from` and HEAD free of code? Documentation always; .gitignore unless the job reads it
+ * (`ignoreAware`: lint / format / types); a DELETED file only when it is junk (`isJunk`, e.g. coverage data). Exported for tests.
+ */
+export function onlyNonCodeChanges(nameStatus: string, ignoreAware: boolean, isJunk: (file: string) => boolean): boolean {
+  const lines = nameStatus.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.every((l) => {
+    const [status, ...rest] = l.split(/\t/);
+    const file = rest[rest.length - 1] ?? "";
+    if (!file) return false;
+    if (status.startsWith("D") && isJunk(file)) return true;
+    if (status.startsWith("R") || status.startsWith("C")) return rest.every((f) => DOC_FILE.test(f));
+    if (DOC_FILE.test(file)) return true;
+    return !ignoreAware && IGNORE_FILE.test(file);
+  });
+}
+
+/**
+ * 2.6.7: when this command passed on an EARLIER commit of this folder and every commit since changed no code (a junk
+ * file removed, docs, .gitignore for a test job), the pass still holds: the time it passed, else undefined. 26 Nov
+ * (KAN-90): removing a stray coverage file and a .gitignore line re-ran 11 CI jobs that had just passed.
+ */
+export function passedBeforeNonCodeChanges(cmd: string, cwd: string, env: Record<string, string> = {}, opts: { ignoreAware?: boolean; isJunk?: (file: string) => boolean } = {}): string | undefined {
+  try {
+    const k = looseKey(cmd, cwd, env);
+    if (!k) return undefined;
+    const v = getMeta(LOOSE + k);
+    if (!v) return undefined;
+    const { at, commit } = JSON.parse(v);
+    if (!at || Date.now() - new Date(at).getTime() > KEEP_MS || !/^[0-9a-f]{40,64}$/.test(String(commit))) return undefined;
+    if (gitOut(cwd, ["status", "--porcelain", "--untracked-files=normal"]) !== "") return undefined;
+    // the old commit must still be in this branch's history (a rebase rewrote it: everything counts as changed)
+    try { execFileSync("git", ["merge-base", "--is-ancestor", commit, "HEAD"], { cwd, windowsHide: true, stdio: "ignore" }); } catch { return undefined; }
+    const diff = gitOut(cwd, ["diff", "--name-status", commit, "HEAD"]);
+    return onlyNonCodeChanges(diff, !!opts.ignoreAware, opts.isJunk ?? (() => false)) ? String(at) : undefined;
+  } catch { return undefined; }
+}
+
 /** The text a reused result starts with. */
 export const reusedLine = (at: string) => `(reused: passed on this exact code at ${at})`;

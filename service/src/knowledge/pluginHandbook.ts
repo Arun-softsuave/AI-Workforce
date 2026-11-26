@@ -281,10 +281,29 @@ export function lookupInHandbook(md: string, query: string, maxChars = 6_000): s
 
 /** The tool behind "how does the plugin work?" questions (Conductor and chat assistant). */
 export async function pluginHelp(query: string, maxChars = 6_000): Promise<string> {
+  // 2.6.7: a question about the dashboard gets THIS computer's live address first (26 Nov: "give me the dashboard url"
+  // got only handbook text with `http://127.0.0.1:<port>/`)
+  const live = /\bdash ?board\b/i.test(query) ? dashboardLinkText() : "";
   const md = await pluginHandbookText();
-  if (!md) return "The plugin handbook is not built yet.";
+  if (!md) return live || "The plugin handbook is not built yet.";
   const hit = lookupInHandbook(md, query, maxChars);
+  if (live) return live;
   return hit || `Nothing in the plugin handbook matches "${query}". Sections: ${handbookSections(md).filter((s) => !s.parent).map((s) => s.heading).join(", ")}.`;
+}
+
+/**
+ * 2.6.7: the dashboard's address on this computer right now (the running service's port). Never the sign-in token: a
+ * browser that has not opened the dashboard yet signs in once through `aiw dashboard` on this computer.
+ */
+export function dashboardLinkText(): string {
+  let port: number | undefined;
+  try { port = Number(JSON.parse(fs.readFileSync(paths.runtime(), "utf8")).port) || undefined; } catch { /* service file missing */ }
+  if (!port) return "The dashboard address is not known right now: the service is not running. Start it with `aiw service start`, then run `aiw dashboard` on this computer.";
+  return [
+    `Your dashboard: http://127.0.0.1:${port}/`,
+    "It opens only on this computer (the browser where you opened it before is already signed in).",
+    "First time in a browser: run `aiw dashboard` on this computer once – it opens the page and signs that browser in.",
+  ].join("\n");
 }
 
 /** For the daily upkeep and the service start: rebuild only when the inputs changed. */

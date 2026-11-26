@@ -307,7 +307,10 @@ export async function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_0
   if (at) return { code: 0, output: C.reusedLine(at), reused: true };
   const r = await runCommandNow(cmd, cwd, timeoutMs, env);
   // stored only when the run left the code as it found it (a formatter that rewrote files proved nothing about the old tree)
-  if (r.code === 0 && key && C.commandKey(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env, opts.cacheKey) === key) C.rememberPass(key);
+  if (r.code === 0 && key && C.commandKey(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env, opts.cacheKey) === key) {
+    C.rememberPass(key);
+    C.rememberLoosePass(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env);   // 2.6.7: survives later commits that change no code
+  }
   return r;
 }
 

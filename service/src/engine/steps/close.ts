@@ -58,6 +58,24 @@ export async function epicSummaryIfDone(it: { id: string; data: Record<string, a
   return true;
 }
 
+/**
+ * 2.6.7: the next PR in the merge order after `selfId` – never the item itself in another form: its own ticket lead, or
+ * anything whose PR is this item's PR. 26 Nov: "KAN-79 merged – done … Next to merge: KAN-79 (PR #177)" – the lead still
+ * said PR open and carried the part's PR. Exported for tests.
+ */
+export function pickNextToMerge(order: string[], selfId: string, self: { data?: any } | undefined, get: (id: string) => { state: string; data?: any } | undefined, prOfItem: (x: any) => { repo?: string; num?: number } | undefined): string | undefined {
+  const mine = self ? prOfItem(self) : undefined;
+  const ownLead = self?.data?.leadId as string | undefined;
+  return order.find((id) => {
+    if (id === selfId || id === ownLead) return false;
+    const x = get(id);
+    if (!x || FINISHED.includes(x.state)) return false;
+    const p = prOfItem(x);
+    if (!p) return false;
+    return !(mine && p.repo === mine.repo && p.num === mine.num);
+  });
+}
+
 export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
   /** Items waiting for this one may start once it is done; the next PR in the merge order is named. */
   async unblock_dependents(ctx) {
@@ -67,7 +85,9 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     let next: string | undefined;
     try {
       const order = mergeOrderOf(it?.root_id ?? ctx.task.id);
-      next = order.find((id) => id !== ctx.task.id && !FINISHED.includes(getItem(id)?.state ?? "DONE") && !!prOf(getItem(id)!));
+      // 2.6.7: never the item itself in another form – its own ticket lead, or anything whose PR is this item's PR (26 Nov:
+      // "KAN-79 merged – done … Next to merge: KAN-79 (PR #177)": the lead still said PR open and carried the part's PR)
+      next = pickNextToMerge(order, ctx.task.id, it, (id) => getItem(id), (x) => prOf(x));
     } catch { /* no merge order */ }
     // merged out of order: something this item depended on is still open
     const early = openDependencies(ctx.task.id).map((d) => d.source_ref ?? d.id);
@@ -150,6 +170,18 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
     mergeData(it.id, { mergedAt: new Date().toISOString() });
     // 2.3: the handoff note is short-term – gone once the whole ticket is merged (durable facts are in the Brain)
     if (!openParts) { try { const { clearHandoff } = await import("../../knowledge/handoff.js"); clearHandoff(lead ?? it.id); } catch { /* best effort */ } }
+    // 2.6.7: the ticket's lead is done once every repository part is (26 Nov: KAN-54 / KAN-79 leads still showed "PR open"
+    // with both parts merged – and were named as the next PR to merge)
+    if (lead && !openParts) {
+      try {
+        const L = getItem(lead);
+        if (L && !FINISHED.includes(L.state)) {
+          if (canTransition(L, "MERGED") && L.state !== "MERGED") { try { setItemState(L.id, "MERGED", "every repository part merged"); } catch { /* not legal from here */ } }
+          const L2 = getItem(lead);
+          if (L2 && canTransition(L2, "DONE")) setItemState(L2.id, "DONE", "every repository part merged");
+        }
+      } catch { /* best effort */ }
+    }
     // 21 Nov (lessons): the merged PR proves what its work learned (the ticket, its lead's ticket and the PR itself)
     try {
       const leadRef = lead ? getItem(lead)?.source_ref : undefined;

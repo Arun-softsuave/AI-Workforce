@@ -14,7 +14,9 @@ import { truncate } from "../core/util.js";
 import * as A from "./askTools.js";
 
 /** Words that make a message a question about state (status, CI, cost…) – answered here, not by one ticket's session. */
-export const STATUS_WORDS = /\b(status|progress|state|update|going|doing|stuck|blocked|waiting|running|ci\b|checks?|pipeline|fail(ed|ing|s|ure)?|error|red|green|pass(ed|ing)?|cost|tokens?|spent|how much|how long|eta|when will|pr\b|pull request|merged?|review(s|ed)?|findings?|which tickets?|what('?s| is| are)|where is|summary|overview|report)\b/i;
+// 2.6.7: also "when / what time / expect … complete / finish / ready" (26 Nov: "At what time can I expect KAN-90 will
+// complete?" went to the busy ticket session and was answered 87 minutes later)
+export const STATUS_WORDS = /\b(status|progress|state|update|going|doing|stuck|blocked|waiting|running|ci\b|checks?|pipeline|fail(ed|ing|s|ure)?|error|red|green|pass(ed|ing)?|cost|tokens?|spent|how much|how long|eta|when will|what time|by when|completion|completed|finished|done yet|(?:will|would)\s+(?:\S+\s+){0,4}(?:complete|finish|be done|be ready|raise)|pr\b|prs\b|pull requests?|merged?|review(s|ed)?|findings?|which tickets?|what('?s| is| are)|where is|summary|overview|report)\b/i;
 /** A question: a question mark, or a question / request-for-information opening. */
 const QUESTION = /\?|^\s*(what|why|how|when|where|which|who|is|are|did|does|do|can|could|will|show|list|tell me|give me|explain)\b/i;
 /** A request to DO something (start, fix, review…) – the command paths and the Conductor act on it, not the desk. */
@@ -30,7 +32,8 @@ export function isAskQuestion(text: string, keys: string[]): boolean {
   const t = String(text ?? "").trim();
   if (!t || !QUESTION.test(t)) return false;
   if (/https?:\/\//i.test(t)) return false;                 // links are opened by the link reader (conductor/linkStart.ts)
-  if (ACTION.test(t) && !/\b(status|why|what happened|how is|how are)\b/i.test(t)) return false;   // "can you start / fix / review …" is a request
+  // 2.6.7: a TIMING question names actions too ("when will it … raise the PRs?") – still a question about state
+  if (ACTION.test(t) && !/\b(status|why|what happened|how is|how are|when|what time|by when|how long|eta|expect)\b/i.test(t)) return false;   // "can you start / fix / review …" is a request
   if (CHANGE.test(t) && keys.length <= 1) return false;     // "can you also handle …" is work for the ticket's session
   if (keys.length >= 2) return true;                        // several tickets: only the desk sees them all
   if (STATUS_WORDS.test(t)) return true;                    // "why did CI fail on KAN-79", "what is blocked?"
@@ -51,7 +54,7 @@ A correct, complete answer from LIVE facts – every ticket the question names, 
 - session_activity: what a ticket's agents are doing right now.
 - live_state: for a ticket that is RUNNING – the lead session's own latest messages, each helper's last words, the commits and uncommitted files per repository and the step running now, read from the work itself.
 - ask_session: forward a design or code question to ONE ticket's own Claude session (it knows its code).
-- cost, plugin_help, and the connected lookups (Jira, GitHub, Figma, Notion).
+- cost, plugin_help (query "dashboard" gives this computer's live dashboard address), and the connected lookups (Jira, GitHub, Figma, Notion).
 
 # How to answer
 1. Call the tools for EVERY ticket the question names (or the filter it implies) before answering.

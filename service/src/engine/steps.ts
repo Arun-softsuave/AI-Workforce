@@ -36,10 +36,11 @@ import { branchNameFor, commitMessageFor, rulesBlock, prTemplateText, expandChec
 import { stripAttribution, attributionHits, attributionInDiff, NO_ATTRIBUTION_RULE } from "../core/attribution.js";
 import { captureScreenshots, screenshotsLine, withScreenshots } from "./screenshots.js";
 import { scopeRules, scopePrompt, scopeViolations, repoExcluded } from "../policy/scopeGuard.js";
-import { classifyFile, docstringLine } from "../brain/standards.js";
+import { classifyFile, docstringLine, NEVER_PUSH } from "../brain/standards.js";
 import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrings } from "./standardsGuard.js";
 import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
-import { cachedPass, commandKey, reusedLine } from "../git/cmdCache.js";
+import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
+import { testWorkers, capTestWorkers, killedForMemory } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
 import { ensureProfile, profileOf } from "./testProfile.js";
@@ -752,6 +753,75 @@ async function createStories(ctx: StepCtx, jira: { createIssue: (p: any) => Prom
   return { status: "ok", note: `created ${created.join(", ")}` };
 }
 
+/**
+ * 2.6.7: the lead's ci_checks tool – every CI job of each repository (the whole suite included) run ONCE by the plugin on
+ * the committed code, exactly as the final check runs it, so the final check reuses the passes instead of running it all
+ * again. 26 Nov (KAN-90): the helpers and the lead started the whole backend suite 7 times (only 1 finished) with their
+ * own commands on uncommitted code – none of it counted, and the final check ran 33 CI jobs again.
+ */
+export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string): Promise<string> {
+  const chosen = parts.filter((p) => p.worktree && fs.existsSync(p.worktree) && (!repo || p.project_id.toLowerCase() === repo.toLowerCase() || (getProject(p.project_id)?.github?.repo ?? "").toLowerCase().endsWith(repo.toLowerCase())));
+  if (!chosen.length) return `No repository "${repo}" in this ticket – use one of: ${parts.map((p) => p.project_id).join(", ")}.`;
+  const out: string[] = [];
+  let allOk = true;
+  for (const p0 of chosen) {
+    const p = getTask(p0.id) ?? p0;
+    const project = getProject(p.project_id);
+    const wt = p.worktree!;
+    if (!project) { out.push(`## ${p.project_id}\nNo project settings – not checked.`); allOk = false; continue; }
+    const dirty = G.git(wt, ["status", "--porcelain", "--untracked-files=normal"], { allowFail: true }).trim();
+    if (dirty) { out.push(`## ${p.project_id}\nNot run: uncommitted changes – commit first (CI runs the committed code):\n${truncate(dirty, 800)}`); allOk = false; continue; }
+    const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); return getTask(p.id)!; } } as unknown as StepCtx;
+    const started = Date.now();
+    const r = await runChecks(ctx, wt, { withServices: true, browserSpecsFirst: true });
+    const ok = r.ok || !!r.needsPerson;
+    allOk &&= ok;
+    mergeData(p.id, { leadCi: { ok, head: G.headSha(wt), at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000) } });
+    audit("service", "lead.ci_checks", p.id, { ok, ran: r.ran.length, notRun: r.notRun?.length ?? 0 });
+    out.push([
+      `## ${p.project_id}: ${r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
+      r.ok || r.needsPerson ? "" : `${r.output}\n\nFix only this, re-run those tests (the files / -k), commit, then ci_checks again – the jobs that passed are reused.`,
+      r.ran.length ? `Ran:\n${r.ran.map((x) => `- ${x}`).join("\n")}` : "",
+      r.notRun?.length ? `Not run on this computer (GitHub CI runs them; named in the PR):\n${r.notRun.map((x) => `- ${x}`).join("\n")}` : "",
+      r.preexisting?.length ? `Already failing on the base branch (not caused by this change):\n${r.preexisting.map((x) => `- ${x}`).join("\n")}` : "",
+    ].filter(Boolean).join("\n"));
+  }
+  void lead;
+  return `${allOk ? "ci_checks: PASSED" : "ci_checks: NOT PASSED"}\n\n${out.join("\n\n")}`;
+}
+
+/** 2.6.7: generated files a deleted copy of can never change a result (coverage data, test output, logs, OS files). */
+export function isJunkFile(f: string): boolean {
+  return NEVER_PUSH.some((n) => n.re.test(f) && /coverage|test \/ coverage|log \/ temporary|system file/.test(n.why));
+}
+
+/** 2.6.7: the first line saying a test could not connect to a service ("ConnectionRefusedError …", "ECONNREFUSED …"), or "". */
+export function serviceUnreachable(output: string): string {
+  const line = output.split(/\r?\n/).find((l) => /ConnectionRefusedError|ECONNREFUSED|Connection refused|could not connect to (server|host)|Name or service not known|getaddrinfo (ENOTFOUND|EAI_AGAIN)|Failed to establish a new connection/i.test(l));
+  return line ? truncate(line.trim(), 160) : "";
+}
+
+/**
+ * 2.6.7: test output a run writes into the folder (coverage data under any name, caches, reports) is never offered to
+ * `git add` – written to the repository's LOCAL exclude file (.git/info/exclude: never committed, never pushed, not the
+ * team's .gitignore). 26 Nov: a coverage file went into KAN-90's branch three times through `git add -A`.
+ */
+export const TEST_OUTPUT_EXCLUDES = [".coverage", ".coverage.*", "*.coverage", "cov-data*", ".cov-data*", "coverage-data*", "htmlcov/", ".pytest_cache/", "coverage.xml", "junit.xml", "lcov.info", ".nyc_output/", "test-results/", "playwright-report/"];
+const EXCLUDE_MARK = "# AI Workforce: test output (local only)";
+export function excludeTestOutputs(wt: string): void {
+  try {
+    const rel = G.git(wt, ["rev-parse", "--git-path", "info/exclude"], { allowFail: true }).trim();
+    if (!rel) return;
+    const file = path.isAbsolute(rel) ? rel : path.join(wt, rel);
+    const now = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    const have = new Set(now.split(/\r?\n/).map((l) => l.trim()));
+    const add = TEST_OUTPUT_EXCLUDES.filter((p) => !have.has(p));
+    if (!add.length) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${now && !now.endsWith("\n") ? "\n" : ""}${have.has(EXCLUDE_MARK) ? "" : `${EXCLUDE_MARK}\n`}${add.join("\n")}\n`);
+  } catch { /* best effort: prepublish still removes such files */ }
+}
+
 /** Run the project's detected lint / format / type checks on the changed files. */
 async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
@@ -767,6 +837,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   { const back = revertProtectedConfig(ctx, wt); if (back.length) return { ok: false, output: `You changed the team's check settings, which is not allowed – they were put back: ${back.join(", ")}. Make the code pass the checks as they are (if a check itself is wrong, say so in your summary instead).`, ran: ["protected-config"] }; }
   // like a fresh CI checkout: nothing an earlier check produced (reports, build output) is checked by the next one
   G.cleanCheckOutputs(wt);
+  excludeTestOutputs(wt);
   for (const raw of ctx.project.conventions?.checks ?? []) {
     const cmd = expandCheck(raw, files);
     if (!cmd) continue;
@@ -804,7 +875,11 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
     for (const job of ordered) {
       // 21 Nov (B4): a whole CI job that already passed on exactly this code (every step) is reused, not run again – a job
       // is reused only whole, so a later step never misses what an earlier one built
-      const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, wt, keyEnv(job, s), `ci:${job.job}`)));
+      // 2.6.7: …or on an earlier commit when every commit since changed no code (a junk file removed, docs, .gitignore for
+      // a job that does not lint) – 26 Nov: KAN-90 re-ran 11 passing jobs after removing a coverage file
+      const ignoreAware = job.kinds.some((k) => ["lint", "format", "types"].includes(k));
+      const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, wt, keyEnv(job, s), `ci:${job.job}`))
+        ?? passedBeforeNonCodeChanges(s.command, wt, keyEnv(job, s), { ignoreAware, isJunk: isJunkFile }));
       if (job.steps.length && passedAt.every(Boolean)) { ran.push(`CI ${job.job}: ${reusedLine(passedAt[passedAt.length - 1]!)}`); continue; }
       // every code-only job starts from a fresh checkout; the build / test phase starts clean once and keeps its build
       if (codeOnly(job) || !buildPhase || job.services.length) G.cleanCheckOutputs(wt);
@@ -824,9 +899,22 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           // 21 Nov (B6): one browser run at a time on this computer; B3: the browser specs of the change first (minutes,
           // not the whole suite) – their failure is reported at once
           const browser = isBrowserCommand(wt, s.command);
-          const run = (cmd: string, cache: boolean) => {
-            const go = () => G.runCommand(cmd, wt, 45 * 60_000, env, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s) } : {});
-            return browser ? withBrowserLock(go) : go();
+          // 2.6.7: parallel test workers that fit this computer's free memory (the result is the same with fewer workers,
+          // so the cache key keeps CI's own command); a run killed for lack of memory runs once more with half
+          let workers = testWorkers();
+          const run = async (cmd: string, cache: boolean) => {
+            const once = (w: number) => {
+              const capped = capTestWorkers(cmd, w);
+              const go = () => G.runCommand(capped.command, wt, 45 * 60_000, { ...capped.env, ...env }, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s), cacheCmd: cmd } : {});
+              return browser ? withBrowserLock(go) : go();
+            };
+            let res = await once(workers);
+            if (res.code !== 0 && killedForMemory(res.output, res.code) && workers > 1) {
+              workers = Math.max(1, Math.floor(workers / 2));
+              ran.push(`CI ${job.job}: killed for lack of memory – once more with ${workers} worker${workers === 1 ? "" : "s"}`);
+              res = await once(workers);
+            }
+            return res;
           };
           let r: { code: number; output: string } = { code: 1, output: "" };
           if (browser && browserSpecs.length) {
@@ -840,6 +928,11 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             const scan = job.kinds.includes("security");
             // a scanner that is not installed here (pip-audit, osv-scanner…): named in the PR as not run, never a failure
             if (scan && environmentFailure(r.output)) { notRun.push(`${job.job} (${environmentFailure(r.output)}: \`${s.command.split(" ")[0]}\`)`); break; }
+            // 2.6.7: a job with service containers whose tests could not CONNECT to a service (healthy or not, it did not
+            // serve here – Docker on Windows, a scanner still loading its database): left to GitHub CI, which runs it with
+            // its own service, never a failure of the change (26 Nov: ClamAV paused KAN-90 twice)
+            if (job.services.length && serviceUnreachable(r.output)) { notRun.push(`${job.job} (its service did not answer on this computer: ${serviceUnreachable(r.output)} – GitHub CI runs this job with its own service)`); break; }
+            if (killedForMemory(r.output, r.code)) { notRun.push(`${job.job} (killed for lack of memory on this computer, also with ${workers} worker${workers === 1 ? "" : "s"} – GitHub CI runs it)`); break; }
             // only failures THIS change causes block it: the same step on the base branch's latest commit (once per
             // commit, cached) – what fails there too comes from this computer or was already broken (19 Nov: WebKit
             // sign-in tests fail on Windows, pass on CI's Linux, and blocked a frontend fix). A dependency scan has no test

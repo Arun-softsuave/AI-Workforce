@@ -7,7 +7,7 @@ import { attributionHits } from "../core/attribution.js";
  * no push / gh / merge / publish, no attributed commits, no checkout of a protected branch, and file edits only inside
  * the ticket's worktrees. A deny carries a one-line reason the model can act on.
  */
-export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[] }
+export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[]; /** 2.6.7: whole-suite runs only through ci_checks */ wholeSuiteGuard?: boolean }
 export type GuardResult = { allow: true } | { allow: false; reason: string };
 
 export const DEFAULT_PROTECTED = ["main", "master", "dev", "develop"];
@@ -129,6 +129,95 @@ function checkSegment(words0: string[], ctx: LeadGuardCtx): GuardResult {
   return ALLOW;
 }
 
+// ------------------------------------------------------------------ 2.6.7: the whole suite runs once, through ci_checks
+
+/** pytest options that take a value (the value is not a test path). */
+const PYTEST_VALUE_FLAGS = new Set(["-n", "--numprocesses", "-k", "-m", "-p", "-c", "-o", "-W", "--rootdir", "--maxfail", "--tb", "--ignore", "--ignore-glob", "--deselect", "--durations", "--timeout", "--confcutdir", "--basetemp", "--junitxml", "--junit-xml", "--cov-report", "--cov-config", "--log-level", "-r", "--dist", "--import-mode", "--override-ini", "--cov-fail-under"]);
+const JS_VALUE_FLAGS = new Set(["-t", "--testNamePattern", "--maxWorkers", "--max-workers", "--project", "--config", "-c", "--reporter", "--shard", "--workers", "-j", "--grep", "-g", "--retries", "--timeout", "--environment", "--dir", "--root", "--mode", "--outputFile", "--testTimeout", "--pool"]);
+/** A runner's own "only some tests" flags: a run with one of them is targeted, whatever paths it names. */
+const TARGETED_FLAGS = /^(-k|--lf|--last-failed|--sw|--stepwise|--ff|-t|--testNamePattern|--grep|-g|--changed|--related|--onlyChanged|--findRelatedTests|--only-failures)$/;
+/** A folder that is the whole suite (the repository root or its top test folder). */
+const ROOT_TEST_DIR = /^(\.\/?|tests?\/?|\.\/tests?\/?|src\/?|e2e\/?|__tests__\/?|spec\/?)$/i;
+
+function positionals(args: string[], valueFlags: Set<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") continue;
+    if (a.startsWith("-")) { if (!a.includes("=") && valueFlags.has(a)) i++; continue; }
+    out.push(a);
+  }
+  return out;
+}
+
+/** Positional targets → the whole suite? No target, the top test folder, a generated list ($(…)), or 2+ folders. */
+function wholeTargets(pos: string[], raw: string): boolean {
+  if (/\$\(|`/.test(raw)) return true;
+  if (!pos.length) return true;
+  if (pos.some((p) => ROOT_TEST_DIR.test(p))) return true;
+  const folders = pos.filter((p) => !/\.[A-Za-z0-9]{1,5}$/.test(p.replace(/::.*$/, "")) && !p.includes("::"));
+  return folders.length >= 2;
+}
+
+/**
+ * The reason a shell segment starts a WHOLE test suite, a coverage run or the whole e2e suite, or "" (targeted runs, lint,
+ * types and builds pass). Exported for tests. 26 Nov (KAN-90): helpers and the lead started the whole backend suite 7
+ * times (killed, backgrounded, duplicated) – only 1 finished, and none of it counted for the final check.
+ */
+export function wholeSuiteRun(words0: string[]): string {
+  let w = stripPrefix(words0);
+  if (w[0] === "timeout" ) w = stripPrefix(w.slice(w[1] && /^\d/.test(w[1]) ? 2 : 1));
+  if (!w.length) return "";
+  const raw = w.join(" ");
+  const base = (s: string) => path.basename(s).toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+  // python -m pytest / uv run pytest / poetry run pytest / pytest
+  const pyAt = w.findIndex((x, i) => base(x) === "pytest" || base(x) === "py.test" || (x === "pytest" && w[i - 1] === "-m"));
+  if (pyAt >= 0) {
+    const args = w.slice(pyAt + 1);
+    if (args.some((a) => TARGETED_FLAGS.test(a.split("=")[0]))) return "";
+    const pos = positionals(args, PYTEST_VALUE_FLAGS);
+    if (args.some((a) => /^--cov(=|$)/.test(a)) && pos.every((p) => !/\.py(::|$)/.test(p))) return "a coverage run of the suite";
+    return wholeTargets(pos, raw) ? "the whole test suite" : "";
+  }
+  const c = base(w[0]);
+  // npm / pnpm / yarn / bun test scripts: `npm test`, `npm run test:coverage`, `yarn e2e` – targeted only with files after --
+  if (/^(npm|pnpm|yarn|bun)$/.test(c)) {
+    let i = 1;
+    if (["run", "run-script"].includes(w[1])) i = 2;
+    const script = w[i] ?? "";
+    if (!/^(test|tests|e2e|coverage)([:_-].*)?$|^(test|e2e)$|^t$/.test(script) && !(c === "npm" && w[1] === "t")) return "";
+    if (/lint|type|format|unit:changed/.test(script)) return "";
+    const dd = w.indexOf("--");
+    const after = dd >= 0 ? w.slice(dd + 1) : (c !== "npm" ? w.slice(i + 1) : []);
+    if (after.some((a) => TARGETED_FLAGS.test(a.split("=")[0]))) return "";
+    if (/coverage/.test(script)) return "a coverage run of the suite";
+    return wholeTargets(positionals(after, JS_VALUE_FLAGS), "") ? (/e2e/.test(script) ? "the whole e2e suite" : "the whole test suite") : "";
+  }
+  // npx / pnpm exec / bunx vitest | jest | playwright test
+  const runnerAt = w.findIndex((x) => ["vitest", "jest", "playwright", "cypress"].includes(base(x)));
+  if (runnerAt >= 0) {
+    const r = base(w[runnerAt]);
+    let args = w.slice(runnerAt + 1);
+    if (r === "playwright") { if (args[0] !== "test") return ""; args = args.slice(1); }
+    if (r === "cypress") { if (args[0] !== "run") return ""; args = args.slice(1); }
+    if (r === "vitest" && ["run", "watch", "related"].includes(args[0])) { if (args[0] === "related") return ""; args = args.slice(1); }
+    if (args.some((a) => TARGETED_FLAGS.test(a.split("=")[0]) || a === "--spec")) return "";
+    if (args.some((a) => /^--coverage(=|$)/.test(a))) return "a coverage run of the suite";
+    return wholeTargets(positionals(args, JS_VALUE_FLAGS), raw) ? (r === "playwright" || r === "cypress" ? "the whole e2e suite" : "the whole test suite") : "";
+  }
+  if (c === "go" && w[1] === "test") {
+    const args = w.slice(2);
+    if (args.includes("-run")) return "";
+    const pos = positionals(args, new Set(["-count", "-timeout", "-p", "-tags"]));
+    return !pos.length || pos.some((a) => a.endsWith("/...")) ? "the whole test suite" : "";
+  }
+  if (c === "cargo" && w[1] === "test") return w.slice(2).some((a) => !a.startsWith("-")) ? "" : "the whole test suite";
+  return "";
+}
+
+/** The deny text for a whole-suite run (the lead has ci_checks; a helper hands back to the lead). */
+const WHOLE_SUITE_DENY = (what: string) => `Not allowed: this runs ${what}. The whole suite, coverage and the whole e2e suite run ONCE, through the plugin – the lead's ci_checks tool, after the review fixes are committed (every CI job exactly as the pull request runs it; the final check reuses the result). Run only the tests of the files you changed here (name the files, or -k). A helper: report to the lead that the change is ready for ci_checks.`;
+
 function checkBash(command: string, ctx: LeadGuardCtx): GuardResult {
   if (/\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(iex|invoke-expression)\b/i.test(command))
     return deny("Piping a download into a shell is not allowed.");
@@ -136,6 +225,7 @@ function checkBash(command: string, ctx: LeadGuardCtx): GuardResult {
   for (const s of segs) {
     const r = checkSegment(s, ctx);
     if (!r.allow) return r;
+    if (ctx.wholeSuiteGuard) { const what = wholeSuiteRun(s); if (what) return deny(WHOLE_SUITE_DENY(what)); }
   }
   // a commit message from a heredoc (git commit -F - <<EOF … EOF) is not in the -m args: check the whole command
   if (/<</.test(command) && segs.some((s) => gitSub(stripPrefix(s))?.sub === "commit")) {
@@ -174,6 +264,8 @@ const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
   if (toolName === "Bash") return checkBash(String(input?.command ?? ""), ctx);
+  // the compact run_tests tool with no files runs the project's whole test command
+  if (ctx.wholeSuiteGuard && /__run_tests$/.test(toolName) && !(Array.isArray(input?.files) && input.files.length)) return deny(WHOLE_SUITE_DENY("the whole test suite"));
   if (WRITE_TOOLS.has(toolName)) {
     const file = String(input?.file_path ?? input?.notebook_path ?? "");
     if (!insideWorktrees(file, ctx.worktrees ?? []))

@@ -97,3 +97,30 @@ export function dataFolders(maxMsEach = 1500): { home: string; freeBytes?: numbe
     .map(([name, dir]) => ({ name, dir, bytes: probe.folderBytes(dir, maxMsEach) }));
   return { home, freeBytes: probe.freeDiskBytes(home), sizes };
 }
+
+// ------------------------------------------------------------------ 2.6.7: test workers that fit this computer
+
+/**
+ * The parallel test workers this computer allows right now: about 1.5 GB per worker, never more than half the cores, at
+ * most 4. 26 Nov: `pytest -n 8` with coverage started with ~2 GB free and was killed; KAN-90 stalled for 45 minutes.
+ */
+export function testWorkers(freeBytes = os.freemem(), cores = os.cpus().length): number {
+  return Math.max(1, Math.min(4, Math.floor(cores / 2), Math.floor(freeBytes / (1.5 * 1024 ** 3))));
+}
+
+/**
+ * A test command with its parallel workers capped at `max` (pytest-xdist `-n N` / `-n auto` / `--numprocesses`, vitest /
+ * jest `--maxWorkers` / `--max-workers`), plus the variables that cap a worker count the command does not name. The
+ * result of a test does not depend on how many workers ran it, so the cache key keeps the original command.
+ */
+export function capTestWorkers(cmd: string, max: number): { command: string; env: Record<string, string> } {
+  const n = String(Math.max(1, Math.floor(max)));
+  let command = cmd.replace(/(\s(?:-n|--numprocesses)[=\s]+)(auto|logical|\d+)\b/g, (m, flag, v) => (v === "auto" || v === "logical" || Number(v) > Number(n) ? `${flag}${n}` : m));
+  command = command.replace(/(\s--max-?[wW]orkers[=\s]+)(\d+%?|\d+)/g, (m, flag, v) => (/%$/.test(v) || Number(v) > Number(n) ? `${flag}${n}` : m));
+  return { command, env: { PYTEST_XDIST_AUTO_NUM_WORKERS: n } };
+}
+
+/** Did a test run die for lack of memory (killed workers, heap out of memory, exit 137)? */
+export function killedForMemory(output: string, code: number): boolean {
+  return code === 137 || code === 134 || /\bKilled\b|MemoryError|out of memory|heap out of memory|ENOMEM|worker '?gw\d+'? crashed|node down: Not properly terminated|replacing crashed worker|Worker terminated due to reaching memory limit|signal SIGKILL/i.test(output);
+}

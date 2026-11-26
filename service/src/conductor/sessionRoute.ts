@@ -65,6 +65,14 @@ export function routeDecision(text: string, task: Task | undefined): SessionRout
   return "session";
 }
 
+/** 2.6.7: a question (a question mark, or a question opening) – not an instruction for the session. */
+export function looksLikeQuestion(text: string): boolean {
+  const t = String(text ?? "").trim();
+  // "can you also handle the empty state?" is work for the session, not a question about it
+  if (/\b(also|add|change|rename|remove|handle|implement|instead|please|fix|make it|use|don'?t|do not)\b/i.test(t)) return false;
+  return /\?\s*$/.test(t) || /^(what|when|where|why|how|which|who|whose|is|are|was|were|will|would|can|could|should|did|does|do|has|have|any|tell me|give me|show me|list|at what)\b/i.test(t);
+}
+
 /** The ticket a message is about: its one explicit key, else the conversation's current item. */
 function targetOf(text: string): string | undefined {
   const keys = keysIn(text);
@@ -90,7 +98,20 @@ export async function sessionTurn(text: string, who: string): Promise<string | u
   setFocus(key);
   audit(`user:${who}`, "teams.intent", lead.id, { intent: "lead_session", path: "session" });
   const busyReply = `📨 ${key} is working right now – I passed your message to it; it will answer here.`;
-  if (leadBusy(lead.id)) { queueLeadMessage(lead.id, text); return busyReply; }
+  if (leadBusy(lead.id)) {
+    queueLeadMessage(lead.id, text);
+    // 2.6.7: a QUESTION is answered at once from the ticket's live state (the Ask desk reads the session's own latest
+    // messages, its helpers, commits and the step now); the session still gets it and may add more. 26 Nov: "when will
+    // KAN-90 complete?" waited 87 minutes for the busy session to end its work turn.
+    if (looksLikeQuestion(text)) {
+      try {
+        const { askTurn } = await import("../chat/askDesk.js");
+        const answer = (await askTurn(text, who, [key])).trim();
+        if (answer) return `${answer}\n\n📨 I also passed your message to the ${key} session – it adds anything more here when its current step ends.`;
+      } catch { /* the session answers later */ }
+    }
+    return busyReply;
+  }
 
   // no workspace left (merged / cleaned): say so at once, without a model call
   const ws = partsOf(lead.id).filter((p) => p.worktree && fs.existsSync(p.worktree) && p.state !== "CANCELLED");

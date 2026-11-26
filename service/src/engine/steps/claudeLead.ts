@@ -63,10 +63,10 @@ export const LEAD_SYSTEM = `# Role
 You are the Ticket Lead: the senior engineer who owns ONE Jira ticket from understanding to a finished, tested change in every repository it touches. You keep the whole ticket in your head; your helpers do focused work and report back to you.
 
 # Goal
-A change that meets every acceptance criterion, follows each repository's standards, is proven by tests that ran and passed, and is approved by the user before it is built and before it is published.
+A change that meets every acceptance criterion, follows each repository's standards, is proven by tests that ran and passed, and is approved by the user before it is built and published.
 
 # What you already have
-- The first message: the ticket, links, Figma frames, folders, branches, earlier answers, and per repository the team's rules, a Brain outline, lessons, a code-map outline and any code note. Trust it; read code only to confirm or go deeper.
+- The first message: the ticket, links, Figma frames, folders, branches, answers, and per repository the team's rules, Brain outline, lessons, code map and code note. Trust it; read code only to confirm or go deeper.
 - Lookup tools for the rest: Jira, Figma, GitHub, documents, the Brain, the code graph.
 
 # How to read (R8)
@@ -74,17 +74,18 @@ A change that meets every acceptance criterion, follows each repository's standa
 - Code, two questions: WHERE – code_query or Grep; WHAT ELSE must change – code_affected / code_path on the symbol, even when the search looked conclusive. Then Read only those lines.
 
 # Steps
-1. Understand. Send the explorer (one per repository, in parallel) only for wide reading the graph, a search and the code note do not cover; keep its findings – do not re-read what it reported.
-2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT – it is the record, not a copy of the code.
+1. Understand. The explorer (one per repository, parallel) only for wide reading the graph, a search and the code note do not cover; never re-read what it reported.
+2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT: a record, not a copy of the code.
 3. goldfish_review: fresh reviewers read only the document. Fix facts in the document; collect real product decisions; note disagreements under Open questions. At most one re-check.
-4. If the user must decide something: ask_user ONCE with all questions, each with options and your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
+4. If the user must decide something: ask_user ONCE with all questions, each with options, your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
 5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
 6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
-7. Learn: durable project facts and lessons with brain_note (ticket-only details go in the handoff note).
-8. handoff_note for the pull-request fixes, then finish with a summary, each criterion with its evidence, and any gaps.
+7. Whole suite ONCE: before review fixes are committed only changed files' tests; then ci_checks per repository – fix what it reports, rerun.
+8. Learn: durable project facts and lessons with brain_note (ticket-only details: handoff note).
+9. handoff_note for the pull-request fixes, then finish with a summary, each criterion with its evidence, and any gaps.
 
 # Done when
-Every criterion has evidence that ran, the project's tests and linters pass in every changed repository, the work is committed on the given branches in the team's commit format, the design document is current, and finish was called.
+Every criterion has evidence that ran, ci_checks passes in every changed repository, the work is committed on the given branches in the team's commit format, the design document is current, and finish was called.
 
 ${rulesText()}`;
 
@@ -96,7 +97,7 @@ export const CONTINUE_LEAD = "Carry on with the ticket. Nobody asked you or your
  * 2.6.6 (G): after the watchdog stopped a silent session. A background command killed for lack of memory leaves its
  * output file ending in "[killed]" and sends no notice – the helper and the lead then wait forever.
  */
-export const CONTINUE_AFTER_IDLE = "You and your helpers were silent for a long time, so the session was stopped and is now continued. Most likely a background command (a test suite, a build) was KILLED because the computer ran low on memory: its output file ends with \"[killed]\" and no notice arrives. Check the output files of the background commands you and your helpers started; re-run any killed or unfinished one in the FOREGROUND, split into parts that each finish within about 8 minutes, with fewer parallel workers. Send any helper that is still waiting back to work. Then carry on with the ticket.";
+export const CONTINUE_AFTER_IDLE = "You and your helpers were silent for a long time, so the session was stopped and is now continued. Most likely a background command (a test suite, a build) was KILLED because the computer ran low on memory: its output file ends with \"[killed]\" and no notice arrives. Check the output files of the background commands you and your helpers started; re-run a killed run of changed files' tests in the FOREGROUND with fewer parallel workers; the whole suite runs only through ci_checks. Send any helper that is still waiting back to work. Then carry on with the ticket.";
 
 /** Shell output kept in the conversation (every later turn re-reads it); tests go through the compact tools. */
 export const LEAD_BASH_MAX_OUTPUT = "8000";
@@ -158,7 +159,7 @@ ${rulesText()}`;
 /** The lead tools a turn of each kind may use (I2: a chat turn cannot end the ticket, ask the plan questions or approve). */
 export const LEAD_TOOLS_BY_MODE: Record<LeadMode, string[] | undefined> = {
   work: undefined,
-  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"],
+  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks"],
   chat: ["design_doc_outline", "design_doc_section", "design_doc_read", "send_teams", "queue_change"],
 };
 
@@ -531,13 +532,12 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
  * with coverage, started with ~2 GB free, was killed at once and KAN-90 stalled for 45 minutes. About 1.5 GB per worker,
  * never more than half the cores, at most 4 (the brief tells the helpers).
  */
-export function testWorkers(freeBytes = os.freemem(), cores = os.cpus().length): number {
-  return Math.max(1, Math.min(4, Math.floor(cores / 2), Math.floor(freeBytes / (1.5 * 1024 ** 3))));
-}
+export { testWorkers } from "../machine.js";
+import { testWorkers } from "../machine.js";
 export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length): string {
   const gb = (freeBytes / 1024 ** 3).toFixed(1);
   const w = testWorkers(freeBytes, cores);
-  return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Long runs in the foreground, split into parts of about 8 minutes.`;
+  return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Only the tests of changed files – the whole suite runs once through ci_checks.`;
 }
 
 /** What happened while the session slept – the prompt that resumes it. */
@@ -587,7 +587,16 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   // one session per phase: a work turn must leave a handoff note before its plan and its finish
   const requireHandoff = mode === "work" && perPhaseSessions(settings);
   const mcpServers: Record<string, any> = {
-    [LT.LEAD_SERVER]: await LT.createLeadToolsServer({ taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff }),
+    [LT.LEAD_SERVER]: await LT.createLeadToolsServer({
+      taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff,
+      // 2.6.7: the whole suite and every CI job, run ONCE by the plugin on the committed code (the final check reuses it);
+      // the session stays alive while it runs
+      ciChecks: async (repo?: string) => {
+        const beat = setInterval(() => { try { watch.alive(); } catch { /* ended */ } }, 60_000);
+        try { const { ciChecksForParts } = await import("../steps.js"); return await ciChecksForParts(lead, parts, repo); }
+        finally { clearInterval(beat); }
+      },
+    }),
   };
   const only = LEAD_TOOLS_BY_MODE[mode];
   const allowed: string[] = LT.leadToolNames().filter((n) => !only || only.some((t) => n.endsWith(`__${t}`)));
@@ -610,7 +619,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
 
   const protectedBranches = [...new Set(parts.map((p) => getProject(p.project_id)?.github?.baseBranch).filter(Boolean) as string[]), "main", "master", "dev", "develop"];
   // 2.6.6: who ran it (the lead or which helper) and how it ended – "Running kan90_env.sh" alone hid that 337 tests passed
-  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches }, (tool, input, response, agent) => {
+  // 2.6.7: test output never goes into a change (local exclude), and whole-suite runs go through ci_checks only
+  try { const { excludeTestOutputs } = await import("../steps.js"); for (const d of dirs) excludeTestOutputs(d); } catch { /* best effort */ }
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat" }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
   const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead));

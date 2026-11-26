@@ -31,7 +31,7 @@ export interface CiJob {
   /** The job's own env: (literal values only – never secrets). */
   env?: Record<string, string>;
   /** Its service containers: image, env and port mapping – started locally in Docker to reproduce the job. */
-  serviceSpecs?: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[] }[];
+  serviceSpecs?: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[]; /** 2.6.7: the workflow's --health-* options */ health?: string[] }[];
   /** The workflow runs only when a changed file matches one of these (on.pull_request.paths); empty = always. */
   paths?: string[];
 }
@@ -103,7 +103,7 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     const literal = (o: any): Record<string, string> => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== null && typeof v !== "object" && !/\$\{\{/.test(String(v))).map(([k, v]) => [k, String(v)]));
     const env = { ...literal(doc.env), ...literal(j.env) };
     const serviceSpecs = Object.entries<any>(j.services ?? {}).map(([sname, sv]) => ({
-      name: sname, image: String(sv?.image ?? ""), env: literal(sv?.env),
+      name: sname, image: String(sv?.image ?? ""), env: literal(sv?.env), health: healthOptions(sv?.options),
       ports: asList(sv?.ports).map((p) => /^(\d+):(\d+)$/.exec(String(p).trim())).filter((m): m is RegExpExecArray => !!m).map((m) => ({ host: Number(m[1]), container: Number(m[2]) })),
     })).filter((x) => x.image && !/\$\{\{/.test(x.image));
     const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
@@ -153,6 +153,30 @@ export function ciSummaryLines(ci: CiPipeline | undefined): string[] {
  *   - jobs with secrets, deploys and security scans are not reproduced; they are named in the PR instead
  * Each job is one unit: the caller gives every job a clean folder (CI jobs start from a fresh checkout).
  */
+/**
+ * 2.6.7: a service's own readiness check from the workflow (`options: --health-cmd "clamdscan --ping 1" --health-interval
+ * 10s …`). Only the --health-* flags are taken – nothing else in `options` ever reaches docker. GitHub waits for
+ * "healthy" before a job's steps start; the plugin does the same (26 Nov: clamd opened its port minutes before it could
+ * scan, the job ran too early and KAN-90 paused twice on "connection refused").
+ */
+export function healthOptions(options: unknown): string[] {
+  const text = typeof options === "string" ? options : "";
+  const out: string[] = [];
+  for (const m of text.matchAll(/--(health-cmd|health-interval|health-timeout|health-retries|health-start-period)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))/g)) {
+    const v = m[2] ?? m[3] ?? m[4] ?? "";
+    if (v && !/\$\{\{/.test(v)) out.push(`--${m[1]}`, v);
+  }
+  return out;
+}
+
+/** Seconds in a docker duration ("10s", "2m", "1m30s", "500ms"); undefined when unreadable. */
+export function durationSeconds(v: string | undefined): number | undefined {
+  if (!v) return undefined;
+  let total = 0, any = false;
+  for (const m of v.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h)/g)) { any = true; total += Number(m[1]) * (m[2] === "ms" ? 0.001 : m[2] === "s" ? 1 : m[2] === "m" ? 60 : 3600); }
+  return any ? total : undefined;
+}
+
 export interface LocalCiStep { command: string; env: Record<string, string> }
 export interface LocalCiJob { job: string; kinds: CiKind[]; fixable: CiFixable; steps: LocalCiStep[]; env: Record<string, string>; services: NonNullable<CiJob["serviceSpecs"]> }
 

@@ -30,12 +30,14 @@ export interface LeadToolsOpts {
    * until the phase's handoff note is written – the next phase starts a fresh session from it.
    */
   requireHandoff?: boolean;
+  /** 2.6.7: runs the repository's CI jobs (the whole suite included) on the committed code; the text for the lead. */
+  ciChecks?: (repo?: string) => Promise<string>;
 }
 
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks"] as const;
 
 export function leadToolNames(): string[] {
   return TOOL_NAMES.map((t) => `mcp__${LEAD_SERVER}__${t}`);
@@ -46,11 +48,12 @@ export const LEAD_TOOLS_RULE = [
   "- ask_user, request_plan_approval and finish END YOUR TURN: after calling one, stop – no more tool calls or text. You are resumed with the answer, the approval or the next job.",
   "- Questions and approvals go through these tools only, never as plain text.",
   "- goldfish_review before request_plan_approval (the plan is refused without it).",
-  "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify) and rough progress of the whole ticket.",
-  "- design_doc_outline, then design_doc_section for the part you need (design_doc_read only when you need it all); design_doc_update keeps it current.",
-  "- handoff_note before request_plan_approval and before finish: the next phase starts a FRESH session from the design document and this note – write only what neither the document nor the code says.",
+  "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify), rough progress.",
+  "- design_doc_outline, then design_doc_section (design_doc_read only for all of it); design_doc_update keeps it current.",
+  "- handoff_note before request_plan_approval and finish: the next phase starts FRESH from the design document and this note – only what neither the document nor the code says.",
   "- brain_note saves a durable project fact or lesson.",
-  "- save_code_note keeps what you (or the explorer) found in a repository – files, lines, how it works – so a later turn, a fix or a resume starts from it instead of re-reading the code.",
+  "- ci_checks runs every CI job (the whole suite too) on committed code – never the whole suite via Bash.",
+  "- save_code_note keeps what you or the explorer found in a repository (files, lines, how it works) for later turns and fixes.",
   "- send_teams writes to the user in Teams: a bold first line, then short bullets, as long as the content needs. When a tool reply contains \"New message from the user\", answer it with send_teams, record any requested change with queue_change, then carry on.",
 ].join("\n");
 
@@ -411,6 +414,12 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       }
     },
 
+    async ci_checks(args: any) {
+      if (!o.ciChecks) return reply("ci_checks is not available in this session.");
+      try { return reply(await o.ciChecks(typeof args?.repo === "string" && args.repo.trim() ? args.repo.trim() : undefined)); }
+      catch (e) { return reply(`ci_checks could not run: ${errMsg(e)}`); }
+    },
+
     async queue_change(args: any) {
       const text = String(args?.text ?? "").trim();
       if (!text) return reply("queue_change needs the change. Nothing was queued.");
@@ -476,6 +485,8 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { text: z.string().describe("The message") }, h.send_teams),
       tool("queue_change", "Record a change the user asked for; it is applied in your next work turn.",
         { text: z.string().describe("The requested change, self-contained") }, h.queue_change),
+      tool("ci_checks", "Run every CI job of a repository exactly as the pull request runs them (lint, types, the WHOLE test suite, e2e) on the COMMITTED code – the only way to run the whole suite. Passed jobs are reused later (also by the final check). Commit first. Takes minutes; returns what failed with the exact command.",
+        { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)") }, h.ci_checks),
     ],
   });
 }

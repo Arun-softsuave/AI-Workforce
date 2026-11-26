@@ -549,11 +549,10 @@ test("2.6.2: every reply is written by the model from the full tool text – nam
     assert.match(seen[0].prompt, /Ticket KAN-\d+/, "the writer sees the ticket names");
     assert.doesNotMatch(seen[0].prompt, /PR conflicts/, "conflicts only when asked about PRs");
     assert.match(seen[0].prompt, /OWNER MESSAGE:\nwhich tickets are waiting for me\?/);
-    // the assistant's answer and action replies go through the same writer (one layout for every message)
+    // 2.6.7: a one-line answer is sent as it is (no Summary/sections around one sentence, no model call)
     const l = await sayModel("how do refunds work in our code?", { calls: [{ tool: "lookup", args: { query: "refunds" } }] });
-    assert.equal(seen.length, 2);
-    assert.match(seen[1].prompt, /Refunds go through src\/services\/refund.ts/);
-    assert.match(l, /\*\*Summary:\*\*/);
+    assert.equal(seen.length, 1);
+    assert.match(l, /Refunds go through src\/services\/refund.ts/);
   } finally { delete (runner as any).overrides["teams-writer"]; }
 });
 
