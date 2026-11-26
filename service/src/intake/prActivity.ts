@@ -55,7 +55,7 @@ export async function pollPrActivity(): Promise<number> {
         await notify({
           kind: action ? "pr_changes_requested" : "pr_comment", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: a.id,
           title: `${a.author} ${what} PR #${pr.number} (${t.source_ref})`,
-          body: truncate(a.body.replace(/\r/g, "").trim() || "(no text)", 700) + (action ? "\n\nThe reviewer asked for changes on GitHub." : ""),
+          body: String((a.body.replace(/\r/g, "").trim() || "(no text)") ?? "") + (action ? "\n\nThe reviewer asked for changes on GitHub." : ""),
           url: a.url, urgent: action,
         });
         sent++;

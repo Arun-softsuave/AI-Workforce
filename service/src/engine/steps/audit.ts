@@ -441,8 +441,7 @@ export function auditMessage(t: Task): { title: string; body: string; details: s
   if (verdict === "not_found") lines.push(`I found no PR or commit for ${what} (searched GitHub, commit messages and branch names).`);
   else if (all.length) lines.push(`${met} of ${all.length} criteria met.`);
   const bad = all.filter((c) => c.status !== "met");
-  for (const c of bad.slice(0, 3)) lines.push(`- ${c.status}: ${line(c.criterion, 90)}${units.length > 1 ? ` (${c.unit})` : ""}`);
-  if (bad.length > 3) lines.push(`- and ${bad.length - 3} more`);
+  for (const c of bad) lines.push(`- ${c.status}: ${c.criterion}${units.length > 1 ? ` (${c.unit})` : ""}`);
   const later = units.reduce((n, u) => n + (u.found?.later.length ?? 0), 0);
   if (later) lines.push(`${later} later change(s) to the same files since it merged.`);
   const unmerged = units.filter((u) => u.found?.commits.length && !u.found.merged && a.mode === "ticket").map((u) => u.key);

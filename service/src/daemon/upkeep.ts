@@ -37,7 +37,7 @@ export async function dailyRefresh(now = Date.now()): Promise<number> {
     if (before !== "[]" && before !== after) {
       const jobs = (getProject(p.id)?.conventions?.ci?.jobs ?? []).map((j) => `${j.name} (${j.fixable === "auto" ? "I fix it" : j.fixable === "human" ? "needs a person" : "I fix it carefully"})`);
       await notify({ kind: "info", dedupeKey: `ci-rules:${p.id}:${day}`, title: `🔧 CI changed in ${p.id}`,
-        body: `What CI runs on a PR is different now. I follow the new set:\n${jobs.slice(0, 6).map((x) => `- ${x}`).join("\n")}${jobs.length > 6 ? `\n… ${jobs.length - 6} more` : ""}` }).catch(() => {});
+        body: `What CI runs on a PR is different now. I follow the new set:\n${jobs.map((x) => `- ${x}`).join("\n")}` }).catch(() => {});
       audit("service", "ci.rules_changed", p.id, {});
     }
   }
@@ -68,7 +68,7 @@ export async function catchUp(offSince: number, recovered: number, now = Date.no
     recovered ? `- ${recovered} piece${recovered === 1 ? "" : "s"} of work picked up again where ${recovered === 1 ? "it" : "they"} stopped` : "",
     `- Jira and GitHub checked for everything that happened meanwhile`,
     running ? `- ${running} ticket${running === 1 ? "" : "s"} in progress or with an open PR` : "",
-    waiting.length ? `- Waiting for you: ${waiting.slice(0, 5).map((t) => t.source_ref ?? t.id).join(", ")}${waiting.length > 5 ? ` and ${waiting.length - 5} more` : ""}` : "- Nothing waits for you",
+    waiting.length ? `- Waiting for you: ${waiting.map((t) => `${t.source_ref ?? t.id}${t.title ? ` (${t.title})` : ""}`).join(", ")}` : "- Nothing waits for you",
   ].filter(Boolean);
   await notify({ kind: "info", dedupeKey: `catch-up:${offSince}`, title: `👋 I'm back – I was off for ${off}`, body: lines.join("\n") }).catch(() => {});
   audit("service", "service.catch_up", undefined, { minutes: mins, recovered });

@@ -292,7 +292,7 @@ export const REVIEW_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       ctx.save({ ownFindings: findings, ownFindingsAt: new Date().toISOString() });
       await notify({ kind: "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `own-review:${prOwn.number}:${ctx.task.data.reviewSha}`,
         title: `🔍 Your PR #${prOwn.number}: ${findings.length ? `${findings.length} thing${findings.length === 1 ? "" : "s"} to fix` : "looks good"}`,
-        body: `${findings.slice(0, 5).map((x, i) => `${i + 1}. ${truncate(x, 160)}`).join("\n")}${findings.length > 5 ? `\n… ${findings.length - 5} more – "details ${ctx.task.source_ref}"` : ""}${findings.length ? `\n\nIt's your own PR, so nothing is posted. Say "fix these on PR ${prOwn.number}" and I'll fix them (shown to you before pushing).` : ""}`, url: prOwn.url }).catch(() => {});
+        body: `${findings.map((x, i) => `${i + 1}. ${String(x ?? "")}`).join("\n")}${findings.length ? `\n\nIt's your own PR, so nothing is posted. Say "fix these on PR ${prOwn.number}" and I'll fix them (shown to you before pushing).` : ""}`, url: prOwn.url }).catch(() => {});
       return { status: "done", note: `own PR – ${findings.length} findings offered as fixes` };
     }
     const g = canComment(ctx.task.id, { target: "teammate_pr" });

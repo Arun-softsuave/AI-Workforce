@@ -392,7 +392,7 @@ async function complete(job: Job, item: Item, owned: boolean): Promise<Job> {
 
 async function endFailed(job: Job, item: Item, owned: boolean, reason: string): Promise<Job> {
   if (owned && canTransition(item, "FAILED")) await fail(item, reason);
-  else await notify({ kind: "failed", taskId: item.id, taskRef: item.source_ref ?? undefined, dedupeKey: `job:${job.id}`, title: `${item.source_ref ?? item.id}: ${job.type.replace(/_/g, " ")} failed`, body: truncate(reason, 700) }).catch(() => {});
+  else await notify({ kind: "failed", taskId: item.id, taskRef: item.source_ref ?? undefined, dedupeKey: `job:${job.id}`, title: `${item.source_ref ?? item.id}: ${job.type.replace(/_/g, " ")} failed`, body: String((reason) ?? "") }).catch(() => {});
   onJobEnd(job.id, "failed", truncate(reason, 2000));
   return getJob(job.id)!;
 }

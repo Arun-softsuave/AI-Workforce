@@ -182,8 +182,8 @@ export function gapsMessage(ref: string, criteria: Criterion[], gaps: Gap[], rou
   const lines = [
     `Not everything is proven yet${rounds ? ` (after ${rounds} fix round${rounds > 1 ? "s" : ""})` : ""}. Nothing is raised until you choose.`,
     live ? `**Live check:** ${live}` : "",
-    criteria.length ? `**Criteria**\n${criteria.slice(0, 8).map((c) => `${ICON[c.status] ?? "•"} ${truncate(c.text, 160)} – ${c.status}: ${whyNotMet(c)}`).join("\n")}` : "",
-    gaps.length ? `**Gaps the change admits**\n${gaps.slice(0, 8).map((g) => `- ${gapLine(g)}`).join("\n")}${gaps.length > 8 ? `\n- … and ${gaps.length - 8} more` : ""}` : "",
+    criteria.length ? `**Criteria**\n${criteria.map((c) => `${ICON[c.status] ?? "•"} ${c.text} – ${c.status}: ${whyNotMet(c)}`).join("\n")}` : "",
+    gaps.length ? `**Gaps the change admits**\n${gaps.map((g) => `- ${gapLine(g)}`).join("\n")}` : "",
     `Reply "fix gaps ${ref}" (add what to fix) or "accept gaps ${ref}" – accepted gaps are listed in the PR.`,
   ];
   return lines.filter(Boolean).join("\n\n");

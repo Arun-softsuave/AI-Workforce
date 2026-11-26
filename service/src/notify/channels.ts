@@ -35,7 +35,8 @@ export function replyBlock(n: Notice): string {
  * Split a long Teams message so nothing is cut off (each part stays well under Teams' limit). It splits between
  * sections (blank lines) first, so a section is never torn apart; only a section longer than a whole part is split by line.
  */
-export function splitMessage(text: string, max = 3500): string[] {
+// 2.6.2: parts only for really long messages (Teams refuses ~28 KB; markup roughly doubles plain text)
+export function splitMessage(text: string, max = 12_000): string[] {
   if (text.length <= max) return [text];
   const pieces: { text: string; sep: string }[] = [];
   for (const block of text.split(/\n{2,}/)) {
@@ -70,6 +71,34 @@ export function chatText(n: Notice): string {
   const reply = replyBlock(n);
   if (reply) blocks.push("───────────", reply);
   // When several tasks wait at once, starting the reply with the ticket tells them apart ("KAN-42 1").
+  if (reply && n.taskRef) blocks.push(`(If several things are waiting, start your reply with ${n.taskRef}.)`);
+  return blocks.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * 2.6.2: the Teams text of a notice, written by the model in the standard layout (messenger/writer.ts) from the whole
+ * notice – title, body, facts, link and the full text kept for "details". The numbered choices are appended by code
+ * exactly as before (the reply parser depends on them). Falls back to chatText() when the writer is off or fails.
+ */
+export async function writtenChatText(n: Notice): Promise<string> {
+  const reply = replyBlock(n);
+  const full = (n as Notice & { details?: string }).details;
+  const facts = [
+    n.body?.trim() ?? "",
+    full && full.trim() !== n.body?.trim() ? `Full text:\n${full.trim()}` : "",
+    n.facts?.length ? n.facts.map(([k, v]) => `- ${k}: ${v}`).join("\n") : "",
+    n.url ? `Link: ${n.url}` : "",
+    n.questions?.length ? `The owner is asked (choices follow):\n${n.questions.map((q) => `- ${q.question}`).join("\n")}` : "",
+  ].filter(Boolean).join("\n\n");
+  let written: string | undefined;
+  try {
+    const { writeForTeams } = await import("../messenger/writer.js");
+    written = await writeForTeams({ title: n.title, facts: facts || n.title, choicesFollow: !!reply });
+  } catch { written = undefined; }
+  if (!written) return chatText(n);
+  const blocks = [written];
+  if (n.url && !written.includes(n.url)) blocks.push(`Link: ${n.url}`);
+  if (reply) blocks.push("───────────", `**Reply**\n${reply}`);
   if (reply && n.taskRef) blocks.push(`(If several things are waiting, start your reply with ${n.taskRef}.)`);
   return blocks.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -131,7 +160,7 @@ export const senders: Record<Exclude<Channel, "inbox">, Sender> = {
       const meta = connectionMeta("teams-personal");
       const chat = meta.chatId ?? NOTES_CHAT;
       const client = await teamsPersonal();
-      const text = chatText(n);
+      const text = await writtenChatText(n);
       // In bot mode the sender's name already says who it is; in your own Notes chat EVERY part carries the prefix,
       // so our own messages are never read back as your commands.
       const sent: { part: string; r: TpSent | undefined }[] = [];

@@ -53,7 +53,7 @@ export async function epicSummaryIfDone(it: { id: string; data: Record<string, a
   const cost = (db().prepare("SELECT COALESCE(SUM(cost_usd),0) AS c FROM tasks WHERE json_extract(data,'$.ticket.parentKey')=? OR source_ref LIKE ?").get(epic, `${epic}%`) as any).c;
   const shipped = kids.map((k) => { const r = ours.get(k.key); const pr = r ? JSON.parse(r.data ?? "{}").pr : undefined; return `- ${k.key} ${k.title}${pr?.url ? ` – ${pr.url}` : r ? "" : " (done outside the plugin)"}`; });
   db().prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(`epic.summary.${epic}`, new Date().toISOString());
-  await notify({ kind: "info", dedupeKey: `epic-done:${epic}`, title: `🎉 Epic ${epic} is complete`, body: `${shipped.slice(0, 12).join("\n")}${shipped.length > 12 ? `\n… ${shipped.length - 12} more` : ""}\n\nCost of the work I did on it: $${Number(cost).toFixed(2)}. Say "is the ${epic} epic complete?" for a check of every acceptance criterion against the code.` });
+  await notify({ kind: "info", dedupeKey: `epic-done:${epic}`, title: `🎉 Epic ${epic} is complete`, body: `${shipped.join("\n")}\n\nCost of the work I did on it: $${Number(cost).toFixed(2)}. Say "is the ${epic} epic complete?" for a check of every acceptance criterion against the code.` });
   audit("service", "epic.summary", epic, { tickets: kids.length });
   return true;
 }

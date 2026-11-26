@@ -871,7 +871,7 @@ export async function personCheckStop(ctx: StepCtx, wt: string, g: { failure: st
       const done = { check, by: acc.by, command: acc.command, files: a.files, at: new Date().toISOString() };
       ctx.save({ acceptedResults: [...(ctx.task.data.acceptedResults ?? []), done], blocked: null });
       await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `accepted:${ctx.task.id}:${check}:${G.headSha(wt)}`, title: `✅ New results for "${check}" accepted – ${ref}`,
-        body: `Ran \`${acc.command}\` as CI does; "${check}" passes now. Committed: ${a.files.slice(0, 8).join(", ")}${a.files.length > 8 ? ` (+${a.files.length - 8})` : ""}.` }).catch(() => {});
+        body: `Ran \`${acc.command}\` as CI does; "${check}" passes now. Committed: ${a.files.join(", ")}.` }).catch(() => {});
       return { accepted: true };
     }
     ctx.save({ blocked: { reason: "needs-person-check", check, at: new Date().toISOString() } });
@@ -3048,7 +3048,7 @@ export const STEPS: Record<string, StepFn> = {
     await notify({
       kind: ctx.params.kind ?? "report_ready", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `run${ctx.task.run_no}`,
       title: `${a?.title ?? "Report"}${ctx.task.source_ref ? ` – ${ctx.task.source_ref}` : ""}`,
-      body: `${truncate(a?.summary ?? "", 600)}\nFull report: ${a?.file ?? "n/a"}`, url: ctx.task.data.ticket?.url ?? ctx.task.data.ciRun?.url,
+      body: `${String(a?.summary ?? "")}\nFull report: ${a?.file ?? "n/a"}`, url: ctx.task.data.ticket?.url ?? ctx.task.data.ciRun?.url,
     });
     return { status: "ok" };
   },

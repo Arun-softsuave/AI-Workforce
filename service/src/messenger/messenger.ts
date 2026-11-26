@@ -68,6 +68,9 @@ export function rowMeta(n: Notice): { itemId: string | null; ref: string | null 
   return { itemId: itemIdFor(n), ref: refOf(n) ?? null };
 }
 
+/** Questions keep no "details" copy (as before: their whole text is the message). */
+const isInteractiveQuestion = (n: Notice): boolean => n.kind === "needs_info" || !!n.questions?.length;
+
 export function prepare(n: Notice, ch: Channel, s: Settings, opts: { quiet: boolean }): Prepared {
   const itemId = itemIdFor(n);
   const base: Prepared = { notice: n, itemId, mergeKey: null, detailsRef: null, merge: false };
@@ -76,7 +79,13 @@ export function prepare(n: Notice, ch: Channel, s: Settings, opts: { quiet: bool
   // a caller that already wrote the short text and the full one (e.g. the digest) names its own details ref
   const given = n as Notice & { details?: string; detailsRef?: string };
   if (given.details && (given.detailsRef ?? ref)) return { ...base, detailsRef: given.detailsRef ?? ref };
-  const short = shortNotice(n, designOverride(n, itemId));
+  // 2.6.2: no shortening – the whole notice goes to the chat, where messenger/writer.ts writes it in the standard
+  // layout (summary first, then every detail). The setting `notifications.shorten: true` brings the old short form back.
+  // The full text stays behind "details REF" too: the design document for a plan, else the body itself; the writer
+  // also reads it, so the message covers the plan AND the document.
+  const doc = designOverride(n, itemId);
+  const short = (s.notifications as any)?.shorten === true ? shortNotice(n, doc)
+    : { notice: n, details: ref && !isInteractiveQuestion(n) ? doc?.details ?? (n.body?.trim() ? n.body : undefined) : undefined };
   const notice = short.details ? ({ ...short.notice, details: short.details } as Notice) : short.notice;
   const mergeKey = isRoutine(n) ? mergeKeyOf(n) ?? null : null;
   const merge = !!mergeKey && !opts.quiet && inMergeWindow(mergeKey, ch);

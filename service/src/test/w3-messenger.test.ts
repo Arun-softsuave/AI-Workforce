@@ -80,13 +80,13 @@ test("templates: every kind sent today has a template; short bodies stay as they
   assert.ok(!isRoutine({ kind: "info", title: "x", body: "" }), "needs an item");
 });
 
-test("a very long plan goes out in ≤ 30 structured lines; \"details KAN-45\" returns the full text; the inbox keeps it whole", async () => {
+test("2.6.2: a very long plan goes out WHOLE (never cut); \"details KAN-45\" returns the full text; the inbox keeps it whole", async () => {
   const id = task("KAN-45", "AWAITING_APPROVAL");
   const r = await notify({ kind: "approval_needed", taskId: id, taskRef: "KAN-45", approvalId: "ap1", approvalAction: "implement_plan", dedupeKey: "ap1", title: "📋 Plan ready – KAN-45", body: VERY_LONG_PLAN });
   assert.deepEqual(r.delivered, ["teams-personal"]);
   const msg = sent.at(-1)!;
-  assert.ok(nonBlank(msg.body) <= 30, msg.body);
-  assert.match(msg.body, /\*\*✅ Done when\*\*\n• refunds above 1000 wait for a manager/, "sections keep their lines");
+  assert.equal(msg.body, VERY_LONG_PLAN, "nothing is cut");
+  assert.doesNotMatch(msg.body, /more\)|details KAN-45/);
   assert.equal(msg.approvalId, "ap1", "the choices still come with it");
   assert.equal(parseDetailsCommand("details kan-45"), "KAN-45");
   assert.equal(parseDetailsCommand("show details for KAN-45?"), "KAN-45");
@@ -100,14 +100,13 @@ test("a very long plan goes out in ≤ 30 structured lines; \"details KAN-45\" r
   assert.match(detailsReply("details KAN-999")!, /no details for KAN-999/);
 });
 
-test("a plan with a design document: the document summary, and details returns the document", async () => {
+test("2.6.2: a plan with a design document: the whole plan goes out, the document rides along for the writer and details", async () => {
   const id = task("KAN-46", "AWAITING_APPROVAL");
   createDoc(id, { title: "Refund limit", sections: { "Problem and goal": "Large refunds need a manager.", "Approach": "Check a limit in refund()." } });
   await notify({ kind: "approval_needed", taskId: id, taskRef: "KAN-46", approvalId: "ap2", approvalAction: "implement_plan", dedupeKey: "ap2", title: "📋 Plan ready – KAN-46", body: LONG_PLAN });
-  const msg = sent.at(-1)!;
-  assert.match(msg.body, /Goal: Large refunds need a manager\./);
-  assert.match(msg.body, /details KAN-46/);
-  assert.ok(nonBlank(msg.body) <= 10);
+  const msg = sent.at(-1)! as any;
+  assert.equal(msg.body, LONG_PLAN);
+  assert.match(msg.details, /Check a limit in refund\(\)/, "the writer sees the design document too");
   assert.match(detailsFor("KAN-46")!.text, /Check a limit in refund\(\)/);
 });
 

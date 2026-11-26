@@ -170,7 +170,7 @@ async function startRequest(t: Task): Promise<Task> {
   t = transition(t.id, "QUEUED", "requirements interview");
   const ref = t.source_ref ?? t.id;
   await notify({ kind: "picked_up", taskId: t.id, taskRef: ref, title: `📝 ${ref}: new request`,
-    body: `"${truncate(t.data.request?.text ?? t.title ?? "", 400)}"\nBefore planning, I'll ask you some questions here so the requirements are complete. Then you confirm them, approve the plan, and approve the PR.` });
+    body: `"${String(t.data.request?.text ?? t.title ?? "")}"\nBefore planning, I'll ask you some questions here so the requirements are complete. Then you confirm them, approve the plan, and approve the PR.` });
   return t;
 }
 

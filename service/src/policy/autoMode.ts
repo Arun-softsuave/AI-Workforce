@@ -71,7 +71,7 @@ export async function recordAutoDecision(item: string | Pick<Task, "id">, kind: 
     if (o.quiet) return;
     const ref = refOf(t);
     await notify({ kind: "info", taskId: t.id, taskRef: ref, dedupeKey: `auto:${t.id}:${key}`,
-      title: `🤖 ${ref}: ${truncate(what, 140)} because ${truncate(why, 160)} – reply 'undo ${ref.split("@")[0]}' to take it back`, body: "" });
+      title: `🤖 ${ref}: ${String((what) ?? "")} because ${String((why) ?? "")} – reply 'undo ${ref.split("@")[0]}' to take it back`, body: "" });
   } catch { /* recording is best effort */ }
 }
 

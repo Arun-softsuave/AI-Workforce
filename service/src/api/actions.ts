@@ -194,7 +194,7 @@ export async function echoToTeams(t: Task, what: string, result?: string): Promi
   try {
     const first = String(result ?? "").split("\n").map((l) => l.replace(/\*\*|`/g, "").trim()).find(Boolean) ?? "";
     await notify({ kind: "info", taskId: t.id, taskRef: ref, dedupeKey: `dash:${t.id}:${Date.now()}`,
-      title: `✅ From the dashboard – ${ref}: you ${what}`, body: first ? truncate(first, 300) : "Done." });
+      title: `✅ From the dashboard – ${ref}: you ${what}`, body: first ? String((first) ?? "") : "Done." });
   } catch { /* the action itself already happened */ }
 }
 
@@ -208,7 +208,7 @@ export async function dashboardMessage(text: string, who: string): Promise<{ ok:
   logChat("out", reply, { kind: "dashboard" });
   // Teams sees the same exchange, so the chat there stays the full story
   try {
-    await notify({ kind: "info", dedupeKey: `dash-msg:${Date.now()}`, title: `🖥️ From the dashboard: "${truncate(msg, 120)}"`, body: truncate(reply.replace(/\*\*/g, ""), 600) });
+    await notify({ kind: "info", dedupeKey: `dash-msg:${Date.now()}`, title: `🖥️ From the dashboard: "${String((msg) ?? "")}"`, body: String((reply.replace(/\*\*/g, "")) ?? "") });
   } catch { /* the reply is shown on the dashboard anyway */ }
   return { ok: true, reply };
 }

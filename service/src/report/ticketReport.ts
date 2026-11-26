@@ -362,7 +362,7 @@ export async function deliverTicketReport(ctx: StepCtx, dedupeKey: string): Prom
   const lines = [url ? `- **${r.pdf ? "PDF" : "Report"}:** ${url}` : "", `- **Saved on this computer:** ${r.file}`].filter(Boolean).join("\n");
   await notify({ kind: "report_ready", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey,
     title: `📄 ${key} – ${r.pdf ? "report (PDF)" : "report"} ready`,
-    body: `${truncate(r.summary || "What was asked, what was decided and what changed – with diagrams, tests, reviews, screenshots and the PR links.", 600)}\n\n${lines}${r.error ? `\n\n⚠️ The PDF could not be printed (${r.error}) – the report is saved as a web page instead.` : ""}`,
+    body: `${String((r.summary || "What was asked, what was decided and what changed – with diagrams, tests, reviews, screenshots and the PR links.") ?? "")}\n\n${lines}${r.error ? `\n\n⚠️ The PDF could not be printed (${r.error}) – the report is saved as a web page instead.` : ""}`,
     url });
   return { file: r.file, pdf: r.pdf };
 }
@@ -395,7 +395,7 @@ export async function requestTicketReport(key: string): Promise<string> {
   };
   ctx.agent = makeAgentCaller(() => ctx);
   void deliverTicketReport(ctx, `report:request:${Date.now()}`)
-    .catch((e) => notify({ kind: "failed", taskId: finished.id, taskRef: finished.source_ref ?? undefined, dedupeKey: `report-failed:${Date.now()}`, title: `${key}: the report could not be made`, body: truncate(String(e.message), 400) }).catch(() => {}))
+    .catch((e) => notify({ kind: "failed", taskId: finished.id, taskRef: finished.source_ref ?? undefined, dedupeKey: `report-failed:${Date.now()}`, title: `${key}: the report could not be made`, body: String((String(e.message)) ?? "") }).catch(() => {}))
     .finally(() => addUsage(finished.id, ctx.usage.tokensIn + ctx.usage.tokensOut, ctx.usage.cost));
   return `📄 Making the report for **${key}** – the PDF comes here in a minute or two.`;
 }

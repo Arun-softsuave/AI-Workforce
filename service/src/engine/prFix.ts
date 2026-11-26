@@ -539,7 +539,7 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
       const q = decideGate("question", ctx.task, { settings: ctx.settings, project: ctx.project, questionKind: "product", confidence: typeof x.confidence === "number" ? x.confidence : 0 });
       if (!(q.auto && q.proceed)) return x;
       const pick = (x.options ?? [])[0] ?? "the safest choice";
-      autoNotes.push(`comment ${x.n}: "${truncate(x.question, 80)}" → ${truncate(pick, 80)}`);
+      autoNotes.push(`comment ${x.n}: "${x.question}" → ${pick}`);
       return { ...x, action: "fix", decidedBy: "auto_mode", instruction: `${x.instruction || x.question} – use the recommended option: ${pick}`, reply: x.reply || "Changed as discussed." };
     });
     if (autoNotes.length) await recordAutoDecision(ctx.task, "comment_fix", "the comment resolver recommended it and it was sure enough", { what: `decided ${autoNotes.length} review point${autoNotes.length === 1 ? "" : "s"} (${truncate(autoNotes.join("; "), 200)})`, sha: String(pr.headSha ?? pr.number) });
@@ -889,10 +889,10 @@ export function fixPreview(t: Task): string {
     if (!i) continue;
     blocks.push([
       `**${x.n}.** ${ICON[x.action] ?? x.action} · ${i.kind === "issue" ? `issue #${i.issue}` : i.kind === "check" ? `CI check "${i.check}"` : i.path ? `\`${i.path}\`${i.line ? ` line ${i.line}` : ""}` : "general"} · ${i.author}`,
-      i.kind === "check" ? `"${truncate(i.body.split("\n")[0], 220)}"` : `"${truncate(i.body.split("\n---\n").at(-1)!.replace(/^[^:]{1,40}:\s*/, "").replace(/\s+/g, " "), 220)}"`,
+      i.kind === "check" ? `"${i.body.split("\n")[0]}"` : `"${i.body.split("\n---\n").at(-1)!.replace(/^[^:]{1,40}:\s*/, "").replace(/\s+/g, " ")}"`,
       x.action === "fix" ? `→ Changed: ${x.instruction}` : "",
       x.reason && x.action !== "fix" ? `→ Why: ${x.reason}` : "",
-      x.reply ? `→ Reply: "${truncate(x.reply, 300)}"` : "",
+      x.reply ? `→ Reply: "${x.reply}"` : "",
     ].filter(Boolean).join("\n"));
   }
   if (d.fixPlan?.cross?.length) blocks.push(`**Other repository**\n${d.fixPlan.cross.map((c: string) => `- ${c}`).join("\n")}`);
@@ -901,13 +901,13 @@ export function fixPreview(t: Task): string {
   if (wt && fs.existsSync(wt) && G.headSha(wt) !== d.baseSha) {
     const files = G.changedFiles(wt, d.baseSha);
     const stat = G.diffStat(wt, d.baseSha);
-    blocks.push(`**📄 Changed files (${files.length}, +${stat.added}/-${stat.removed})**\n${files.slice(0, 20).map((f) => `- ${f}`).join("\n")}`);
+    blocks.push(`**📄 Changed files (${files.length}, +${stat.added}/-${stat.removed})**\n${files.map((f) => `- ${f}`).join("\n")}`);
   }
   const tests = d.testsUnavailable ? `⚠️ not run on this computer – ${d.testsUnavailable.reason}` : d.tests?.ran ? (d.tests.passed ? "✅ passed" : "❌ failing") : d.implementation ? "no test command" : "no code change";
   const reviews = Object.entries(d.reviews ?? {}).map(([k, v]: any) => `${k} ${v.pass ? "✅" : "⚠️"}`).join(" · ");
   const ci = d.fixVerifiedHead ? `✅ every CI check and the whole test suite passed on this computer${(d.fixCheckNotes ?? []).length ? `\n${(d.fixCheckNotes as string[]).map((x) => `  - ${x}`).join("\n")}` : ""}` : "";
   const money: any[] = d.scans?.numeric ?? [];
-  const moneyLine = money.length ? `\n- **Money as a float:** ${money.slice(0, 5).map((f) => `[${f.severity}] ${f.file}:${f.line} – ${f.detail}`).join("; ")}${money.length > 5 ? ` (+${money.length - 5} more)` : ""}` : "";
+  const moneyLine = money.length ? `\n- **Money as a float:** ${money.map((f) => `[${f.severity}] ${f.file}:${f.line} – ${f.detail}`).join("; ")}` : "";
   blocks.push(`**🔎 Checks**\n- **Tests:** ${tests}${ci ? `\n- **CI before pushing:** ${ci}` : ""}${reviews ? `\n- **Review:** ${reviews}` : ""}${moneyLine}`);
   if ((d.ciPending ?? []).length) blocks.push(`⏳ **Still running on GitHub:** ${d.ciPending.join(", ")} – checked again after the push.`);
   const onlyCi = items.every((i) => i.kind === "check");

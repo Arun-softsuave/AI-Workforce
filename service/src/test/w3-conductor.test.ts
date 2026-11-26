@@ -18,6 +18,8 @@ import { logChat, setFocus, clearFocus } from "../notify/chatLog.js";
 import { recordSent } from "../intake/teamsMessage.js";
 import { setCloner, runTool } from "../conductor/tools.js";
 import { clip } from "../core/util.js";
+import { setWriter } from "../messenger/writer.js";
+import { writtenChatText, chatText, replyBlock } from "../notify/channels.js";
 import { activeDirectives } from "../conductor/directives.js";
 import { find, keysIn, jiraLinkKeys, branchesIn } from "../conductor/find.js";
 import { CONDUCTOR_SYSTEM, MAX_PROMPT_CHARS } from "../conductor/conductor.js";
@@ -534,33 +536,53 @@ test("budget: every Conductor turn stays under ~12k input tokens", () => {
   }
 });
 
-// ---------------------------------------------------------------- 2.6.1: replies to questions are written by the model
+// ---------------------------------------------------------------- 2.6.1 / 2.6.2: every Teams message is written by the model
 
-test("2.6.1: a question answered by read tools gets its reply written by the model, from facts with names and no PR-conflict block", async () => {
+test("2.6.2: every reply is written by the model from the full tool text – names, no PR-conflict block, never cut", async () => {
   const seen: AgentRequest[] = [];
-  (runner as any).overrides["teams-compose"] = (req: AgentRequest) => { seen.push(req); return { reply: "2 tickets wait for you:\n1. **KAN-1** – Ticket KAN-1 – waiting for your answer" }; };
+  (runner as any).overrides["teams-writer"] = (req: AgentRequest) => { seen.push(req); return { message: "**Summary:** 2 tickets wait for you.\n\n**Waiting (2)**\n1. **KAN-1** – Ticket KAN-1 – waiting for your answer" }; };
   try {
     const r = await sayModel("which tickets are waiting for me?", { calls: [{ tool: "status", args: {} }] });
-    assert.equal(seen.length, 1, "one reply-writer call");
-    assert.match(r, /^2 tickets wait for you:/m);
+    assert.equal(seen.length, 1, "one writer call");
+    assert.match(r, /^\*\*Summary:\*\* 2 tickets wait for you\./m);
     assert.doesNotMatch(r, /say "more"/);
     assert.match(seen[0].prompt, /Ticket KAN-\d+/, "the writer sees the ticket names");
     assert.doesNotMatch(seen[0].prompt, /PR conflicts/, "conflicts only when asked about PRs");
     assert.match(seen[0].prompt, /OWNER MESSAGE:\nwhich tickets are waiting for me\?/);
-    // a lone lookup is already a model's answer: not rewritten
-    const n = seen.length;
+    // the assistant's answer and action replies go through the same writer (one layout for every message)
     const l = await sayModel("how do refunds work in our code?", { calls: [{ tool: "lookup", args: { query: "refunds" } }] });
-    assert.equal(seen.length, n);
-    assert.match(l, /Refunds go through src\/services\/refund.ts/);
-  } finally { delete (runner as any).overrides["teams-compose"]; }
+    assert.equal(seen.length, 2);
+    assert.match(seen[1].prompt, /Refunds go through src\/services\/refund.ts/);
+    assert.match(l, /\*\*Summary:\*\*/);
+  } finally { delete (runner as any).overrides["teams-writer"]; }
 });
 
-test("2.6.1: the writer failing falls back to the tools' own text", async () => {
-  (runner as any).overrides["teams-compose"] = () => ({ reply: "" });
+test("2.6.2: the writer failing, or cutting the text, falls back to the full original text", async () => {
+  (runner as any).overrides["teams-writer"] = () => ({ message: "" });
   try {
     const r = await sayModel("what's going on with my tickets?", { calls: [{ tool: "status", args: {} }] });
     assert.match(r, /KAN-\d+ – Ticket KAN-\d+ – /);
-  } finally { delete (runner as any).overrides["teams-compose"]; }
+  } finally { delete (runner as any).overrides["teams-writer"]; }
+  (runner as any).overrides["teams-writer"] = () => ({ message: "**Summary:** many tickets.\n1. KAN-1\n…and 9 more – say \"more\"" });
+  try {
+    const r = await sayModel("and now?", { calls: [{ tool: "status", args: {} }] });
+    assert.doesNotMatch(r, /say "more"/);
+    assert.match(r, /KAN-\d+ – Ticket KAN-\d+ – /);
+  } finally { delete (runner as any).overrides["teams-writer"]; }
+});
+
+test("2.6.2: a notice is written in the standard layout; its numbered choices are appended by code exactly; a lost ticket key falls back", async () => {
+  const notice = { kind: "needs_info", taskRef: "KAN-777", title: "KAN-777: a question", body: "Building the export needs one decision. See PR #12 and https://acme.atlassian.net/browse/KAN-777.",
+    questions: [{ question: "Which format?", options: ["CSV", "Excel"] }] } as any;
+  setWriter(async (req) => { assert.match(req.prompt, /CHOICES FOLLOW/); return "**KAN-777 – export – question**\n\n**Summary:** The export needs one decision (PR #12).\n\nLink: https://acme.atlassian.net/browse/KAN-777"; });
+  try {
+    const t = await writtenChatText(notice);
+    assert.match(t, /^\*\*KAN-777 – export – question\*\*/);
+    assert.ok(t.endsWith(`(If several things are waiting, start your reply with KAN-777.)`), t);
+    assert.ok(t.includes(replyBlock(notice)), "choices appended unchanged");
+    setWriter(async () => "**Summary:** The export needs one decision.");      // dropped KAN-777, PR #12 and the link
+    assert.equal(await writtenChatText(notice), chatText(notice));
+  } finally { setWriter(undefined); }
 });
 
 test("2.6.1: status query 'sprint' lists every sprint ticket with its name, Jira status and where the plugin is", async () => {

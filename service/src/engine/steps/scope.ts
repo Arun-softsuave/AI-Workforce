@@ -75,7 +75,7 @@ const scopeOf = (t: Pick<Task, "data">): ScopeData | undefined => t.data?.scope;
 const FINISHED: State[] = ["MERGED", "DONE", "CANCELLED"];
 const refOf = (t: Pick<Task, "id" | "source_ref">) => t.source_ref ?? t.id;
 const fmtTokens = (n: number) => (n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
-const list = (xs: string[], max = 6) => (xs.length > max ? `${xs.slice(0, max).join(", ")} +${xs.length - max} more` : xs.join(", "));
+const list = (xs: string[], _max?: number) => xs.join(", ");   // 2.6.2: every key shown, never "+N more"
 
 // ------------------------------------------------------------------ agents (definitions live here; hook-in: agents/catalog.ts)
 
@@ -613,9 +613,8 @@ export function scopeMessage(sc: ScopeData): string {
   const deps = p.edges.filter((e) => e.type === "depends_on");
   const lines = [
     ...(p.summary ? [p.summary] : []),
-    ...p.waves.slice(0, 6).map((w, n) => `Wave ${n + 1}: ${w.map((k) => `${k} ${title(k)}`).join(" · ")}`),
-    ...(p.waves.length > 6 ? [`… ${p.waves.length - 6} more waves`] : []),
-    ...(deps.length ? [`Needs first: ${list(deps.map((e) => `${e.from} → ${e.to}`), 5)}`] : []),
+    ...p.waves.map((w, n) => `Wave ${n + 1}: ${w.map((k) => `${k} ${title(k)}`).join(" · ")}`),
+    ...(deps.length ? [`Needs first: ${list(deps.map((e) => `${e.from} → ${e.to}`))}`] : []),
     ...(stacked.length ? [`Stacked PRs: ${list(stacked.map((e) => `${e.from} on ${e.to}`), 4)}`] : []),
     ...(same.length ? [`Same files, one after the other: ${list(same.map((e) => `${e.from} + ${e.to}`), 4)}`] : []),
     `Merge order: ${list(p.order, 8)}`,
@@ -1086,7 +1085,7 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
           ctx.save({ scope: { ...scopeOf(ctx.task)!, epicCheck: { ...check, proposedAt: ap.requested_at } } });
           await notify({ kind: "approval_needed", taskId: ctx.task.id, taskRef: ref, approvalId: ap.id, approvalAction: "create_tickets", dedupeKey: ap.id,
             title: `🧩 ${sc.epic.key}: ${toCreate.length} missing stor${toCreate.length === 1 ? "y" : "ies"} – create in Jira?`,
-            body: toCreate.slice(0, 8).map((p, n) => `${n + 1}. ${p.title} – ${line(p.why, 140)}`).join("\n") + "\n\nApprove to create them under the epic, or reject to leave Jira as it is.", url: sc.epic.url });
+            body: toCreate.map((p, n) => `${n + 1}. ${p.title} – ${p.why ?? ""}`).join("\n") + "\n\nApprove to create them under the epic, or reject to leave Jira as it is.", url: sc.epic.url });
           return { status: "await_approval", approvalId: ap.id };
         }
       }

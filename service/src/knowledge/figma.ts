@@ -464,8 +464,8 @@ export async function watchVersions(entries: WatchEntry[], deps?: FigmaDeps): Pr
 
 /** The short Teams message for a design change (W13): "Design of 'Chat / Reply chips' changed: padding 12 -> 16. Adapt?" */
 export function designChangedMessage(ev: DesignChangedEvent, ask = true): string {
-  const top = ev.changes.slice(0, 3).join(", ");
-  const more = ev.changes.length > 3 ? ` and ${ev.changes.length - 3} more` : "";
+  const top = ev.changes.join(", ");   // 2.6.2: every change named
+  const more = "";
   const what = ev.compared ? `: ${top}${more}` : " (could not compare with the earlier copy)";
   return `Design of '${ev.frameName}' changed${what}.${ask ? " Adapt?" : ""}`;
 }

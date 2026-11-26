@@ -286,7 +286,7 @@ export function selfReviewSection(r: SelfReviewData | undefined, fixes: string[]
   if (!r) return "";
   const head = r.verdict === "ready" ? "🧾 Self-review: ready ✅"
     : `🧾 Self-review: ${r.verdict === "blocked" ? "⛔" : "⚠️"} ${r.summary ?? (r.verdict === "blocked" ? `blocked – ${r.blockers} blocker${r.blockers === 1 ? "" : "s"}` : "needs you")}`;
-  return [`**${head}**`, ...fixes.slice(0, 5).map((f, i) => `${i + 1}. ${f}`), `Full report: ${r.path}`].join("\n");
+  return [`**${head}**`, ...fixes.map((f, i) => `${i + 1}. ${f}`), `Full report: ${r.path}`].join("\n");
 }
 
 /** The PR body's self-review lines (once – a body that has them already is returned as it is). */

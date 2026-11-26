@@ -65,7 +65,8 @@ const BAD_NEWS = /^\s*(?:❌|⚠️|🛑|🔴)|\b(?:failed|failing|stuck|can't p
  */
 export const SELECTION_ACTIONS: ReadonlySet<string> = new Set(["post_review", "create_issues", "push_fixes", "push_rebase"]);
 
-const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "…");
+// 2.6.2: chat texts are never cut – every title, reason and list item is shown in full
+const cut = (s: string, _n?: number): string => String(s ?? "");
 const HEADING = /^\*\*(.+?)\*\*\s*(.*)$/;
 const FACT = /^\s*[-•]\s*\*\*[^*]+:\*\*/;
 const ITEM = /^\s*(?:[-•]|\d+\.)\s+/;
@@ -145,7 +146,7 @@ export function mergedNotice(items: Notice[]): Notice {
     const extra = (n.body ?? "").split("\n").find((l) => l.trim());
     return `• ${cut(n.title, 110)}${extra ? ` – ${cut(extra.trim(), 80)}` : ""}`;
   });
-  const shown = lines.length > 9 ? [...lines.slice(0, 8), `• …and ${lines.length - 8} more`] : lines;
+  const shown = lines;
   return { kind: "merged", taskId: last.taskId, taskRef: last.taskRef ?? first.taskRef, title: `${ref}: ${items.length} updates`, body: shown.join("\n"),
     url: [...items].reverse().find((n) => n.url)?.url, dedupeKey: `merged:${items.map((n) => n.dedupeKey ?? n.title).join("|").slice(0, 200)}` };
 }
@@ -161,7 +162,7 @@ export function catchUpNotice(items: Notice[], interactive = 0): Notice {
     const lastN = ns[ns.length - 1];
     return `• ${ref === "general" ? "" : `${ref}: `}${ns.length > 1 ? `${ns.length} updates, last: ` : ""}${cut(lastN.title, 100)}`;
   });
-  const shown = lines.length > 8 ? [...lines.slice(0, 7), `• …and ${lines.length - 7} more – say "inbox" for all`] : lines;
+  const shown = lines;
   if (interactive) shown.push(`${interactive} thing${interactive === 1 ? "" : "s"} need${interactive === 1 ? "s" : ""} your answer – sent next.`);
   return { kind: "catch_up", title: `While you were away: ${items.length} update${items.length === 1 ? "" : "s"}`, body: shown.join("\n"),
     dedupeKey: `catchup:${items.map((n) => n.dedupeKey ?? n.title).join("|").slice(0, 200)}` };

@@ -184,9 +184,9 @@ test("ticket from Teams: plan approval -> question while building -> PR approval
   assert.equal(planWait.state, "AWAITING_APPROVAL", planWait.error ?? "");
   assert.equal(latestApproval(planWait.id)!.action, "implement_plan", "the plan is approved first, even in 'prepare' autonomy");
   assert.match(lastMessage(), /Plan ready – PAY-7/);
-  // W5a: the plan is written into the design document; Teams gets its ≤ 10-line summary, "details" gives the whole document
-  assert.match(lastMessage(), /Approach: Implement the requested change/);
-  assert.match(lastMessage(), /Reply "details PAY-7" for the full document/);
+  // 2.6.2: Teams gets the WHOLE plan (never a cut summary); "details" still gives the whole design document
+  assert.match(lastMessage(), /Implement the requested change[\s\S]*Locate relevant code/);
+  assert.doesNotMatch(lastMessage(), /details PAY-7. for the full document|more\)/);
   assert.match(lastMessage(), /1️⃣  Approve the plan and build it\n\n2️⃣  Change something \(tell me what\)\n\n3️⃣  Cancel this task/);
   assert.equal(runner.calls.filter((c) => c.agent === "implementer").length, 0, "nothing is implemented before the plan is approved");
   for (const agent of ["planner", "analyst"]) {

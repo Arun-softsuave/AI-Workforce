@@ -130,7 +130,7 @@ function recordWait(id: string, wait: PauseWait): void {
 export async function fail(task: Task, reason: string): Promise<Task> {
   const t = transition(task.id, "FAILED", reason, { error: truncate(reason, 4000) });
   if (t.kind === "part") return t;              // the lead reports it
-  await notify({ kind: "failed", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `${t.run_no}:${t.step_index}`, title: `${t.source_ref ?? t.id} failed`, body: truncate(reason, 700), url: t.data.ticket?.url });
+  await notify({ kind: "failed", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `${t.run_no}:${t.step_index}`, title: `${t.source_ref ?? t.id} failed`, body: String((reason) ?? ""), url: t.data.ticket?.url });
   return t;
 }
 

@@ -96,7 +96,7 @@ export async function handleNone(ev: KernelEvent, item: Item | undefined, r: Rea
         if (!n) return;
         const pr = prFor(ev, item);
         const dedupeKey = ev.type === "ci_passed" && pr.repo && ev.payload?.sha ? `ci-green:${pr.repo}#${pr.num}:${ev.payload.sha}` : `ev:${ev.idem_key}`;
-        await notify({ kind: n.kind, taskId: item?.id, taskRef: item ? refOf(item) : undefined, dedupeKey, title: truncate(n.title, 160), body: n.body, url: n.url, urgent: n.urgent });
+        await notify({ kind: n.kind, taskId: item?.id, taskRef: item ? refOf(item) : undefined, dedupeKey, title: String((n.title) ?? ""), body: n.body, url: n.url, urgent: n.urgent });
         return;
       }
       case "ask":

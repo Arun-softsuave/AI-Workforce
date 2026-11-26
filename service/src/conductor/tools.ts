@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import { audit, db, getMeta } from "../core/db.js";
 import { clients } from "../connectors/registry.js";
 import { updateItem } from "../kernel/items.js";
-import { clip as truncate } from "../core/util.js";
+import { clip } from "../core/util.js";
+/** 2.6.2: Teams texts are never cut – every name, reason and quote is shown in full (Jira summaries keep their 255 limit via clip). */
+const truncate = (s: string, _max?: number): string => String(s ?? "");
 import { loadSettings, updateSettings, loadProjects, upsertProject, engineVersion, type ProjectConfig, type TeamMember } from "../core/config.js";
 import { normaliseQuestions } from "../core/questions.js";
 import { listTasks, getTask, mergeData, transition, canTransition, stepsFor, type Task } from "../engine/tasks.js";
@@ -254,7 +256,7 @@ export async function toolStart(args: ToolArgs, ctx: ToolCtx): Promise<ToolResul
     if (!projectKey) return said(`${t.project_id} has no Jira project.`, false);
     const req = t.data.agreedRequirements ?? t.data.requirements ?? {};
     const desc = [t.data.request?.text ?? t.title ?? "", (req.acceptanceCriteria ?? []).length ? `\nExpected:\n${req.acceptanceCriteria.map((x: string) => `- ${x}`).join("\n")}` : "", t.data.pr?.url ? `\nFix: ${t.data.pr.url}` : ""].join("\n").trim();
-    const r = await jira.createIssue({ projectKey, summary: truncate(String(req.title ?? t.title ?? "Bug").replace(/^\[?[A-Z][A-Z0-9]*-\d+\]?\s*/i, ""), 200), description: desc, issueType: "Bug" });
+    const r = await jira.createIssue({ projectKey, summary: clip(String(req.title ?? t.title ?? "Bug").replace(/^\[?[A-Z][A-Z0-9]*-\d+\]?\s*/i, ""), 250), description: desc, issueType: "Bug" });
     mergeData(t.id, { jiraBug: r.key });
     audit(`user:${ctx.who}`, "jira.bug_created", t.id, { key: r.key });
     return said(`🐞 Logged ${refOf(t)} in Jira as ${r.key}.`);
@@ -953,7 +955,7 @@ function conflictSection(): string {
     const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
     const rows = db().prepare("SELECT id FROM tasks WHERE json_extract(data,'$.conflict.at') >= ? ORDER BY json_extract(data,'$.conflict.state') = 'resolved', updated_at DESC").all(since) as { id: string }[];
     const lines = rows.map((r) => getTask(r.id)).filter((t): t is Task => !!t).map(conflictLine).filter(Boolean);
-    return lines.length ? `**PR conflicts**\n${lines.slice(0, 8).map((l) => `- ${l}`).join("\n")}` : "";
+    return lines.length ? `**PR conflicts**\n${lines.map((l) => `- ${l}`).join("\n")}` : "";
   } catch { return ""; }
 }
 
@@ -996,15 +998,16 @@ export function toolStatus(args: ToolArgs): ToolResult {
   const active = listTasks({ states: [...ACTIVE_STATES] }).filter((t) => t.kind !== "part" && !(t as any).parent_id);
   if (!active.length) return said([conflicts, isPaused() ? "Paused – nothing is in progress." : "Nothing is in progress right now."].filter(Boolean).join("\n\n"));
   const rank = (t: Task) => taskNow(t).waitingFor ? 0 : ["BLOCKED", "PAUSED", "FAILED_PUBLISH", "STALE"].includes(t.state) ? 1 : 2;
-  const lines = active.sort((a, b) => rank(a) - rank(b)).slice(0, STATUS_MAX).map((t, n) => `${n + 1}. ${itemLine(t)}`);
+  const lines = active.sort((a, b) => rank(a) - rank(b)).map((t, n) => `${n + 1}. ${itemLine(t)}`);
   return said([
     conflicts,
     `${inboxSummaryLine()}${isPaused() ? " · paused" : ""}`,
-    lines.join("\n") + (active.length > STATUS_MAX ? `\n…and ${active.length - STATUS_MAX} more on the dashboard` : ""),
+    lines.join("\n"),
+    // what the owner can type next (the writer copies commands only from the facts)
+    (() => { const w = active.filter((t) => t.state === "AWAITING_START").map(refOf); return w.length ? `To begin: say "start ${w[0]}"${w.length > 1 ? `, or several at once: "start ${w.slice(0, 2).join(" and ")}"` : ""}.` : ""; })(),
   ].filter(Boolean).join("\n\n"));
 }
 
-const STATUS_MAX = 30;
 /** "KAN-63 – Approve or return – waiting for your Start": key, name and where it is. */
 function itemLine(t: Task): string {
   const name = t.title ? ` – ${truncate(t.title.replace(/^\[?[A-Z][A-Z0-9]*-\d+\]?\s*[:–-]?\s*/i, ""), 60)}` : "";
@@ -1034,7 +1037,9 @@ async function sprintStatus(query: string): Promise<ToolResult> {
       });
     } catch (e: any) { out.push(`${k}: couldn't read the sprint (${truncate(e.message ?? String(e), 100)})`); }
   }
-  return said(out.length ? out.join("\n") : `I found no ${which ? `sprint "${which}"` : "active sprint"} in ${keys.join(", ") || "your projects"}.`, out.length > 0);
+  if (out.length) return said(out.join("\n"));
+  // 2.6.2: no sprint (e.g. a project that doesn't use sprints): say so, and answer from the owner's own tickets instead
+  return said(`Jira has no ${which ? `sprint "${which}"` : "active sprint"} in ${keys.join(", ") || "your projects"}, so this is every ticket assigned to you instead:\n\n${toolStatus({}).reply}`);
 }
 
 /** Status by tree (v2 batches, epics, sprints): one line per child. */

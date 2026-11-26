@@ -41,7 +41,7 @@ export function summariseChange(item: { data: Record<string, any>; source_ref: s
   }
   const old = item.data.ticket ?? {}, now = item.data.pendingTicket ?? old;
   const lines = [
-    ...(now.title && now.title !== old.title ? [`title: "${truncate(old.title ?? "", 80)}" → "${truncate(now.title, 80)}"`] : []),
+    ...(now.title && now.title !== old.title ? [`title: "${old.title ?? ""}" → "${now.title}"`] : []),
     ...textDelta(old.description ?? "", now.description ?? ""),
   ];
   return { kind: "ticket", lines: lines.length ? lines : ["the text changed (no line-level difference)"], title: `${ref} changed in Jira` };

@@ -374,7 +374,7 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
         : { name: "Python environment", ok: false, detail: "No virtual environment (.venv) found.", fix: pythonSetupFix(repo) });
     } else checks.push({ name: "Python environment", ok: !!python, detail: python ? `${venv.venv} found.` : `${venv.venv} is broken.`, ...(python ? {} : { fix: pythonSetupFix(repo) }) });
     if (python && pkgs.length && venv) {
-      checks.push(missing!.length ? { name: "Python packages", ok: false, detail: `Missing or broken: ${missing!.slice(0, 5).join(", ")}${missing!.length > 5 ? ` (+${missing!.length - 5} more)` : ""}.`, fix: pythonSetupFix(repo) }
+      checks.push(missing!.length ? { name: "Python packages", ok: false, detail: `Missing or broken: ${missing!.join(", ")}.`, fix: pythonSetupFix(repo) }
         : { name: "Python packages", ok: true, detail: `${pkgs.length} main package(s) import fine.` });
     }
   }
@@ -398,7 +398,7 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
         : { name: "Node packages", ok: true, detail: "No packages needed." });
     } else {
       const missing = deps.slice(0, 15).filter((d) => !fs.existsSync(path.join(repo, "node_modules", ...d.split("/"), "package.json")));
-      checks.push(missing.length ? { name: "Node packages", ok: false, detail: `Not installed: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` (+${missing.length - 5} more)` : ""}.`, fix: nodeInstallFix(repo) }
+      checks.push(missing.length ? { name: "Node packages", ok: false, detail: `Not installed: ${missing.join(", ")}.`, fix: nodeInstallFix(repo) }
         : { name: "Node packages", ok: true, detail: "node_modules is installed." });
     }
   }
@@ -415,7 +415,7 @@ async function runChecks(repo: string, opts: EnvDoctorOpts): Promise<EnvCheck[]>
       const missing = absent.filter((k) => !defaulted.has(k));
       const note = defaulted.size ? ` ${defaulted.size} other${defaulted.size > 1 ? "s" : ""} not in .env use the default in the code.` : "";
       // reported, never a stop: whether a setting is really needed shows in the tests themselves
-      checks.push(missing.length ? { name: ".env", ok: true, warn: true, detail: `Not in .env and no default found in the code: ${missing.slice(0, 6).join(", ")}${missing.length > 6 ? ` (+${missing.length - 6} more)` : ""}.${note}`, fix: `If the app needs ${missing.length === 1 ? "it" : "them"}, add ${missing.length === 1 ? "it" : "them"} to .env (see ${example}).` }
+      checks.push(missing.length ? { name: ".env", ok: true, warn: true, detail: `Not in .env and no default found in the code: ${missing.join(", ")}.${note}`, fix: `If the app needs ${missing.length === 1 ? "it" : "them"}, add ${missing.length === 1 ? "it" : "them"} to .env (see ${example}).` }
         : { name: ".env", ok: true, detail: `All ${need.length} settings from ${example} are set${defaulted.size ? ` or have a default in the code (${defaulted.size})` : ""}.` });
     }
   } else if (has(repo, ".env")) checks.push({ name: ".env", ok: true, detail: ".env found (no example file to compare with)." });

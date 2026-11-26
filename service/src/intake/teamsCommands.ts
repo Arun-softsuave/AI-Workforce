@@ -180,9 +180,11 @@ export async function pollTeamsCommands(force = false): Promise<number> {
       .sort((a, b) => a.time.localeCompare(b.time));
     let handled = 0, last = cursor;
     const botMode = meta.mode === "bot";
-    const send = (reply: string, itemId?: string) => sendReply(client, chat, botMode, reply, itemId);
+    let ownerText = "";
+    const send = (reply: string, itemId?: string) => sendReply(client, chat, botMode, reply, itemId, ownerText);
     for (const m of msgs) {
       last = m.time > last ? m.time : last;
+      ownerText = m.text;
       const nm = normalize(m);
       // our own messages coming back: link the client id we sent with the server id Teams gave it (quotes carry the server id)
       if (m.clientMessageId && m.id && (botMode ? m.isMine : m.text.trim().startsWith(AIW_PREFIX))) learnServerId(m.clientMessageId, m.id);
@@ -301,9 +303,14 @@ export async function pollTeamsCommands(force = false): Promise<number> {
 }
 
 /** Post a reply (split when long), keep it in the chat history and remember each part's Teams id. */
-async function sendReply(client: TeamsPersonalClient, chat: string, botMode: boolean, reply: string, itemId?: string): Promise<void> {
-  // R-MSG: a long reply (status lists, long answers) is cut to its first lines; the rest comes on "more"
-  { const { shortenReply } = await import("../messenger/details.js"); reply = shortenReply(reply); }
+async function sendReply(client: TeamsPersonalClient, chat: string, botMode: boolean, reply: string, itemId?: string, ownerMessage?: string): Promise<void> {
+  // 2.6.2: never cut. The model writes the reply in the standard layout (summary, sections, what you can do) from the
+  // full text; when it is off or fails, the full text goes as it is. Long replies are split into (1/2) parts below.
+  try {
+    const { writeForTeams } = await import("../messenger/writer.js");
+    const written = await writeForTeams({ facts: reply, ownerMessage: ownerMessage?.trim() || undefined });
+    if (written) reply = written;
+  } catch { /* the full original text is sent */ }
   const sent: { part: string; r: Awaited<ReturnType<TeamsPersonalClient["sendMessage"]>> | undefined }[] = [];
   for (const part of splitMessage(reply)) sent.push({ part, r: await client.sendMessage(chat, botMode ? part : `${AIW_PREFIX}\n${part}`) });
   logChat("out", reply, { kind: "chat" });

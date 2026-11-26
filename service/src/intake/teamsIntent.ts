@@ -74,10 +74,10 @@ function describePending(p: Pending, max = 5): string {
   ];
   const decisions = items.sort((a, b) => (a.ref === focus ? -1 : b.ref === focus ? 1 : 0)).map((x) => `• ${x.ref} – ${x.what}`);
   const starts = [...new Set(p.starts.map((t) => refOf(t).split("@")[0]))];
-  const lines = decisions.slice(0, max);
-  const room = Math.max(0, max - lines.length);
-  if (starts.length) lines.push(room >= 1 ? `• waiting to start: ${starts.slice(0, 6).join(", ")}${starts.length > 6 ? ` and ${starts.length - 6} more` : ""}` : `• and ${starts.length} ticket(s) waiting to start`);
-  if (decisions.length > max) lines.push(`• and ${decisions.length - max} more waiting for you`);
+  // 2.6.2: every decision and every ticket waiting to start is listed (no "and N more"; `max` is kept for callers)
+  void max;
+  const lines = [...decisions];
+  if (starts.length) lines.push(`• waiting to start: ${starts.join(", ")}`);
   return lines.join("\n");
 }
 
@@ -348,7 +348,7 @@ async function execute(i: Intent, who: string, original: string): Promise<string
       }
       const active = listTasks({ states: ["NEEDS_INFO", "AWAITING_START", "QUEUED", "RUNNING", "PAUSED", "AWAITING_APPROVAL", "PUBLISHING", "STALE", "WAITING_PARTS", "PR_OPEN", "BLOCKED"] }).filter((t) => t.kind !== "part");
       if (!active.length) return "Nothing is in progress right now.";
-      return `📋 **${inboxSummaryLine()}**\n\n${active.slice(0, 10).map((t) => { const n = taskNow(t); return `- **${refOf(t)}** – ${n.now}`; }).join("\n")}`;
+      return `📋 **${inboxSummaryLine()}**\n\n${active.map((t, x) => { const n = taskNow(t); return `${x + 1}. **${refOf(t)}**${t.title ? ` – ${t.title}` : ""} – ${n.now}`; }).join("\n")}`;
     }
     case "resume": {
       if (!i.ref && isPaused()) { resumeAll(); await tick(); return "▶️ Resumed – new work starts again."; }

@@ -20,7 +20,7 @@ function rows(states: string[]): Row[] {
     ORDER BY priority ASC, created_at ASC LIMIT 200`).all(...states) as unknown as Row[];
 }
 
-const refs = (rs: Row[], max = 5) => {
+const refs = (rs: Row[], max = Infinity) => {   // 2.6.2: every ticket named, no "+N more"
   const names = rs.map((r) => r.source_ref ?? r.id);
   return names.length > max ? `${names.slice(0, max).join(", ")} +${names.length - max} more` : names.join(", ");
 };
