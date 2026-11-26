@@ -120,7 +120,9 @@ export function startJob(jobId: string): Job | undefined {
     const j = getJob(jobId);
     if (!j || j.state !== "queued") return undefined;
     // a repair job (rebase, ci_fix) may start beside a job that only WAITS for a person; never beside a running one
-    const repair = j.type === "rebase" || j.type === "ci_fix";
+    // 2.6.6: closing after the PR merged / closed also starts beside a waiting job (that question is moot now) – the
+    // scheduler already allowed it (2.6.4) but this claim refused it, so KAN-54 / KAN-79 stayed "PR open" for days
+    const repair = j.type === "rebase" || j.type === "ci_fix" || j.type === "close";
     const busy = db().prepare(`SELECT id FROM jobs WHERE item_id=? AND id<>? AND ${repair ? "state='running'" : `state IN ${ACTIVE_SQL}`} AND ${NOT_PASSIVE} LIMIT 1`).get(j.item_id, j.id);
     if (busy) return undefined;
     db().prepare("UPDATE jobs SET state='running', updated_at=? WHERE id=?").run(nowIso(), j.id);

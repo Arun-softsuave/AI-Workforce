@@ -55,7 +55,7 @@ test("A3: the desk's tools read live state for every ticket named – none is le
   const both = await ticketsOverview(["KAN-79", "KAN-80"]);
   assert.match(both, /\*\*KAN-79\*\* – Readiness verdict/);
   assert.match(both, /\*\*KAN-80\*\* – Reproducible results/);
-  assert.match(both, /Claude session:\*\* phase build, about 60%/);
+  assert.match(both, /Claude session \(last self-report[^)]*\):\*\* phase build, about 60%/);
   assert.match(both, /PR:\*\* acme\/shop #112/);
   assert.equal(ticketsFor("running").length >= 2, true);
   assert.match(reviewFindings("KAN-80"), /money kept as float/);

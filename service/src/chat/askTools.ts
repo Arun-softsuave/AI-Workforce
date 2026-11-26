@@ -9,6 +9,11 @@ import { latestApproval } from "../approvals/approvals.js";
 import { normaliseQuestions } from "../core/questions.js";
 import { truncate } from "../core/util.js";
 import { db } from "../core/db.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { loadProjects } from "../core/config.js";
 
 const refOf = (t: Task) => t.source_ref ?? t.id;
 const OPEN_STATES = ["DETECTED", "TRIAGED", "QUEUED", "RUNNING", "PUBLISHING", "WAITING_PARTS", "PART_READY", "ASKING_LEAD", "NEEDS_INFO", "AWAITING_APPROVAL", "AWAITING_START", "PAUSED", "STALE", "FAILED", "FAILED_PUBLISH", "PR_OPEN"];
@@ -51,16 +56,31 @@ export async function ticketStatus(t: Task): Promise<string> {
   const held = heldReason(t.id);
   if (held) lines.push(`- **Held:** ${held}`);
   const lead = t.data.lead;
-  if (lead?.livePhase || lead?.phase) lines.push(`- **Claude session:** phase ${lead.livePhase ?? lead.phase}${Number.isFinite(lead.livePct) ? `, about ${lead.livePct}%` : ""}${lead.turns ? `, ${lead.turns} turns` : ""}`);
+  // 2.6.6: a saved value says when it was saved – "about 45%" from 11:00 was read at 13:12 as the current progress
+  if (lead?.livePhase || lead?.phase) lines.push(`- **Claude session (last self-report${lead.liveAt ? ` ${ageOf(lead.liveAt)}` : ""}):** phase ${lead.livePhase ?? lead.phase}${Number.isFinite(lead.livePct) ? `, about ${lead.livePct}%` : ""}${lead.liveAt && minutesAgo(lead.liveAt) > STALE_MIN ? " – OUT OF DATE, check session_activity / live_state for what it is doing now" : ""}`);
   const qs = normaliseQuestions(t.data.questions, 10);
   if (t.state === "NEEDS_INFO" && qs.length) lines.push(`- **Asks you:** ${qs.map((q, i) => `${i + 1}. ${q.question}`).join(" ")}`);
   const a = latestApproval(t.id);
   if (a?.state === "pending") lines.push(`- **Waiting for your approval:** ${a.action.replace(/_/g, " ")}`);
   for (const p of partsOf(t.id).filter((x) => x.state !== "CANCELLED")) lines.push(`- **${p.project_id}:** ${taskNow(p).now}${p.branch ? ` (branch ${p.branch})` : ""}`);
   for (const pr of prsOf(t)) lines.push(`- **PR:** ${pr.repo} #${pr.number} ${pr.url}`);
-  if (t.error) lines.push(`- **Last error:** ${truncate(t.error, 300)}`);
-  if (t.tokens_used) lines.push(`- **Tokens so far:** ${t.tokens_used.toLocaleString("en-US")}`);
+  // 2.6.6: an error is only news while the ticket is stopped by it; a running ticket's old error is history
+  if (t.error && FAILED_STATES.includes(t.state)) lines.push(`- **Last error:** ${truncate(t.error, 300)}`);
+  if (t.tokens_used) lines.push(`- **Tokens so far:** ${t.tokens_used.toLocaleString("en-US")} (counted when a session turn ends – a running turn is not in it yet)`);
   return lines.join("\n");
+}
+
+/** States in which the saved error is the reason the ticket stands still. */
+const FAILED_STATES = ["FAILED", "PAUSED", "BLOCKED", "STALE", "FAILED_PUBLISH"];
+/** A saved progress older than this is marked out of date. */
+const STALE_MIN = 15;
+export const minutesAgo = (iso: string, now = Date.now()): number => Math.max(0, Math.round((now - Date.parse(iso)) / 60_000));
+/** "at 11:00, 132 min ago" (local time of the computer). */
+export function ageOf(iso: string, now = Date.now()): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const hh = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `at ${hh}, ${minutesAgo(iso, now)} min ago`;
 }
 
 export async function ticketsOverview(filter: string | string[] | undefined): Promise<string> {
@@ -145,6 +165,89 @@ export function reviewFindings(key: string): string {
   const sr = t.data.selfReview;
   if (sr?.verdict) out.push(`- Self-review: ${sr.verdict}${sr.blockers ? ` (${sr.blockers} blocker(s))` : ""}`);
   return out.length ? out.join("\n") : `No review findings recorded for ${refOf(t)} yet.`;
+}
+
+/**
+ * 2.6.6: the LIVE state of a running ticket, read from the work itself instead of saved values: the lead session's own
+ * latest messages and each helper's last words (from Claude Code's session logs), the commits and uncommitted files of
+ * every repository, and the step / job running now. Read-only.
+ */
+export async function liveState(key: string): Promise<string> {
+  const t = getTask(key.toUpperCase());
+  if (!t) return `No ticket ${key} here.`;
+  const out: string[] = [`**${refOf(t)}** – live state ${ageOf(new Date().toISOString()).replace(/, 0 min ago$/, "")}`];
+  const step = db().prepare("SELECT name, status, started_at FROM steps WHERE task_id=? ORDER BY started_at DESC LIMIT 1").get(t.id) as any;
+  if (step) out.push(`- **Step now:** ${String(step.name).replace(/_/g, " ")} – ${step.status} since ${ageOf(step.started_at)}`);
+  const parts = partsOf(t.id).filter((p) => p.state !== "CANCELLED");
+  for (const p of parts) out.push(`- **${p.project_id}:** ${gitLine(p)}`);
+  const sid = t.data.lead?.sessionId as string | undefined;
+  const cwd = parts.find((p) => p.worktree)?.worktree;
+  const logs = sid ? sessionLogs(sid, cwd ?? undefined) : undefined;
+  if (logs?.lead) {
+    const said = lastSaid(logs.lead, 4);
+    if (said.length) out.push(`- **Lead session, latest messages:**\n${said.map((s) => `  - ${s}`).join("\n")}`);
+  }
+  for (const h of logs?.helpers ?? []) {
+    const s = lastSaid(h, 1)[0];
+    if (s) out.push(`- **Helper ${path.basename(h).replace(/^agent-|\.jsonl$/g, "").slice(0, 8)}:** ${s}`);
+  }
+  if (!logs?.lead) out.push("- (No session log found – the ticket's Claude session has not started or its log is elsewhere.)");
+  return out.join("\n");
+}
+
+/** "2 commits on top of dev (abc123 feat: …), 0 uncommitted files" – from git in the part's own folder. */
+function gitLine(p: Task): string {
+  const wt = p.worktree;
+  if (!wt || !fs.existsSync(wt)) return "no workspace";
+  try {
+    const run = (args: string[]) => execFileSync("git", args, { cwd: wt, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000, windowsHide: true }).trim();
+    const base = p.data.baseSha ? String(p.data.baseSha) : `origin/${getProjectBase(p)}`;
+    const commits = run(["log", "--oneline", `${base}..HEAD`]).split("\n").filter(Boolean);
+    const dirty = run(["status", "--short"]).split("\n").filter(Boolean).length;
+    return `${commits.length} commit${commits.length === 1 ? "" : "s"} on the ticket branch${commits.length ? ` (${commits.slice(0, 3).join("; ")})` : ""}, ${dirty} uncommitted file${dirty === 1 ? "" : "s"}`;
+  } catch (e: any) { return `git could not be read (${truncate(String(e?.message ?? e), 80)})`; }
+}
+function getProjectBase(p: Task): string {
+  try { return loadProjects().find((x) => x.id === p.project_id)?.github?.baseBranch ?? "main"; } catch { return "main"; }
+}
+
+/** The lead session's log and its helpers' logs (Claude Code writes them under ~/.claude/projects/<folder>/). */
+export function sessionLogs(sessionId: string, cwd?: string): { lead?: string; helpers: string[] } {
+  const root = path.join(os.homedir(), ".claude", "projects");
+  const dirs: string[] = [];
+  if (cwd) dirs.push(path.join(root, cwd.replace(/[^A-Za-z0-9]/g, "-")));
+  try { for (const d of fs.readdirSync(root)) dirs.push(path.join(root, d)); } catch { /* no projects folder */ }
+  for (const d of dirs) {
+    const lead = path.join(d, `${sessionId}.jsonl`);
+    if (!fs.existsSync(lead)) continue;
+    const helpers: string[] = [];
+    const sub = path.join(d, sessionId, "subagents");
+    try { for (const f of fs.readdirSync(sub)) if (f.endsWith(".jsonl")) helpers.push(path.join(sub, f)); } catch { /* none */ }
+    helpers.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return { lead, helpers: helpers.slice(0, 4) };
+  }
+  return { helpers: [] };
+}
+
+/** The last n things an agent wrote (its own text, not tool output), newest last: "13:59 KAN-90 is finished…". */
+export function lastSaid(file: string, n: number): string[] {
+  let tail = "";
+  try {
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, "r");
+    const len = Math.min(size, 400_000);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    fs.closeSync(fd);
+    tail = buf.toString("utf8");
+  } catch { return []; }
+  const said: string[] = [];
+  for (const l of tail.split("\n")) {
+    let j: any; try { j = JSON.parse(l); } catch { continue; }
+    if (j?.message?.role !== "assistant" || !Array.isArray(j.message.content)) continue;
+    for (const c of j.message.content) if (c?.type === "text" && String(c.text).trim()) said.push(`${j.timestamp ? `${ageOf(j.timestamp)}: ` : ""}${truncate(String(c.text).replace(/\s+/g, " ").trim(), 300)}`);
+  }
+  return said.slice(-n);
 }
 
 /** What a ticket's agents are doing right now (latest live lines). */

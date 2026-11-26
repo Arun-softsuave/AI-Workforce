@@ -185,7 +185,27 @@ export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx): Guar
 }
 
 /** The SDK `hooks` option for the lead session: PreToolUse enforces leadGuard, PostToolUse reports each tool call. */
-export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, input: any) => void): any {
+/**
+ * 2.6.6: one activity line for a finished tool call – what ran and how it ended (exit code, test counts, the first line
+ * of an error), so "what is it doing?" can be answered from facts, not from "Running …".
+ */
+export function activityLine(tool: string, input: any, response?: any): string {
+  const what = typeof input?.file_path === "string" ? input.file_path : typeof input?.command === "string" ? String(input.command).replace(/\s+/g, " ").slice(0, 80) : "";
+  const out = typeof response === "string" ? response : response == null ? "" : JSON.stringify(response);
+  // JUnit-style summary in any order: tests="337" … failures="0"
+  const nTests = /\btests="?(\d+)/i.exec(out)?.[1];
+  const nFailed = /\b(?:failures|failed)="?(\d+)/i.exec(out)?.[1];
+  const counts = nTests !== undefined && nFailed !== undefined ? [ "", nTests, "", nFailed ] : undefined;
+  const pytest = /(\d+) passed(?:, (\d+) failed)?/i.exec(out) ?? undefined;
+  const exit = /exit[=: ]+(\d+)/i.exec(out)?.[1] ?? (typeof response === "object" && response && "exitCode" in response ? String((response as any).exitCode) : undefined);
+  const bg = /moved to the background|running in background/i.test(out) ? "moved to the background" : "";
+  const result = counts ? `${counts[1]} tests, ${counts[3]} failed`
+    : pytest ? `${pytest[1]} passed${pytest[2] ? `, ${pytest[2]} failed` : ""}`
+    : bg || (exit !== undefined ? `exit ${exit}` : /\b(error|failed|traceback)\b/i.test(out) ? `error: ${out.split(/\r?\n/).find((l) => /error|failed|traceback/i.test(l))?.slice(0, 80) ?? ""}` : "");
+  return `${tool} ${what}`.trim() + (result ? ` → ${result}` : "");
+}
+
+export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, input: any, response?: any, agent?: string) => void): any {
   const pre = async (input: any) => {
     let r: GuardResult;
     try { r = leadGuard(String(input?.tool_name ?? ""), input?.tool_input ?? {}, ctx); }
@@ -194,7 +214,7 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
     return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: r.reason } };
   };
   const post = async (input: any) => {
-    try { onToolUse?.(String(input?.tool_name ?? ""), input?.tool_input ?? {}); } catch { /* reporting never breaks the run */ }
+    try { onToolUse?.(String(input?.tool_name ?? ""), input?.tool_input ?? {}, input?.tool_response, input?.agent_id ? String(input?.agent_type ?? "helper") : undefined); } catch { /* reporting never breaks the run */ }
     return {};
   };
   // 2.6.5 (R9): a call Claude Code CANCELLED (after a long command went to the background) comes back worded like a
@@ -226,6 +246,9 @@ export const CONTINUE_AFTER_CANCEL = "Nobody asked you to stop (R9): the \"decli
 export function stoppedForCancel(last: unknown): boolean {
   const t = String(last ?? "");
   if (isCancelledCall(t)) return true;
-  return /\b(stopped|stopping|holding|paused|waiting)\b[^.]{0,80}\b(declined|refused|denied|rejected|you asked|as asked|the user (asked|said|doesn'?t want|declined))/i.test(t)
-    || /\b(declined|refused|rejected)\b[^.]{0,60}\b(stopped|holding|won'?t run|until you)/i.test(t);
+  // 2.6.6: also "my tries … were cancelled. I'm holding until you say \"continue\"" (KAN-90, 26 Nov 19:23) – the first
+  // patterns missed "cancelled" and "until you say", so the session sat for 5 minutes
+  return /\b(stopped|stopping|holding|paused|waiting)\b[^.]{0,80}\b(declined|refused|denied|rejected|cancell?ed|you asked|as asked|the user (asked|said|doesn'?t want|declined))/i.test(t)
+    || /\b(declined|refused|rejected|cancell?ed)\b[^]{0,120}\b(stopped|holding|won'?t run|until you)/i.test(t)
+    || /\b(holding|waiting|paused|stopped)\b[^.]{0,40}\buntil you (say|tell|give|confirm)/i.test(t);
 }

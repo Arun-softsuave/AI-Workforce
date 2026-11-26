@@ -804,8 +804,12 @@ export function resumeTask(ref: string): Task | undefined {
     const pp: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pausedByUser: null, pausedWith: null, pausedUntil: null, ...(p.state === "PAUSED" ? { blocked: null } : {}) };
     if (/budget/i.test(p.error ?? "")) pp.budgetExtensions = (p.data.budgetExtensions ?? 1) + 1;
     mergeData(p.id, pp);
+    updateTask(p.id, { error: null });
     transition(p.id, "QUEUED", "resumed with its lead");
   }
+  // 2.6.6: the old failure text goes with the resume – it was still shown as "Last error: lead stopped: idle … say
+  // resume" while the ticket ran again (26 Nov, KAN-90), and Teams answered "stalled"
+  updateTask(t.id, { error: null });
   return transition(t.id, "QUEUED", "resumed by user");
 }
 

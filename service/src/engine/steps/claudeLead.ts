@@ -92,6 +92,12 @@ ${rulesText()}`;
 // 2.3: each nudge re-reads the whole conversation – wait for helpers INSIDE the turn instead of ending it (was 25)
 export const LEAD_CONTINUATIONS = 6;
 export const CONTINUE_LEAD = "Carry on with the ticket. Nobody asked you or your helpers to stop: a result saying \"The user doesn't want to take this action right now\" was the runtime cancelling that call (R9) – run it again and send any helper that stopped for it back to work. Wait for your helpers' results inside this turn (their reports or the test output) instead of ending the turn, then continue with the next step. Use ask_user or request_plan_approval only when you need the user, and finish only when everything is built, reviewed and verified. This is not a request to stop.";
+/**
+ * 2.6.6 (G): after the watchdog stopped a silent session. A background command killed for lack of memory leaves its
+ * output file ending in "[killed]" and sends no notice – the helper and the lead then wait forever.
+ */
+export const CONTINUE_AFTER_IDLE = "You and your helpers were silent for a long time, so the session was stopped and is now continued. Most likely a background command (a test suite, a build) was KILLED because the computer ran low on memory: its output file ends with \"[killed]\" and no notice arrives. Check the output files of the background commands you and your helpers started; re-run any killed or unfinished one in the FOREGROUND, split into parts that each finish within about 8 minutes, with fewer parallel workers. Send any helper that is still waiting back to work. Then carry on with the ticket.";
+
 /** Shell output kept in the conversation (every later turn re-reads it); tests go through the compact tools. */
 export const LEAD_BASH_MAX_OUTPUT = "8000";
 /** A Claude usage / rate limit – continuing would only fail again. */
@@ -512,11 +518,26 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
     await ticketContext(lead),
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
+    machineRule(),
     news,
     handoffBlock(lead.id),
     design ? `## Design document (the parts the build needs; design_doc_section for the rest)\n${design}` : "",
     await projectKnowledge(parts, lead.id),
   ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * 2.6.6 (H): this computer's free memory right now and the parallel test workers it allows. On 26 Nov a `pytest -n 8`
+ * with coverage, started with ~2 GB free, was killed at once and KAN-90 stalled for 45 minutes. About 1.5 GB per worker,
+ * never more than half the cores, at most 4 (the brief tells the helpers).
+ */
+export function testWorkers(freeBytes = os.freemem(), cores = os.cpus().length): number {
+  return Math.max(1, Math.min(4, Math.floor(cores / 2), Math.floor(freeBytes / (1.5 * 1024 ** 3))));
+}
+export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length): string {
+  const gb = (freeBytes / 1024 ** 3).toFixed(1);
+  const w = testWorkers(freeBytes, cores);
+  return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Long runs in the foreground, split into parts of about 8 minutes.`;
 }
 
 /** What happened while the session slept – the prompt that resumes it. */
@@ -534,6 +555,7 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
   if (fb.length) lines.push(`## Feedback / requested changes from the user\n${fb.map((f: string) => `- ${f}`).join("\n")}\nApply this, then continue (ask for plan approval again only if the plan itself changes substantially).`);
   const a = latestApproval(lead.id, "implement_plan");
   if (a && a.state === "approved" && a.id !== seen.plan) lines.push("## Your plan is APPROVED\nBuild it now (subagents in parallel where it helps), review, verify every criterion, write the handoff_note for the pull-request fixes, then call finish.");
+  lines.push(machineRule());   // 2.6.6 (H): free memory changes during the day – say it again on every resume
   return { text: lines.join("\n\n"), seen: { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length, plan: a?.state === "approved" ? a.id : seen.plan } };
 }
 
@@ -555,9 +577,10 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const { profileOf } = await import("../testProfile.js");
   stopAgentsOnExit();
   const settings = loadSettings();
-  const ctrl = new AbortController();
+  // 2.6.6: replaceable – a silent stop (watchdog "idle") continues the same session once with a fresh controller
+  let ctrl = new AbortController();
   running.set(lead.id, ctrl);
-  const watch = agentWatchdog(ctrl);
+  let watch = agentWatchdog(ctrl);
   const env = agentEnv(settings.models.provider);
   if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = LEAD_BASH_MAX_OUTPUT;
   const dirs = parts.map((p) => p.worktree!).filter(Boolean);
@@ -586,8 +609,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   }
 
   const protectedBranches = [...new Set(parts.map((p) => getProject(p.project_id)?.github?.baseBranch).filter(Boolean) as string[]), "main", "master", "dev", "develop"];
-  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches }, (tool, input) => {
-    recordActivity(lead.id, "lead", "claude_lead", `${tool} ${typeof input?.file_path === "string" ? input.file_path : typeof input?.command === "string" ? String(input.command).slice(0, 80) : ""}`.trim());
+  // 2.6.6: who ran it (the lead or which helper) and how it ended – "Running kan90_env.sh" alone hid that 337 tests passed
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches }, (tool, input, response, agent) => {
+    recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
   const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead));
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
@@ -653,7 +677,21 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     // no outcome yet and the session can continue (ran out of turns / ended early): nudge it on, at most twice
     // L1: a lead that sent helpers off ends its turn to wait for them – keep it going (up to LEAD_CONTINUATIONS) while it
     // works; a usage limit or an error ends the run (the step reports it, "resume" continues the same session)
-    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !ctrl.signal.aborted && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+    let idleRetries = 0;
+    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+      if (ctrl.signal.aborted) {
+        // 2.6.6 (G): stopped for SILENCE (not by you: pause / cancel set no watchdog reason) – usually a helper waiting for
+        // a background test run that was killed for lack of memory (26 Nov, KAN-90). Continue the same session once.
+        if (watch.reason !== "idle" || idleRetries >= 1) break;
+        idleRetries++;
+        watch.stop();
+        ctrl = new AbortController();
+        running.set(lead.id, ctrl);
+        watch = agentWatchdog(ctrl);
+        logger.warn("lead was silent – continuing the same session once", { lead: lead.id });
+        run = await once(CONTINUE_AFTER_IDLE, run.sessionId);
+        continue;
+      }
       run = await once(CONTINUE_LEAD, run.sessionId);
     }
     return run;

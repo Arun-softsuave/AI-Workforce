@@ -47,7 +47,7 @@ test("2.6.5: every agent is told (R9); implementers start long commands in the b
   // helpers learn it from the hooks at the moment it happens (PostToolUseFailure / SubagentStop fire inside helpers too),
   // so their prompts stay small; every helper still carries the short rules line
   for (const [name, a] of Object.entries(LEAD_SUBAGENTS)) assert.ok(a.prompt.includes(RULES_SHORT), `${name} has the rules line`);
-  for (const name of ["backend-dev", "frontend-dev"]) if (LEAD_SUBAGENTS[name]) assert.match(LEAD_SUBAGENTS[name].prompt, /run_in_background/, `${name}: long commands in the background`);
+  for (const name of ["backend-dev", "frontend-dev"]) if (LEAD_SUBAGENTS[name]) assert.match(LEAD_SUBAGENTS[name].prompt, /FOREGROUND, split into parts/, `${name}: long runs in the foreground, in parts`);
   assert.match(LEAD_SYSTEM, /stopped by a "declined" call \(R9\): send it back to work/);
   for (const t of [AIW_RULES.R9, RULES_SHORT, LEAD_SYSTEM, CONTINUE_LEAD, CANCELLED_CONTEXT, CONTINUE_AFTER_CANCEL]) assert.doesNotMatch(t, /Claude Code/, "no product names in prompts");
   assert.match(CONTINUE_LEAD, /Nobody asked you or your helpers to stop/);

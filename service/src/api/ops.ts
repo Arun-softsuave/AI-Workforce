@@ -31,7 +31,15 @@ export function statusSnapshot() {
   };
 }
 
+/** The lead session's phase in plain words ("the lead session is building"). */
+const LEAD_PHASE: Record<string, string> = { understand: "understanding the ticket", plan: "planning", build: "building", review: "reviewing and verifying", verify: "reviewing and verifying", finish: "finishing" };
+function leadPhaseText(t: Task): string {
+  const p = String((t.data as any)?.lead?.livePhase ?? (t.data as any)?.lead?.phase ?? "");
+  return `the lead session is ${LEAD_PHASE[p] ?? "working on the ticket"}`;
+}
+
 const STEP_LABEL: Record<string, string> = {
+  claude_setup: "getting the folders and the brief ready", claude_handback: "final checks per repository", ticket_report: "writing the ticket report",
   prepare_workspace: "preparing the workspace", context_pack: "reading the project Brain", analyse: "analysing the requirements",
   plan: "planning", plan_review: "reviewing the plan", plan_gate: "waiting for plan approval", implement_test: "implementing and testing",
   reviews: "code / security / QA review", propose_memory: "noting what it learned", prepublish: "final checks (rebase, secret scan, tests)",
@@ -66,7 +74,9 @@ export function workspaceLead(t: Pick<Task, "data">): Task | undefined {
 export function taskNow(t: Task): { now: string; waitingFor?: string } {
   let total = 0, name = "";
   try { const pb = getPlaybook(t.playbook ?? ""); total = pb.steps.length; name = pb.steps[t.step_index]?.name ?? ""; } catch { /* not triaged yet */ }
-  const stepText = name ? `${STEP_LABEL[name] ?? name.replace(/_/g, " ")} (step ${t.step_index + 1} of ${total})` : "";
+  // 2.6.6: plain words only – "(step 2 of 8)" was the plugin's internal counter (the whole lead session is ONE step)
+  void total;
+  const stepText = name === "claude_lead" ? leadPhaseText(t) : name ? (STEP_LABEL[name] ?? name.replace(/_/g, " ")) : "";
   const attempt = name === "implement_test" && t.data.implementAttempt ? `, attempt ${t.data.implementAttempt} of ${t.data.implementLoops ?? 3}` : "";
   switch (t.state) {
     case "DETECTED": case "TRIAGED": return { now: "just picked up – sizing the work" };
