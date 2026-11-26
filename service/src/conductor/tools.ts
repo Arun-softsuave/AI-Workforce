@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { audit, db, getMeta } from "../core/db.js";
 import { clients } from "../connectors/registry.js";
 import { updateItem } from "../kernel/items.js";
-import { truncate } from "../core/util.js";
+import { clip as truncate } from "../core/util.js";
 import { loadSettings, updateSettings, loadProjects, upsertProject, engineVersion, type ProjectConfig, type TeamMember } from "../core/config.js";
 import { normaliseQuestions } from "../core/questions.js";
 import { listTasks, getTask, mergeData, transition, canTransition, stepsFor, type Task } from "../engine/tasks.js";
@@ -989,13 +989,52 @@ export function toolStatus(args: ToolArgs): ToolResult {
     if (t) return said([withConflict(t), treeLines(t)].filter(Boolean).join("\n\n"));
     return said(`I don't have anything for ${ref}. Say "plan for ${ref}" to start it.`);
   }
-  const conflicts = conflictSection();
-  // J2: one line per item; what waits on you and what is blocked first
+  // 2.6.1: PR conflicts only when the question is about PRs / conflicts / CI – not in front of every status answer
+  const aboutPrs = /\b(pr|prs|pull|conflict|conflicts|merge|merged|rebase|ci|checks?)\b/i.test(`${args.query ?? ""} ${args.text ?? ""}`);
+  const conflicts = aboutPrs ? conflictSection() : "";
+  // J2: one line per item with its NAME; what waits on you and what is blocked first
   const active = listTasks({ states: [...ACTIVE_STATES] }).filter((t) => t.kind !== "part" && !(t as any).parent_id);
-  if (!active.length) return said([conflicts, isPaused() ? "⏸️ Paused – nothing is in progress." : "Nothing is in progress right now."].filter(Boolean).join("\n\n"));
+  if (!active.length) return said([conflicts, isPaused() ? "Paused – nothing is in progress." : "Nothing is in progress right now."].filter(Boolean).join("\n\n"));
   const rank = (t: Task) => taskNow(t).waitingFor ? 0 : ["BLOCKED", "PAUSED", "FAILED_PUBLISH", "STALE"].includes(t.state) ? 1 : 2;
-  const lines = active.sort((a, b) => rank(a) - rank(b)).slice(0, 10).map((t) => `- **${refOf(t)}** – ${taskNow(t).now}`);
-  return said(`${conflicts ? `${conflicts}\n\n` : ""}📋 **${inboxSummaryLine()}**${isPaused() ? " · ⏸️ paused" : ""}\n\n${lines.join("\n")}${active.length > 10 ? `\n- and ${active.length - 10} more` : ""}`);
+  const lines = active.sort((a, b) => rank(a) - rank(b)).slice(0, STATUS_MAX).map((t, n) => `${n + 1}. ${itemLine(t)}`);
+  return said([
+    conflicts,
+    `${inboxSummaryLine()}${isPaused() ? " · paused" : ""}`,
+    lines.join("\n") + (active.length > STATUS_MAX ? `\n…and ${active.length - STATUS_MAX} more on the dashboard` : ""),
+  ].filter(Boolean).join("\n\n"));
+}
+
+const STATUS_MAX = 30;
+/** "KAN-63 – Approve or return – waiting for your Start": key, name and where it is. */
+function itemLine(t: Task): string {
+  const name = t.title ? ` – ${truncate(t.title.replace(/^\[?[A-Z][A-Z0-9]*-\d+\]?\s*[:–-]?\s*/i, ""), 60)}` : "";
+  return `${refOf(t)}${name} – ${taskNow(t).now}`;
+}
+
+/**
+ * 2.6.1: "which tickets are not started in this sprint?" – every ticket of the sprint (Jira) with its name, its Jira
+ * status and where the plugin is with it. `which` = "current" or a sprint number / name.
+ */
+async function sprintStatus(query: string): Promise<ToolResult> {
+  const jira = clients.jira();
+  if (!jira) return said("Jira isn't connected, so I can't read the sprint.", false);
+  const { sprintIssuesOf } = await import("../connectors/jira.js");
+  const which = /sprint\s*(\d+)/i.exec(query)?.[1] ?? "";
+  const keys = [...new Set(loadProjects().flatMap((p) => p.jira?.keys ?? []))];
+  const out: string[] = [];
+  for (const k of keys) {
+    try {
+      const r = await sprintIssuesOf(jira, k, which || "current", 100);
+      if (!r.issues.length) continue;
+      out.push(`Sprint ${r.sprint?.name ?? (which || "current")} (${k}) – ${r.issues.length} tickets:`);
+      r.issues.forEach((i, n) => {
+        const local = tasksOfTicket(i.key).filter((t) => t.kind !== "part" && !(t as any).parent_id)[0] ?? taskFor(i.key);
+        const plugin = local ? `plugin: ${taskNow(local).now}` : "plugin: not picked up (not assigned to you, or not seen yet)";
+        out.push(`${n + 1}. ${i.key} – ${truncate(i.title, 70)} – Jira: ${i.status}${i.assigneeName ? ` – ${i.assigneeName}` : ""} – ${plugin}`);
+      });
+    } catch (e: any) { out.push(`${k}: couldn't read the sprint (${truncate(e.message ?? String(e), 100)})`); }
+  }
+  return said(out.length ? out.join("\n") : `I found no ${which ? `sprint "${which}"` : "active sprint"} in ${keys.join(", ") || "your projects"}.`, out.length > 0);
 }
 
 /** Status by tree (v2 batches, epics, sprints): one line per child. */
@@ -1075,7 +1114,7 @@ export async function runTool(call: ToolCall, ctx: ToolCtx): Promise<ToolResult>
       case "review": r = await toolReview(args, ctx); break;
       case "qa": r = await toolQa(args, ctx); break;
       case "adopt": r = await toolAdopt(args, ctx); break;
-      case "status": r = toolStatus(args); break;
+      case "status": r = !args.ref && /\bsprint\b/i.test(String(args.query ?? "")) ? await sprintStatus(String(args.query)) : toolStatus(args); break;
       case "explain": r = await toolExplain(args, ctx); break;
       case "lookup": r = await toolLookup(args, ctx); break;
       case "plugin_help": r = await toolPluginHelp(args, ctx); break;

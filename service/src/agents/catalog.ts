@@ -461,7 +461,7 @@ export const AGENT_EFFORT: Record<string, Effort> = {
   "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", "ci-explainer": "medium", reporter: "medium", "report-writer": "medium",
   explorer: "high", lead: "high", planner: "high", "lead-planner": "high", contract: "high", implementer: "high",
   // the Teams Conductor (conductor/conductor.ts registers its definition in AGENTS) and its small history summariser
-  conductor: "medium", "chat-summary": "low",
+  conductor: "medium", "chat-summary": "low", "teams-compose": "medium",
   // Wave 4 (definitions next to their steps, registered into AGENTS by engine/steps/index.ts)
   "goldfish-readiness": "medium", "goldfish-critic": "medium", "design-check": "medium",
   "scope-planner": "high", "overlap-checker": "low", "scope-reviewer": "medium", "epic-checker": "medium",
@@ -476,7 +476,7 @@ export const AGENT_EFFORT: Record<string, Effort> = {
 export const AGENT_MAX_TURNS: Record<string, number> = {
   triage: 2, intent: 2, "image-describer": 2, "rules-writer": 2, "memory-keeper": 3, reporter: 3, "report-writer": 3,
   reviewer: 3, "plan-reviewer": 3, "doc-reader": 3,
-  conductor: 2, "chat-summary": 1,
+  conductor: 2, "chat-summary": 1, "teams-compose": 2,
   "goldfish-readiness": 2, "goldfish-critic": 2, "design-check": 8, "scope-planner": 1, "overlap-checker": 1, "scope-reviewer": 1, "epic-checker": 1,
   auditor: 12, "gap-analyst": 10, "review-learner": 1, knowledge: 6, distiller: 1,
   "criteria-verifier": 15, "gap-classifier": 1, "criteria-writer": 1,

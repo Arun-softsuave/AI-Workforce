@@ -400,6 +400,7 @@ export class MockRunner implements Runner {
         return { calls: msg ? [{ tool: "lookup", args: { query: msg } }] : [], reply: "", needResults: false };
       }
       case "chat-summary": return { summary: "" };
+      case "teams-compose": return { reply: "" };
       // ----- multi-repository lead (offline): routes by repository names + ticket keywords, builds the producer first
       case "explorer": {
         const ids = (/Repository ids: (.+)/.exec(p)?.[1] ?? "").split(",").map((x) => x.trim()).filter(Boolean);

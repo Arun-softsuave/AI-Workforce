@@ -16,7 +16,8 @@ import { createTask, getTask, transition, mergeData, type Task } from "../engine
 import { requestApproval } from "../approvals/approvals.js";
 import { logChat, setFocus, clearFocus } from "../notify/chatLog.js";
 import { recordSent } from "../intake/teamsMessage.js";
-import { setCloner } from "../conductor/tools.js";
+import { setCloner, runTool } from "../conductor/tools.js";
+import { clip } from "../core/util.js";
 import { activeDirectives } from "../conductor/directives.js";
 import { find, keysIn, jiraLinkKeys, branchesIn } from "../conductor/find.js";
 import { CONDUCTOR_SYSTEM, MAX_PROMPT_CHARS } from "../conductor/conductor.js";
@@ -462,7 +463,8 @@ test("a teammate's PR named loosely: the Conductor asks review with the ticket i
 test("J2: status – fast for 'status?', the Conductor for 'how are the others doing?'", async () => {
   assert.match(await sayFast("status?"), /KAN-/);
   const r = await sayModel("how are the others doing?", { calls: [{ tool: "status", args: {} }] });
-  assert.match(r, /\*\*KAN-\d+\*\*/);
+  assert.match(r, /KAN-\d+ – Ticket KAN-\d+ – /, "each line names the ticket");
+  assert.doesNotMatch(r, /truncated \d+ chars/);
 });
 
 test("J8: 'why did you …' is explained from the plan and the history (no extra model call)", async () => {
@@ -530,6 +532,56 @@ test("budget: every Conductor turn stays under ~12k input tokens", () => {
     assert.ok(c.prompt.length <= MAX_PROMPT_CHARS + 50);
     assert.equal(c.tier, "medium");
   }
+});
+
+// ---------------------------------------------------------------- 2.6.1: replies to questions are written by the model
+
+test("2.6.1: a question answered by read tools gets its reply written by the model, from facts with names and no PR-conflict block", async () => {
+  const seen: AgentRequest[] = [];
+  (runner as any).overrides["teams-compose"] = (req: AgentRequest) => { seen.push(req); return { reply: "2 tickets wait for you:\n1. **KAN-1** – Ticket KAN-1 – waiting for your answer" }; };
+  try {
+    const r = await sayModel("which tickets are waiting for me?", { calls: [{ tool: "status", args: {} }] });
+    assert.equal(seen.length, 1, "one reply-writer call");
+    assert.match(r, /^2 tickets wait for you:/m);
+    assert.doesNotMatch(r, /say "more"/);
+    assert.match(seen[0].prompt, /Ticket KAN-\d+/, "the writer sees the ticket names");
+    assert.doesNotMatch(seen[0].prompt, /PR conflicts/, "conflicts only when asked about PRs");
+    assert.match(seen[0].prompt, /OWNER MESSAGE:\nwhich tickets are waiting for me\?/);
+    // a lone lookup is already a model's answer: not rewritten
+    const n = seen.length;
+    const l = await sayModel("how do refunds work in our code?", { calls: [{ tool: "lookup", args: { query: "refunds" } }] });
+    assert.equal(seen.length, n);
+    assert.match(l, /Refunds go through src\/services\/refund.ts/);
+  } finally { delete (runner as any).overrides["teams-compose"]; }
+});
+
+test("2.6.1: the writer failing falls back to the tools' own text", async () => {
+  (runner as any).overrides["teams-compose"] = () => ({ reply: "" });
+  try {
+    const r = await sayModel("what's going on with my tickets?", { calls: [{ tool: "status", args: {} }] });
+    assert.match(r, /KAN-\d+ – Ticket KAN-\d+ – /);
+  } finally { delete (runner as any).overrides["teams-compose"]; }
+});
+
+test("2.6.1: status query 'sprint' lists every sprint ticket with its name, Jira status and where the plugin is", async () => {
+  const before = clients.jira;
+  const sprintIssue = (key: string, title: string, status: string): WorkItem => ({ ...issue("KAN-64")!, id: `id-${key}`, key, title, status });
+  const jql: string[] = [];
+  clients.jira = () => ({ ...(before() as any), search: async (q: string) => { jql.push(q); return q.includes("openSprints") && q.includes("KAN") ? [sprintIssue("KAN-901", "Approve or return", "To Do"), sprintIssue("KAN-902", "Approval policy", "In Progress")] : []; } }) as any;
+  try {
+    const r = await runTool({ tool: "status", args: { query: "sprint" } } as any, { who: "test", original: "which tickets are not started in this sprint?" } as any);
+    assert.ok(jql.some((q) => /sprint in openSprints\(\)/.test(q)), jql.join(" | "));
+    assert.match(r.reply, /1\. KAN-901 – Approve or return – Jira: To Do – .*plugin: not picked up/);
+    assert.match(r.reply, /2\. KAN-902 – Approval policy – Jira: In Progress/);
+  } finally { clients.jira = before; }
+});
+
+test("2.6.1: clip cuts text for people at a word with an ellipsis – never the [truncated N chars] marker", () => {
+  const c = clip("Merging dev into the branch failed because two files changed on both sides and need a decision", 40);
+  assert.ok(c.length <= 40, c);
+  assert.match(c, /…$/);
+  assert.doesNotMatch(c, /truncated/);
+  assert.equal(clip("short", 40), "short");
 });
 
 test("replay count: at least 40 messages went through the real poller", () => {

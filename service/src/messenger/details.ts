@@ -70,7 +70,7 @@ export function detailsNotice(ref: string): { kind: string; taskRef?: string; ti
 
 const MORE_KEY = "chat.moreText";
 /** Most lines of a chat reply before the rest waits behind "more" (questions and "more" itself are never cut). */
-export const CHAT_MAX_LINES = 12;
+export const CHAT_MAX_LINES = 30;
 
 /**
  * A long reply (a status list, a long answer) is shortened to its first lines plus "say more"; the rest is kept

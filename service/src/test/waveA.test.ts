@@ -116,12 +116,12 @@ test("R-MSG: a budget per kind – short status updates, longer plans (questions
   for (const [k, t] of Object.entries(TEMPLATES)) if (t.maxLines) assert.ok(t.maxLines <= 30, `${k}: ${t.maxLines}`);
   assert.ok(templateFor("info").maxLines <= 12 && templateFor("approval_needed").maxLines >= 20);
   assert.equal(templateFor("needs_info").maxLines, 0);
-  const long = ["**Status**", ...Array.from({ length: 30 }, (_, i) => `- KAN-${i}: building`)].join("\n");
+  const long = ["**Status**", ...Array.from({ length: 60 }, (_, i) => `- KAN-${i}: building`)].join("\n");
   const short = shortenReply(long);
-  assert.ok(short.split("\n").length <= 15, short);
+  assert.ok(short.split("\n").length <= 33, short);
   assert.match(short, /say "more"/);
   const rest = moreReply("more")!;
-  assert.match(rest, /KAN-2\d/);
+  assert.match(rest, /KAN-5\d/);
   assert.equal(shortenReply("Reply 1 to approve\n" + Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n")).includes("say \"more\""), false, "a reply with choices is never cut");
   db().prepare("DELETE FROM meta WHERE key='chat.moreText'").run();
   assert.equal(moreReply("more"), undefined);

@@ -12,6 +12,20 @@ export function truncate(s: string, max: number): string {
 }
 
 /**
+ * 2.6.1: a short text for PEOPLE (Teams, Jira): cut at a word (or sentence) boundary with "…" – never the
+ * "[truncated N chars]" marker, which is only for prompts and logs.
+ */
+export function clip(s: string, max: number): string {
+  if (!s) return "";
+  if (s.length <= max) return s;
+  const head = s.slice(0, Math.max(1, max - 1));
+  const sentence = Math.max(head.lastIndexOf(". "), head.lastIndexOf("; "));
+  if (sentence >= max * 0.6) return head.slice(0, sentence + 1);
+  const space = head.lastIndexOf(" ");
+  return `${(space >= max * 0.6 ? head.slice(0, space) : head).replace(/[\s,;:–-]+$/u, "")}…`;
+}
+
+/**
  * 2.4: keep the START and the END, cut the middle – for text whose end matters (the newest reply of a thread, the
  * last lines of a log, the end of a comment). `headShare` of the room goes to the start.
  */
