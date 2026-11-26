@@ -437,6 +437,12 @@ export async function startCiServices(services: { name: string; image: string; e
       docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, s.image], 15 * 60_000);
       names.push(name);
       for (const p of s.ports) for (let i = 0; i < 90 && !(await reachable("127.0.0.1", map.get(p.host)!)); i++) await new Promise((r) => setTimeout(r, 1000));
+      // 2.6.6: a service that never opened its port is not ready (26 Nov: clamd downloads its virus database for minutes
+      // before it listens, the job ran anyway and KAN-90 was "stuck" on "connection refused"). The job is then NOT run on
+      // this computer – listed as left to GitHub CI – instead of failing the change.
+      for (const p of s.ports) {
+        if (!(await reachable("127.0.0.1", map.get(p.host)!))) throw Object.assign(new Error(`${s.name} (${s.image}) did not answer on port ${p.container} within 90 s – GitHub CI runs this job with its own service`), { notReady: true });
+      }
       // a database answers on its port a moment before it accepts logins: ask it when the image has the tool
       for (let i = 0; i < 30; i++) {
         try { docker(["exec", name, "pg_isready"], 10_000); break; } catch (e: any) { if (/executable file not found|not found in \$PATH|OCI runtime/i.test(String(e.stderr ?? e.message))) break; }
@@ -448,6 +454,7 @@ export async function startCiServices(services: { name: string; image: string; e
     return { env, stop };
   } catch (e: any) {
     stop();
+    if (e?.notReady) return { error: String(e.message) };
     return { error: `the job's services could not start: ${String(e.stderr ?? e.message).split("\n").filter(Boolean).pop()}` };
   }
 }

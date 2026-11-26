@@ -88,6 +88,13 @@ test("2.6.6: the stop after three cancelled reads (KAN-90, 19:23) is recognised;
   ]) assert.equal(stoppedForCancel(said), false, said);
 });
 
+test("2.6.6: coverage data files never go into a change (cov-data-clamav, KAN-90); real source files with that word do", async () => {
+  const { classifyFile } = await import("../brain/standards.js");
+  for (const f of ["cov-data-clamav", ".coverage.shard1", "backend/.coverage.ci-3", "kan90.coverage", "coverage-data"]) assert.equal(classifyFile(f, undefined, false).kind, "junk", f);
+  for (const f of ["app/coverage_data.py", "src/lib/coverage-data.ts", "docs/coverage_data.md"]) assert.notEqual(classifyFile(f, undefined, false).kind, "junk", f);
+  assert.equal(classifyFile("cov-data-clamav", undefined, true).kind, "source", "a file the team already has is never removed");
+});
+
 test("2.6.6 (f)+(g)+(h)+(i): desk session cap, silent-stop continuation, workers from free memory, no step counter", () => {
   assert.ok(DESK_MAX_RESUME_TOKENS > 0 && DESK_MAX_RESUME_TOKENS <= 200_000);
   assert.match(CONTINUE_AFTER_IDLE, /\[killed\]/);

@@ -224,6 +224,9 @@ export const NEVER_PUSH: { re: RegExp; why: string }[] = [
   { re: /\.ipynb$/i, why: "notebook" },
   { re: /(^|\/)(coverage|htmlcov|\.pytest_cache|\.mypy_cache|\.ruff_cache|playwright-report|test-results|\.nyc_output)\//i, why: "test / coverage output" },
   { re: /(^|\/)(\.coverage|coverage\.xml|junit\.xml|lcov\.info)$/i, why: "coverage report" },
+  // 2.6.6: coverage DATA files under any name a CI job gives them (COVERAGE_FILE=cov-data-clamav, .coverage.shard1 …) –
+  // a 225 KB SQLite file went into KAN-90's backend branch on 26 Nov
+  { re: /(^|\/)(\.coverage\.[^/]+|\.?cov(erage)?[-_.]data(?![^/]*\.(py|ts|tsx|js|jsx|mjs|cjs|go|rb|java|kt|cs|rs|php|json|md|ya?ml))[^/]*|[^/]+\.coverage)$/i, why: "coverage data file" },
   { re: /(^|\/)(\.DS_Store|Thumbs\.db)$/i, why: "system file" },
   { re: /(^|\/)\.(vscode|idea)\//i, why: "editor settings" },
   { re: /(^|\/)\.ai-workforce\//i, why: "AI Workforce working files" },
