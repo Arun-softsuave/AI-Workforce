@@ -231,6 +231,11 @@ test("scheduler: item states, pause, retry and one job per item give plain reaso
   const rb = job("H", { type: "rebase" });
   const w2 = decide(L, snap({ items: [item("H", { state: "PR_OPEN" })], queued: [rb, q.H2], active: [job("H", { state: "waiting", type: "comment_fix" })] }));
   assert.deepEqual(ids(w2.start), [rb.id]);
+  // 2.6.3: the PR merged → closing never waits behind a CI fix that waits for an answer (KAN-54 sat "PR open" for 3 days)
+  const cl = job("H", { type: "close" });
+  const w2b = decide(L, snap({ items: [item("H", { state: "MERGED" as any })], queued: [cl], active: [job("H", { state: "waiting", type: "ci_fix" })] }));
+  const w2c = decide(L, snap({ items: [item("H", { state: "PR_OPEN" })], queued: [cl], active: [job("H", { state: "waiting", type: "ci_fix" })] }));
+  assert.ok(ids(w2b.start).includes(cl.id) || ids(w2c.start).includes(cl.id), "the close job starts beside the waiting job");
   // a RUNNING job still keeps everything else waiting, repair jobs included
   const w3 = decide(L, snap({ items: [item("H", { state: "PR_OPEN" })], queued: [job("H", { type: "ci_fix" })], active: [job("H", { state: "running", type: "comment_fix" })] }));
   assert.deepEqual(w3.start, []);

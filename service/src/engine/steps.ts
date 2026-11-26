@@ -227,11 +227,42 @@ function docWrite(fn: () => unknown): void {
   } catch (e: any) { logger.error("design document write failed", { error: e?.message }); }
 }
 /**
+ * 2.6.3: is `branch` already part of `base` on the remote (merged), or gone from the remote (merged and deleted, or
+ * closed)? Then nothing may be stacked on it. Fetches both refs first; unknown (no network) = not merged.
+ */
+export function branchMerged(repo: string, branch: string, base: string): boolean {
+  try {
+    if (!fs.existsSync(repo)) return false;
+    G.git(repo, ["fetch", "-q", "origin", base], { allowFail: true });
+    const fetched = G.git(repo, ["fetch", "-q", "origin", branch], { allowFail: true });
+    const remote = G.git(repo, ["ls-remote", "--heads", "origin", branch]).trim();   // throws without network → "not merged"
+    void fetched;
+    if (!remote) {
+      // gone from GitHub: merged-and-deleted only when its last known commit (local branch or the old remote-tracking
+      // ref) is already inside the base; never pushed, or closed unmerged, keeps the stack
+      const tip = G.git(repo, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${branch}`], { allowFail: true }).trim()
+        || G.git(repo, ["rev-parse", "--verify", "-q", `refs/heads/${branch}`], { allowFail: true }).trim();
+      if (!tip) return false;
+      G.git(repo, ["merge-base", "--is-ancestor", tip, `origin/${base}`]);
+      return true;
+    }
+    G.git(repo, ["merge-base", "--is-ancestor", `origin/${branch}`, `origin/${base}`]);
+    return true;                                                                    // exit 0: fully contained in base
+  } catch { return false; }
+}
+
+/**
  * W7 / W8 stacked PRs: a child that needs its parent's work branches from the parent's branch and opens its PR against
  * it (close.ts retarget_stacked moves it to the base branch after the parent merges). Undefined = the base branch.
  */
 export async function stackBaseOf(t: Task): Promise<string | undefined> {
-  if (t.data.stackBase?.branch) return String(t.data.stackBase.branch);
+  // 2.6.3: a stack is only valid while the parent's branch is NOT merged yet. The plugin's own record of the parent's
+  // PR can be stale (26 Nov: KAN-54's PR merged on 23 Nov still read "PR open", so KAN-90 was stacked on it) – git decides.
+  if (t.data.stackBase?.branch) {
+    const p = getProject(t.project_id);
+    if (p?.local?.path && branchMerged(p.local.path, String(t.data.stackBase.branch), p.github?.baseBranch ?? "main")) return undefined;
+    return String(t.data.stackBase.branch);
+  }
   if (!(t as any).parent_id && !(t as any).root_id && !t.data.scope) return undefined;
   try { const { stackBaseFor } = await import("./steps/scope.js"); return stackBaseFor(t.id)?.branch; } catch { return undefined; }
 }
@@ -534,7 +565,8 @@ async function overlapCheck(ctx: StepCtx, wt: string): Promise<StepResult | unde
     return { status: "later", reason, retryAt: new Date(Date.now() + 60 * 60_000).toISOString(), waitsOn: hit.id };
   }
   if (ctx.task.data.waitsOnItem) ctx.save({ waitsOnItem: null });
-  if (hit?.prOpen && hit.branch && G.headSha(wt) === ctx.task.data.baseSha) {
+  // 2.6.3: never stack on a branch that is already merged (the record of its PR can be stale) – build on the base
+  if (hit?.prOpen && hit.branch && G.headSha(wt) === ctx.task.data.baseSha && !branchMerged(ctx.project.local.path, hit.branch, ctx.project.github?.baseBranch ?? "main")) {
     const repo = ctx.project.local.path;
     const target = G.resolveBase(repo, hit.branch);
     G.git(wt, ["reset", "--hard", "-q", target.ref]);

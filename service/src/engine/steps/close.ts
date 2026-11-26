@@ -114,6 +114,13 @@ export const CLOSE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
   async close_item(ctx) {
     const it = getItem(ctx.task.id);
     if (!it) return { status: "done", note: "item gone" };
+    // 2.6.3: the PR is merged / closed – the item's other jobs still waiting (a CI fix waiting for an answer, a queued
+    // rebase) have nothing left to do: end them so they never hold the item or ask you again
+    try {
+      const ended = db().prepare("UPDATE jobs SET state='cancelled', error=?, updated_at=? WHERE item_id=? AND type<>'close' AND state IN ('waiting','queued')")
+        .run("the PR was merged or closed – nothing left to do", new Date().toISOString(), it.id);
+      if (Number(ended.changes)) audit("service", "jobs.ended_on_close", it.id, { n: Number(ended.changes) });
+    } catch { /* best effort */ }
     const pr = prOf(it, ctx.project);
     const ref = refOf(it);
     const s = loadSettings();

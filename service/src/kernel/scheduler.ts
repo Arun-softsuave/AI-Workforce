@@ -213,7 +213,10 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
     if (busyItems.has(job.item_id)) { hold(job, "item_busy", "waiting for its current job"); continue; }
     // a job waiting for you never silently blocks keeping the PR healthy: rebase / CI fixes run in their own folder
     const w = waitingOn.get(job.item_id);
-    if (w && !REPAIR_JOBS.includes(job.type)) { hold(job, "item_busy", `waiting behind ${w.type.replace(/_/g, " ")} (it waits for you)`); continue; }
+    // 2.6.3: closing after the PR merged / closed never waits behind a question – that question is moot now (26 Nov:
+    // KAN-54's and KAN-79's close jobs sat queued for 3 days behind a CI fix waiting for an answer, so both still read
+    // "PR open", and KAN-90 was stacked on KAN-54's long-merged branch)
+    if (w && !REPAIR_JOBS.includes(job.type) && job.type !== "close") { hold(job, "item_busy", `waiting behind ${w.type.replace(/_/g, " ")} (it waits for you)`); continue; }
 
     // 5. waves: unmet depends_on (stacked on a PR that is open is enough)
     if (limits.honourEdges) {
