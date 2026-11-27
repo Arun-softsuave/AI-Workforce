@@ -17,7 +17,9 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean; ex
     return out;
   } catch (e: any) {
     if (opts.allowFail) return "";
-    const msg = String(e.stderr ?? e.message).replace(/AUTHORIZATION: basic \S+/gi, "AUTHORIZATION: ***");
+    // 27 Nov (KAN-90): hooks such as pre-commit write their verdict to stdout – keep it, or a refused commit says nothing
+    const out = String(e.stdout ?? "").trim();
+    const msg = [String(e.stderr ?? e.message).trim(), out].filter(Boolean).join("\n").replace(/AUTHORIZATION: basic \S+/gi, "AUTHORIZATION: ***");
     throw new GitError(`git ${args[0]} failed: ${msg.trim()}`);
   }
 }

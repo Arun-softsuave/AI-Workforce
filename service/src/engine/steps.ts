@@ -14,6 +14,7 @@ import { syncHandbookInto } from "../brain/handbook.js";
 import { lessonsBlock, lessonsFromConflict, lessonsFromEnvironment, lessonsFromFlaky, lessonsFromIntegration, noteReviewFindings, verifyLessons } from "../brain/lessons.js";
 import { loadCodeMap } from "../brain/codemap.js";
 import * as G from "../git/git.js";
+import { commitMerge } from "../git/hookGate.js";
 import { scanDiff } from "../git/secretScan.js";
 import { scanMoney, numericFindingText } from "../git/numericScan.js";
 import { clients } from "../connectors/registry.js";
@@ -655,6 +656,13 @@ export async function routeSpecGaps(ctx: StepCtx, raw: unknown, slots: number): 
 /** The reason text for a conflict too big to resolve without an OK (prepublish turns it into the offer). */
 const BIG_CONFLICT = "bigger than I resolve without your OK";
 
+/** 27 Nov (KAN-90): a merge committed without the local hooks (they named only the base branch's own files) is recorded and shown. */
+function noteHookBypass(ctx: StepCtx, bypassed?: { hooks: string[]; files: string[] }): void {
+  if (!bypassed) return;
+  audit("service", "prepublish.base_hook_bypass", ctx.task.id, bypassed);
+  ctx.save({ baseHookBypass: bypassed }); // shown in the PR approval's warnings (prepublish)
+}
+
 async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, baseBranch: string): Promise<true | string> {
   const { conflictStats, isSimpleConflict, mustStayWithYou } = await import("./steps/rebase.js");
   const msg = commitMessageFor(ctx.project.conventions, jiraKey(ctx.task) || "", "chore", `merge ${baseBranch} into ${ctx.task.branch ?? "the branch"}`, []);
@@ -662,7 +670,15 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   try { G.git(wt, ["merge", "--no-ff", "-m", msg, baseRef]); return true; } catch (e: any) { error = String(e?.message ?? e); }
   const names = G.git(wt, ["diff", "--name-only", "--diff-filter=U"], { allowFail: true }).split("\n").map((s) => s.trim()).filter(Boolean);
   const abort = (why: string) => { G.git(wt, ["merge", "--abort"], { allowFail: true }); return why; };
-  if (!names.length) return abort(/hook|Failed/i.test(error) ? "the git hook refused the merge commit" : "git refused the merge");
+  if (!names.length) {
+    // 27 Nov (KAN-90): a merge with no conflicts that a hook refused is still pending – the same base-only rule applies
+    if (G.git(wt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { allowFail: true })) {
+      const done = commitMerge(wt, msg, baseRef);
+      if (done.ok) { noteHookBypass(ctx, done.bypassed); return true; }
+      return abort(done.reason);
+    }
+    return abort(/hook|Failed/i.test(error) ? `the git hook refused the merge: ${truncate(error.replace(/\s+/g, " "), 300)}` : "git refused the merge");
+  }
   // 21 Nov (lessons): which files conflict with the base (resolved or not) – the seen count in the Brain says how often
   try { lessonsFromConflict(ctx.project, { files: names, base: baseBranch, source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* never breaks the merge */ }
   const files = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary */ } return { path: p, ...conflictStats(t) }; });
@@ -687,7 +703,10 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   const left = files.filter((f) => { try { return /^(<<<<<<<|>>>>>>>)( |$)/m.test(fs.readFileSync(path.join(wt, f.path), "utf8")); } catch { return true; } });
   if (left.length) return abort("some conflicts could not be resolved safely");
   if (attributionInDiff(G.git(wt, ["diff", "HEAD", "--", ...names], { allowFail: true })).length) return abort("the resolution mentioned AI authorship");
-  try { G.git(wt, ["add", "-A"]); G.git(wt, ["commit", "--quiet", "-m", msg]); } catch { return abort("the git hook refused the merge commit"); }
+  try { G.git(wt, ["add", "-A"]); } catch (e: any) { return abort(`git could not stage the resolution: ${truncate(String(e?.message ?? e), 200)}`); }
+  const done = commitMerge(wt, msg, baseRef);
+  if (!done.ok) return abort(done.reason);
+  noteHookBypass(ctx, done.bypassed);
   audit("service", "prepublish.conflict_resolved", ctx.task.id, { files: names });
   ctx.save({ baseConflictResolved: names, baseConflictAsked: null });
   return true;
@@ -2459,6 +2478,7 @@ export const STEPS: Record<string, StepFn> = {
     if (g.rounds) warnings.push(`The final checks needed ${g.rounds} fix round${g.rounds > 1 ? "s" : ""} – fixed and re-tested before the PR`);
     { const { ciNotCheckedLocally, detectCiPipeline } = await import("../brain/ciPipeline.js"); const notHere = [...ciNotCheckedLocally(detectCiPipeline(wt) ?? ctx.project.conventions?.ci, prChangedFiles(ctx, wt)), ...(g.notRun ?? [])];
       if (notHere.length) warnings.push(`CI checks not run on this computer (secrets or scans – watched on the PR; the change's secrets are checked by the built-in scanner): ${[...new Set(notHere)].join(", ")}`); }
+    { const hb = ctx.task.data.baseHookBypass; if (hb) warnings.push(`The repo's commit hook (${(hb.hooks ?? []).join(", ") || "pre-commit"}) flagged only files that came from the base branch unchanged (${(hb.files ?? []).slice(0, 3).join(", ")}) – the merge was committed without the local hooks; GitHub CI still checks the PR`); }
     if (ctx.task.data.testsUnavailable) warnings.push(`Not tested on this computer: ${ctx.task.data.testsUnavailable.reason}`);
     if (stray.length) warnings.push(`Left out of the PR: ${stray.map((x) => `${x.file} (${x.why})`).join("; ")}`);
     if (outOfScope.length) warnings.push(`Put back as they were (outside your rules): ${outOfScope.map((v) => `${v.file} – ${v.why}`).join("; ")}`);

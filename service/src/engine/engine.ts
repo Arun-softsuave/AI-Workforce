@@ -798,7 +798,11 @@ export function resumeTask(ref: string): Task | undefined {
   // 21 Nov: what the pause waited for (data.blocked) goes too – a stale marker would let a later pause be resumed for it
   const patch: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pushRefused: null, pausedByUser: null, pausedUntil: null, ...(t.state === "PAUSED" ? { blocked: null } : {}) };
   if (/budget/i.test(t.error ?? "")) patch.budgetExtensions = (t.data.budgetExtensions ?? 1) + 1;
+  // 2.6.8 (KAN-90): a pause after YOUR resume is news even when its reason starts like the last one – the pause message's
+  // dedupe key carries this count (stepRun.ts pause); a part's resume counts on its lead, which sends the message
+  patch.userResumes = (t.data.userResumes ?? 0) + 1;
   mergeData(t.id, patch);
+  if (t.kind === "part" && t.data.leadId) { const lead = getTask(t.data.leadId); if (lead) mergeData(lead.id, { userResumes: (lead.data.userResumes ?? 0) + 1 }); }
   // resuming a lead resumes the part that stopped it
   for (const p of partsOf(t.id).filter((x) => ["PAUSED", "FAILED"].includes(x.state))) {
     const pp: Record<string, any> = { retryAt: null, errorCount: 0, stuck: null, pausedByUser: null, pausedWith: null, pausedUntil: null, ...(p.state === "PAUSED" ? { blocked: null } : {}) };

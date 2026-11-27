@@ -1,7 +1,7 @@
 import { requiredDecisionChannel, type ProjectConfig, type Settings } from "../core/config.js";
 import type { Question } from "../core/questions.js";
 import { logger } from "../core/log.js";
-import { truncate } from "../core/util.js";
+import { truncate, sha256 } from "../core/util.js";
 import type { Runner } from "../agents/runner.js";
 import { makeAgentCaller, type StepCtx, type StepResult, type WaitsFor } from "./steps.js";
 import { getTask, transition, mergeData, updateTask, addUsage, endStep, type Task } from "./tasks.js";
@@ -92,7 +92,7 @@ export async function pause(task: Task, reason: string, wait: PauseWait = {}): P
   const ref = t.source_ref ?? t.id;
   const title = /^Stuck:/.test(reason) ? `🛑 ${ref} is stuck` : /^Can't push to /.test(reason) ? `⚠️ ${ref}: can't push` : `${ref} paused`;
   const body = /^Stuck:/.test(reason) ? reason.replace(/^Stuck:\s*/, "Failed: ") : reason;
-  await notify({ kind: "paused", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `${t.run_no}:${t.step_index}:${reason.slice(0, 40)}`, title, body, url: t.data.ticket?.url });
+  await notify({ kind: "paused", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `${t.run_no}:${t.step_index}:${sha256(reason).slice(0, 16)}:${t.data.userResumes ?? 0}`, title, body, url: t.data.ticket?.url });
   return t;
 }
 
