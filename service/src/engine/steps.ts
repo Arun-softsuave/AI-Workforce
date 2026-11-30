@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadSettings, getProject, type ProjectConfig, type Settings } from "../core/config.js";
+import { loadSettings, getProject, engineVersion, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
@@ -559,6 +559,19 @@ function reportDiffRaw(ctx: StepCtx): string {
  * L2 / B8: before building, another ticket changing the same files in this repository either goes first (this one waits
  * and says so) or – when its PR is already open – this one is stacked on its branch. Checked once per build.
  */
+/**
+ * 2.9 (KAN-90): one live line on the dashboard for work the service does itself (merging the base, CI jobs, fix rounds)
+ * – on this item's card and its ticket's. These steps used to write nothing, so a 55-minute final check looked idle.
+ * The important moments are written at once (force); the rest follow the usual write throttle. Never throws.
+ */
+export function liveLine(ctx: Pick<StepCtx, "task" | "project">, step: string, line: string, progress?: number, force = false): void {
+  try {
+    recordActivity(ctx.task.id, "service", step, line, progress ?? null, null, { force });
+    const lead = ctx.task.data?.leadId;
+    if (lead && lead !== ctx.task.id) recordActivity(lead, "service", step, `${ctx.project.id}: ${line}`, progress ?? null, null, { force });
+  } catch { /* the live view is optional */ }
+}
+
 /** 2.7: "resolve" (default) – every conflict with the base is resolved before the PR question; "ask" – the old pause. */
 export function baseConflictsMode(s?: { workflow?: { baseConflicts?: "resolve" | "ask" } }): "resolve" | "ask" {
   return s?.workflow?.baseConflicts === "ask" ? "ask" : "resolve";
@@ -733,6 +746,7 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
     if (yours.length) return abort(`these conflicted files must be resolved by you: ${yours.map((x) => `${x.n} (${x.why})`).join("; ")}`);
     if (auto?.auto) await recordAutoDecision(ctx.task, "big_conflict", auto.why, { what: `resolving ${names.length} conflicted file${names.length === 1 ? "" : "s"} with the latest ${baseBranch} (before the PR – nothing pushed)` });
   }
+  liveLine(ctx, "base", `resolving ${names.length} conflicted file${names.length === 1 ? "" : "s"} with the latest ${baseBranch}`, undefined, true);
   if (files.length) await ctx.agent("implementer", [
     `Merging the latest ${baseBranch} into this work hit conflicts. Resolve ONLY the conflicts in the files below: keep the intent of both sides (this work AND what landed on ${baseBranch}), remove every conflict marker, change nothing else, do not commit.`,
     files.map((f) => `### ${f.path}\n${untrusted(`conflict:${f.path}`, truncate(fs.readFileSync(path.join(wt, f.path), "utf8"), 8000))}`).join("\n\n"),
@@ -761,6 +775,7 @@ export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok:
   const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
   const latest = G.resolveBase(ctx.project.local.path, baseBranch);
   if (latest.sha === ctx.task.data.baseSha) return { ok: true, baseBranch, moved: false };
+  liveLine(ctx, "base", `bringing in the latest ${baseBranch}`, undefined, true);
   // 2.7 (KAN-90): the base is MERGED in (nothing is pushed yet, so the history style is free) – the commits that already
   // passed stay in the branch, so their cached test results still count; a team that rebases keeps its rebase
   const { teamUpdateStyle } = await import("./steps/rebase.js");
@@ -982,7 +997,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env });
   const browserSpecs = opts.browserSpecsFirst ? browserSpecsForChange(wt, G.changedFiles(wt, ctx.task.data.baseSha)) : [];
   try {
-    for (const job of ordered) {
+    for (const [ji, job] of ordered.entries()) {
+      liveLine(ctx, "checks", `CI job "${job.job}" (${ji + 1} of ${ordered.length})`, Math.round((ji / Math.max(1, ordered.length)) * 100));
       // 21 Nov (B4): a whole CI job that already passed on exactly this code (every step) is reused, not run again – a job
       // is reused only whole, so a later step never misses what an earlier one built
       // 2.6.7: …or on an earlier commit when every commit since changed no code (a junk file removed, docs, .gitignore for
@@ -1395,6 +1411,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     // 2.7 (KAN-90): after a fix round, first only what failed before – when it still fails, the next fix starts at once
     // (no whole suite in between); when it passes, the full run below checks everything once
     if (round > 0 && (lastJob || lastFiles?.length)) {
+      liveLine(ctx, "checks", `re-checking only what failed (${lastJob && lastJob !== NO_CI_JOB ? `CI job "${lastJob}"` : lastFiles?.length ? `${lastFiles.length} test file${lastFiles.length === 1 ? "" : "s"}` : "the project's checks"})`, undefined, true);
       if (lastJob) {
         const q = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs, onlyJobs: [lastJob] });
         if (!q.ok && !q.needsPerson) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${q.output}`;
@@ -1455,6 +1472,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     // 2.7: rounds go on while the failure changes (progress); the same failure after the strongest model's try stops
     if (sameInARow(history, sig.sig) >= 2) return endWith({ ok: false as const, failure, rounds: round });
     audit("service", "build.fix_round", ctx.task.id, { when, round: round + 1, failure: truncate(failure, 400) });
+    liveLine(ctx, "fix", `fix round ${round + 1}: ${truncate(sig.summary, 90)}`, undefined, true);
     const escalate = sameInARow(history, sig.sig) >= 1;
     const before = G.headSha(wt);
     const fixRule = "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.";
@@ -3243,7 +3261,9 @@ export const STEPS: Record<string, StepFn> = {
     }
     ctx.save({ prs: prs.map(({ body: _b, ...x }) => x), prOpenedAt: new Date().toISOString() });
     for (const { part } of items) {
-      transition(part.id, "DONE", `published by ${ctx.task.source_ref ?? ctx.task.id}`);
+      // 2.9 (KAN-90): a published repository is "PR open" until its PR merges or closes (v2) – it was DONE and reopened
+      // minutes later, which stopped its CI watch ("item is DONE") and showed done on the dashboard while the PR was open
+      transition(part.id, engineVersion() === "v2" ? "PR_OPEN" : "DONE", `published by ${ctx.task.source_ref ?? ctx.task.id}`);
       mergeData(part.id, { cleanupAfter: new Date(Date.now() + 7 * 86_400_000).toISOString() });
       markInboxRead(part.id);
     }

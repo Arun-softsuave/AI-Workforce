@@ -175,7 +175,7 @@ test("full-stack ticket: one lead, contract, ONE plan approval, backend first, i
   assert.ok(mine.every((p) => p.draft === false && p.base === "main"), "ready-for-review PRs by default");
   assert.match(mine.find((p) => p.repo === "acme/nue-backend").body, /Paired change[\s\S]*acme\/nue-frontend#/);
   assert.match(mine.find((p) => p.repo === "acme/nue-frontend").body, /Paired change[\s\S]*acme\/nue-backend#/);
-  assert.ok(partsOf(done.id).every((p) => p.state === "DONE" && p.data.pr?.url), "each part carries its PR (watched for comments)");
+  assert.ok(partsOf(done.id).every((p) => p.state === prEndState() && p.data.pr?.url), "each part carries its PR (watched for comments) – 2.9.1: PR open until it merges (v2)");
   const prMsgs = sent.slice(before).filter((x) => x.kind === "pr_created");
   assert.equal(prMsgs.length, 1, "one message with both links");
   assert.match(prMsgs[0].body, /acme\/nue-backend\*\* – PR #\d+[\s\S]*acme\/nue-frontend\*\* – PR #\d+/);

@@ -197,7 +197,9 @@ export function decide(limits: SchedulerLimits, snap: SchedulerSnapshot): Decisi
     if (it.state === "NEEDS_INFO") { hold(job, "needs_answer", "waiting for your answer"); continue; }
     if (it.state === "PAUSED") { hold(job, "item_paused", "paused"); continue; }
     if (CLOSED.includes(it.state)) { hold(job, "item_closed", "item is closed"); continue; }
-    if (it.data?.takenOver && !it.data?.handedBack) { hold(job, "taken_over", "you took it over"); continue; }
+    // 2.9 (KAN-90): closing after the PR merged / closed is housekeeping, never work on your code – a taken-over item
+    // still closes (KAN-90's backend kept "PR open" with its close job queued after both PRs merged)
+    if (it.data?.takenOver && !it.data?.handedBack && job.type !== "close") { hold(job, "taken_over", "you took it over"); continue; }
 
     // 2b. a connector this job's next step needs is down or rate limited (work that doesn't need it keeps running)
     const cb = snap.down?.size ? blockingConnector(it, job, snap.down) : undefined;
