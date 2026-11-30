@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { paths, ensureDir } from "../core/paths.js";
-import { truncate } from "../core/util.js";
+import { truncate, sha256 } from "../core/util.js";
 import { db, audit } from "../core/db.js";
 import { stripAttribution } from "../core/attribution.js";
 import { getTask, jiraKey, partsOf, stepsFor, listTasks, mergeData, addUsage, type Task } from "../engine/tasks.js";
@@ -243,7 +243,7 @@ svg text { font-family: "Segoe UI", Arial, sans-serif; } .col { font-size: 11px;
 ul { margin: 4px 0 4px 18px; padding: 0; } li { margin: 2px 0; }
 </style></head><body>
 <header><div class="key">${esc(key)}</div><h1>${esc(lead.title ?? "")}</h1>
-<div class="meta">${esc(new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }))} · ${esc(repos.map((p) => p.project_id).join(" + "))} · ${prs.length} draft PR${prs.length === 1 ? "" : "s"}${d.ticket?.url ? ` · <a href="${esc(d.ticket.url)}">${esc(d.ticket.url)}</a>` : ""}</div></header>
+<div class="meta">${esc(new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }))} · ${esc(repos.map((p) => p.project_id).join(" + "))} · ${prs.length ? `${prs.length} PR${prs.length === 1 ? "" : "s"}` : "before the PR (for your OK)"}${d.ticket?.url ? ` · <a href="${esc(d.ticket.url)}">${esc(d.ticket.url)}</a>` : ""}</div></header>
 <p class="summary">${md(w.summary ?? d.plan?.summary ?? "")}</p>
 <h2>What was asked</h2><p>${esc(w.asked ?? d.ticket?.title ?? "")}</p>
 ${criteria.length ? `<h4>Done when</h4><ul>${criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
@@ -255,7 +255,7 @@ ${contract ? `<h3>Between the repositories</h3><div class="diagram">${contract}<
 <h2>What changed</h2>${changeBlocks}
 ${evidenceHtml}
 ${integ}
-<h2>Pull requests</h2><ul>${prs.map((p) => `<li>${esc(p.repo)} – <a href="${esc(p.url)}">PR #${esc(p.number)}</a> (draft, not merged)</li>`).join("") || "<li>–</li>"}</ul>
+<h2>Pull requests</h2><ul>${prs.map((p) => `<li>${esc(p.repo)} – <a href="${esc(p.url)}">PR #${esc(p.number)}</a> (not merged)</li>`).join("") || "<li>Raised after your OK – this report was made before the PR question, with the screenshots above.</li>"}</ul>
 ${(w.followUps ?? []).length ? `<h2>Follow-ups</h2><ul>${w.followUps.map((x: string) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
 <h2>What happened</h2><div class="diagram">${tl}</div>
 <p class="meta">Effort: ${tokens >= 1e6 ? `${(tokens / 1e6).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`} tokens · $${usd.toFixed(2)} · started ${esc(new Date(lead.created_at).toLocaleString("en-GB"))}</p>
@@ -305,7 +305,7 @@ export function designOf(itemId: string): { approach: string; today: string; con
 }
 
 /** Build the report of a finished ticket (lead or single-repository task). Returns the PDF (or HTML) file. */
-export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; pdf: boolean; summary: string; error?: string }> {
+export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; pdf: boolean; summary: string; error?: string; writer?: any; inputHash?: string }> {
   const lead = getTask(ctx.task.id) ?? ctx.task;
   // a two-repository ticket – the fixed lead or the Claude session (23 Nov: dev-claude parts were left out)
   const parts = lead.playbook === "dev-lead" || lead.playbook === "dev-claude" ? partsOf(lead.id).filter((p) => p.state !== "CANCELLED") : [];
@@ -327,7 +327,13 @@ export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; p
     prs: d.prs ?? (d.pr ? [d.pr] : []),
   };
   let w: any = {};
-  try {
+  // 2.8: the report made before the PR question is re-rendered after the PR with its links – the writer is called again
+  // only when what it reads changed (the PR links alone never call it)
+  const { prs: _prs, ...forWriter } = input;
+  const inputHash = sha256(JSON.stringify(forWriter)).slice(0, 24);
+  const prev = d.ticketReport;
+  if (prev?.inputHash === inputHash && prev?.writer && typeof prev.writer === "object") w = prev.writer;
+  else try {
     w = (await ctx.agent("report-writer", `## The finished ticket\n${JSON.stringify(input, null, 1)}`, { maxTurns: 3 })).data ?? {};
   } catch (e: any) {
     w = { summary: d.plan?.summary ?? "", asked: d.ticket?.title ?? "", outcome: "", changes: [], flow: { nodes: [], edges: [] }, followUps: [], error: e.message };
@@ -342,9 +348,9 @@ export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; p
     if (fs.existsSync(pdf)) fs.rmSync(pdf, { force: true });
     await htmlToPdf(html, pdf);
     audit("service", "report.pdf", lead.id, { file: pdf });
-    return { file: pdf, pdf: true, summary: w.summary ?? "" };
+    return { file: pdf, pdf: true, summary: w.summary ?? "", writer: w.error ? undefined : w, inputHash };
   } catch (e: any) {
-    return { file: html, pdf: false, summary: w.summary ?? "", error: e.message };
+    return { file: html, pdf: false, summary: w.summary ?? "", error: e.message, writer: w.error ? undefined : w, inputHash };
   }
 }
 
@@ -354,17 +360,19 @@ export async function shareReport(file: string, key: string): Promise<string | u
 }
 
 /** Build the report, share it and post it in Teams (the playbook step and "give me the PDF of KAN-52" both use this). */
-export async function deliverTicketReport(ctx: StepCtx, dedupeKey: string): Promise<{ file: string; pdf: boolean }> {
+export async function deliverTicketReport(ctx: StepCtx, dedupeKey: string, opts: { quiet?: boolean } = {}): Promise<{ file: string; pdf: boolean; url?: string }> {
   const key = jiraKey(ctx.task) || ctx.task.source_ref || ctx.task.id;
   const r = await buildTicketReport(ctx);
   const url = await shareReport(r.file, key);
-  ctx.save({ ticketReport: { file: r.file, pdf: r.pdf, url, at: new Date().toISOString() } });
+  ctx.save({ ticketReport: { file: r.file, pdf: r.pdf, url, at: new Date().toISOString(), ...(r.writer ? { writer: r.writer, inputHash: r.inputHash } : {}) } });
+  // 2.8: the report made before the PR question goes out WITH that question (quiet: no separate message)
+  if (opts.quiet) return { file: r.file, pdf: r.pdf, url };
   const lines = [url ? `- **${r.pdf ? "PDF" : "Report"}:** ${url}` : "", `- **Saved on this computer:** ${r.file}`].filter(Boolean).join("\n");
   await notify({ kind: "report_ready", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey,
     title: `📄 ${key} – ${r.pdf ? "report (PDF)" : "report"} ready`,
     body: `${String((r.summary || "What was asked, what was decided and what changed – with diagrams, tests, reviews, screenshots and the PR links.") ?? "")}\n\n${lines}${r.error ? `\n\n⚠️ The PDF could not be printed (${r.error}) – the report is saved as a web page instead.` : ""}`,
     url });
-  return { file: r.file, pdf: r.pdf };
+  return { file: r.file, pdf: r.pdf, url };
 }
 
 /**

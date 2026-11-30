@@ -410,11 +410,13 @@ test("23: screenshots: the copy of the app gets its own packages (from its lockf
 
 test("24: a frontend PR is not raised without screenshots unless the owner says so", async () => {
   const src = (await import("node:fs")).readFileSync(new URL("../../src/engine/steps.ts", import.meta.url), "utf8");
-  // 19 Nov: taken after the PR approval, before anything is pushed – in both publish steps
-  assert.equal((src.match(/screenshotsForPr\(ctx/g) ?? []).length, 2);
+  // 19 Nov: taken before anything is pushed – in both publish steps; 2.8: and before the PR question (preview, both kinds)
+  assert.equal((src.match(/screenshotsForPr\(ctx/g) ?? []).length, 4);
   const shots = (await import("node:fs")).readFileSync(new URL("../../src/engine/screenshots.ts", import.meta.url), "utf8");
   assert.match(shots, /skip screenshots \$\{ref\}/);
-  assert.match(shots, /t\.data\?\.screenshotsWaived\) return undefined/);
+  // the owner's "skip screenshots" (screenshotsWaived) still means none – now through the screenshot mode
+  assert.match(shots, /screenshotsModeOf\(t\) === "skip"\) return undefined/);
+  assert.match(shots, /screenshotsWaived \|\| lead\?\.screenshotsWaived \? "skip"/);
 });
 
 test("25: each CI job starts like a fresh checkout – reports and build output from an earlier check are gone; packages, .env and caches stay", async () => {

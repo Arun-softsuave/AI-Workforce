@@ -811,7 +811,7 @@ export interface Live { env: Record<string, string>; note: string; /** 2.2 (D5, 
 /** Why the live local app could not be used: the reason, and for a sign-in failure its classified cause with the backend's own log line. */
 export interface LiveFailure { reason: string; cause?: SignInCause; evidence?: string; /** no backend is paired with this frontend – fake answers are the only way */ noBackend?: boolean }
 /** What askForLogin decided: keys asked for (proved bad), or a short note with the real cause. */
-export interface LoginDecision { askedForKeys: boolean; cause: SignInCause; evidence?: string; keys?: KeyCheck }
+export interface LoginDecision { askedForKeys: boolean; cause: SignInCause; evidence?: string; keys?: KeyCheck; /** 2.8: the backend's SSO profile – asked to sign in again, resumed by itself once it works */ sso?: string }
 
 /**
  * For a frontend: start its backend locally (the same ticket's backend change when there is one, else the latest base
@@ -856,6 +856,24 @@ export async function askForLogin(frontend: ProjectConfig, why: string, waiting?
       ].filter(Boolean).join("\n") }).catch(() => {});
     return decision;
   }
+  // 2.8: the backend takes its keys from an AWS SSO profile – the fix is "aws sso login", not pasted keys; the waiting work
+  // notices the sign-in by itself (autoResume) and goes on. Keys or "use test data" in Teams still work too.
+  try {
+    const { ssoProfileOf } = await import("./ssoKeys.js");
+    const profile = backend ? ssoProfileOf(backendEnv(backend)) : undefined;
+    if (profile) {
+      decision.sso = profile;
+      if (recently(`qa.login.sso:${frontend.id}`, waiting ? 3_600_000 : 7 * 86_400_000)) return decision;
+      await notify({ kind: waiting ? "needs_info" : "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login-sso:${frontend.id}:${Date.now()}`,
+        title: waiting ? `🔑 ${waiting}: the AWS sign-in (SSO) has expired – the screenshots wait for it` : `🔑 The AWS sign-in (SSO) for ${frontend.id} has expired`,
+        body: [
+          `To run the real app on this computer, ${backend?.id ?? "the backend"} takes its AWS keys from the SSO profile **${profile}**, and that sign-in has expired.`,
+          `- Run: \`aws sso login --profile ${profile}\` – I notice it within a few minutes and continue by myself (no "resume" needed).`,
+          `- Or reply with fresh keys (\`SET AWS_ACCESS_KEY_ID=…\` lines), or say "use test data for the screenshots${waiting ? ` of ${waiting}` : ""}" to take them on fake API answers (labelled as test data).`,
+        ].join("\n") }).catch(() => {});
+      return decision;
+    }
+  } catch (e: any) { logger.warn("sso check for the login message failed", { error: e?.message }); }
   if (recently(`qa.login.asked:${frontend.id}`, waiting ? 3_600_000 : 7 * 86_400_000)) return decision;
   setMeta("qa.token.asked", frontend.id);
   // 19 Nov: only the backend's cloud keys are asked for – the plugin makes and keeps its own test account (email,
@@ -956,7 +974,7 @@ export async function credentialsReady(frontend: ProjectConfig, backend: Project
       const { notify } = await import("../notify/router.js");
       const hour = new Date().toISOString().slice(0, 13);
       await notify({ kind: "info", taskRef: ticketKey, title: `🔑 Cloud sign-in expired${ticketKey ? ` – ${ticketKey}` : ""}`,
-        body: `The live app needs AWS keys from the SSO profile **${profile}**, and its sign-in has expired.\n\n- Run: \`aws sso login --profile ${profile}\`\n- Then say "resume${ticketKey ? ` ${ticketKey}` : ""}" – or "skip screenshots${ticketKey ? ` on ${ticketKey}` : ""}".`,
+        body: `The live app needs AWS keys from the SSO profile **${profile}**, and its sign-in has expired.\n\n- Run: \`aws sso login --profile ${profile}\`\n- I notice the new sign-in within a few minutes and continue by myself – or say "use test data for the screenshots${ticketKey ? ` of ${ticketKey}` : ""}", or "skip screenshots${ticketKey ? ` ${ticketKey}` : ""}".`,
         dedupeKey: `sso-expired:${profile}:${hour}` } as any);
     } catch { /* the reason is still returned */ }
   }

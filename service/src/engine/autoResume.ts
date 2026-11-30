@@ -5,6 +5,7 @@ import { resumeTask } from "./engine.js";
 import { waitsForReason } from "./stepRun.js";
 import type { WaitsFor } from "./steps.js";
 import { notify } from "../notify/router.js";
+import { ssoKeys, _resetSsoCache } from "./ssoKeys.js";
 
 /**
  * Paused work comes back by itself once what it waits for is done (21 Nov: a lead stayed paused for hours with "the
@@ -37,8 +38,35 @@ export function waitsForOf(t: Pick<Task, "data">): WaitsFor {
 const READY = ["PART_READY", "DONE"];
 const MERGED = (t: Task | undefined) => !!t && (t.state === "MERGED" || t.state === "DONE" || !!t.data?.pr?.merged);
 
+/** 2.8: how often a paused item's SSO profile is checked again (the AWS CLI call takes a moment). */
+export const SSO_RECHECK_MS = 3 * 60_000;
+let ssoProbe: (profile: string) => boolean = (profile) => {
+  _resetSsoCache();
+  return !!ssoKeys(profile);
+};
+/** Tests: replace the SSO check. */
+export function setSsoProbe(f: (profile: string) => boolean): void { ssoProbe = f; }
+const ssoChecked = new Map<string, { at: number; ok: boolean }>();
+/** The SSO profile a paused item waits for signs in again → why it may go on, else undefined (checked every few minutes, one check per profile for every item waiting on it). */
+export function ssoSignedInAgain(t: Pick<Task, "data">, now = Date.now()): string | undefined {
+  const profile = t.data?.blocked?.ssoProfile;
+  if (!profile || typeof profile !== "string") return undefined;
+  let c = ssoChecked.get(profile);
+  if (!c || now - c.at >= SSO_RECHECK_MS) {
+    let ok = false;
+    try { ok = ssoProbe(profile); } catch { ok = false; }
+    c = { at: now, ok };
+    ssoChecked.set(profile, c);
+  }
+  return c.ok ? `the AWS sign-in (${profile}) works again` : undefined;
+}
+/** Tests: forget the cached SSO checks. */
+export function _resetSsoChecks(): void { ssoChecked.clear(); }
+
 /** Why the pause is over (a short phrase for the note), or undefined while it still waits. */
 export function clearedBecause(t: Task, kind: WaitsFor = waitsForOf(t), now = Date.now()): string | undefined {
+  // 2.8: paused for an expired AWS SSO sign-in (screenshots / live checks) – "aws sso login" was run: continue by itself
+  { const sso = ssoSignedInAgain(t, now); if (sso) return sso; }
   switch (kind) {
     case "part_ready": {
       const parts = partsOf(t.id);

@@ -7,6 +7,7 @@ steps:
   - claude_lead           # the Ticket Lead session: understand, ask once, plan (plan_gate), build with subagents, review, prove criteria
   - claude_handback       # every changed repository runs the final checks: prepublish + PR text
   - integration_check     # do the repositories fit together (static scan + reviewer)
+  - preview               # 2.8: screenshots + PDF report BEFORE the question, sent with it (the PR reuses them)
   - request_approval      # ONE PR approval for every repository
   - publish_parts         # push, PRs, reviewers, CI watch
   - ticket_report         # PDF report after the PR

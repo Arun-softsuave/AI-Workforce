@@ -6,6 +6,7 @@ import { paths, ensureDir } from "../core/paths.js";
 import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
 import { audit, getMeta, setMeta } from "../core/db.js";
 import { logger } from "../core/log.js";
+import { recordActivity } from "../live/activity.js";
 import { type Runner, type AgentResult, untrusted, outOfTurns } from "../agents/runner.js";
 import { AGENTS, effortFor, type Effort } from "../agents/catalog.js";
 import { compact as compactOutput, failingTestIds, type CompactProfile } from "../agents/tools/compact.js";
@@ -1703,6 +1704,11 @@ export function requirementsMarkdown(r: Record<string, any>, bullet = "-"): stri
 }
 
 /** What the change does, for the "Raise PR?" message. */
+/** 2.8: the report made before the PR question (PDF with the screenshots), as a section of that question. */
+function reportSection(r: { file?: string; url?: string; pdf?: boolean }): string {
+  return section(`📄 Report (${r.pdf ? "PDF" : "web page"}, with the screenshots)`, [r.url ? `- **Open:** ${r.url}` : "", r.file ? `- **Saved on this computer:** ${r.file}` : ""].filter(Boolean).join("\n"));
+}
+
 export function resultMessage(t: Task): string {
   const d = t.data;
   const sections: string[] = [];
@@ -1712,10 +1718,13 @@ export function resultMessage(t: Task): string {
   if (d.changedFiles?.length) sections.push(section(`📄 Changed files (${d.changedFiles.length}${d.diffStat ? `, +${d.diffStat.added}/-${d.diffStat.removed}` : ""})`, bullets(d.changedFiles, 20)));
   if (d.implementation?.testsAdded?.length) sections.push(section("🧪 Tests added", bullets(d.implementation.testsAdded)));
   const tests = testsLine(d);
-  const checks = (d.checks ?? []).length ? `✅ ${d.checks.join(", ")}` : "none detected";
+  // 2.8: the Claude path records its checks in finalChecks (the approval said "none detected" although they had run)
+  const finalRan = (d.finalChecks?.checks ?? []).length;
+  const checks = (d.checks ?? []).length ? `✅ ${d.checks.join(", ")}` : d.finalChecks?.passed && finalRan ? `✅ passed in the final check (${finalRan} check${finalRan === 1 ? "" : "s"} and CI jobs)` : "none detected";
   const reviews = Object.entries(d.reviews ?? {}).map(([k, v]: any) => `${k} ${v.pass ? "✅" : "⚠️"}`).join(" · ") || "n/a";
   sections.push(section("🔎 Checks", `- **Tests:** ${tests}\n- **Lint/format/type checks:** ${checks}\n- **Reviews:** ${reviews}`));
   if (d.screenshots) sections.push(section("🖼️ Screenshots", screenshotsLine(d.screenshots)));
+  if (t.kind !== "part" && d.ticketReport && !d.pr && !d.prs?.length) sections.push(reportSection(d.ticketReport));
   if (d.unresolvedIssues?.length) sections.push(section("⚠️ Open review findings", bullets(d.unresolvedIssues.map((x: any) => `[${x.reviewer}/${x.severity}] ${x.file}: ${x.description}`))));
   if (d.prepublishWarnings?.length) sections.push(section("⚠️ Warnings", bullets(d.prepublishWarnings)));
   if (d.plan?.risks?.length) sections.push(section("⚠️ Risks", bullets(d.plan.risks)));
@@ -1893,6 +1902,7 @@ export function leadResultMessage(lead: Task): string {
     if (sr.notTested?.length) sections.push(section("🔍 Not tested", bullets(sr.notTested, 10)));
   }
   for (const p of parts) sections.push(`📦 **${p.project_id}**`, resultMessage(p));
+  if (lead.data.ticketReport && !lead.data.prs?.length) sections.push(reportSection(lead.data.ticketReport));
   sections.push(`💰 ${costText(lead)}`);
   return sections.filter(Boolean).join("\n\n");
 }
@@ -2640,11 +2650,14 @@ export const STEPS: Record<string, StepFn> = {
   async report(ctx) {
     // 19 Nov: screenshots are taken AFTER you approve raising the PR (the publish step, before anything is pushed) – not
     // here: no work on screenshots for a change you might still reject. The approval message says so.
+    // 2.8 (30 Nov): with previewBeforeApproval (default) they are taken BEFORE the question and sent with it (preview step)
     if (isFrontendProject(ctx.project)) {
       const { webApp } = await import("./screenshots.js");
-      const w = webApp(ctx.project)
-        ? "Screenshots (desktop + mobile) are taken after you approve – before the PR is raised, never without them"
-        : "No screenshots in the PR – the repository has no Playwright set-up (set screenshots.startCommand for this project to enable them)";
+      const w = !webApp(ctx.project)
+        ? "No screenshots in the PR – the repository has no Playwright set-up (set screenshots.startCommand for this project to enable them)"
+        : ctx.settings.workflow.previewBeforeApproval === false
+          ? "Screenshots (desktop + mobile) are taken after you approve – before the PR is raised, never without them"
+          : "Screenshots (desktop + mobile) are taken before I ask you about the PR and come with that question – the PR uses the same ones";
       if (!(ctx.task.data.prepublishWarnings ?? []).includes(w)) ctx.save({ prepublishWarnings: [...(ctx.task.data.prepublishWarnings ?? []), w] });
     }
     const d = ctx.task.data;
@@ -2718,6 +2731,44 @@ export const STEPS: Record<string, StepFn> = {
     fs.writeFileSync(file, `# ${title}\n\n${body}\n`);
     ctx.save({ report: { title, body, file } });
     return { status: "ok" };
+  },
+
+  /**
+   * 2.8 (30 Nov): BEFORE the "raise the PR?" question – each frontend repository's screenshots (live app; the sign-in
+   * follows your reply: SSO, keys, or "use test data"), then the PDF report with them. Both go out WITH the question and
+   * the PR reuses them (captureScreenshots reuses a capture of the same commit). previewBeforeApproval: false → nothing
+   * here, the old order (screenshots after your approval, PDF after the PR).
+   */
+  async preview(ctx) {
+    if (ctx.settings.workflow.previewBeforeApproval === false) return { status: "ok", note: "screenshots and report after your approval (setting)" };
+    const lead = ctx.task.playbook === "dev-lead" || ctx.task.playbook === "dev-claude";
+    const { screenshotsForPr } = await import("./screenshots.js");
+    const done: string[] = [];
+    if (lead) {
+      for (const p of partsOf(ctx.task.id).filter((x) => x.state !== "CANCELLED" && x.worktree && fs.existsSync(x.worktree))) {
+        const project = getProject(p.project_id);
+        if (!project) continue;
+        recordActivity(ctx.task.id, "lead", "preview", `taking screenshots of ${p.project_id}`);
+        const wait = await screenshotsForPr(ctx, p, project, "before");
+        if (wait) return wait;
+        if (getTask(p.id)?.data.screenshots?.taken) done.push(p.project_id);
+      }
+    } else if (ctx.task.worktree && fs.existsSync(ctx.task.worktree)) {
+      recordActivity(ctx.task.id, "lead", "preview", "taking screenshots");
+      const wait = await screenshotsForPr(ctx, undefined, undefined, "before");
+      if (wait) return wait;
+      if (getTask(ctx.task.id)?.data.screenshots?.taken) done.push(ctx.project.id);
+    }
+    let report = "";
+    if (ctx.settings.workflow.ticketReport !== false) {
+      recordActivity(ctx.task.id, "lead", "preview", "writing the PDF report");
+      try {
+        const { deliverTicketReport } = await import("../report/ticketReport.js");
+        const r = await deliverTicketReport(ctx, `report-preview:${ctx.task.id}:${ctx.task.run_no}`, { quiet: true });
+        report = r.pdf ? "PDF report" : "report";
+      } catch (e: any) { logger.warn("preview report failed – the question goes out without it", { task: ctx.task.id, error: e?.message }); }
+    }
+    return { status: "ok", note: [done.length ? `screenshots: ${done.join(", ")}` : "", report].filter(Boolean).join("; ") || "nothing to preview" };
   },
 
   async request_approval(ctx) {

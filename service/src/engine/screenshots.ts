@@ -10,7 +10,7 @@ import { untrusted } from "../agents/runner.js";
 import { shareInTeams } from "../notify/files.js";
 import { jiraKey, getTask, partsOf, mergeData, listTasks, type Task } from "./tasks.js";
 import { logger } from "../core/log.js";
-import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS, LIVE_DATA_RULE, withBrowserLock } from "./localStack.js";
+import { liveStackFor, liveLoginProblem, askForLogin, LIVE_INSTRUCTIONS, LIVE_DATA_RULE, withBrowserLock, backendOf } from "./localStack.js";
 import { notify } from "../notify/router.js";
 import { createJob } from "../kernel/mailbox.js";
 import { profileOf } from "./testProfile.js";
@@ -223,14 +223,30 @@ export function shotFiles(s: Screenshots | undefined): ShotFile[] {
 }
 
 /** Take the screenshots for a frontend task (best effort; the result is saved on the task as data.screenshots). */
+/**
+ * 2.8: how a ticket's screenshots are taken – "live" (default: the real local app, the sign-in follows your reply),
+ * "test_data" (you said so – e.g. "bypass the MFA": fake API answers, labelled as test data) or "skip" (none). Set from
+ * Teams, the dashboard or the terminal on the ticket or its repository; the old "skip screenshots" reads as "skip".
+ */
+export type ScreenshotsMode = "live" | "test_data" | "skip";
+export function screenshotsModeOf(t: Pick<Task, "data"> | undefined): ScreenshotsMode {
+  const own = t?.data?.screenshotsMode;
+  if (own === "live" || own === "test_data" || own === "skip") return own;
+  const lead = t?.data?.leadId ? getTask(t.data.leadId)?.data : undefined;
+  if (lead?.screenshotsMode === "live" || lead?.screenshotsMode === "test_data" || lead?.screenshotsMode === "skip") return lead.screenshotsMode;
+  return t?.data?.screenshotsWaived || lead?.screenshotsWaived ? "skip" : "live";
+}
+
 export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | undefined> {
+  const mode = screenshotsModeOf(getTask(ctx.task.id) ?? ctx.task);
+  if (mode === "skip") return undefined;
   const app = webApp(ctx.project);
   const wt = ctx.task.worktree;
   if (!app || !wt || !fs.existsSync(wt)) return undefined;
   const head = G.headSha(wt);
   const prev: Screenshots | undefined = ctx.task.data.screenshots;
   // nothing changed since the last capture – unless those were taken without the live login (it may be there now)
-  if (prev?.taken && prev.head === head && !liveLoginProblem(ctx.project, prev)) return prev;
+  if (prev?.taken && prev.head === head && !liveLoginProblem(ctx.project, prev) && (mode === "test_data" || !prev.stubbed || !backendOf(ctx.project))) return prev;
   const done = (s: Omit<Screenshots, "at" | "head">): Screenshots => {
     const full = { ...s, head, at: new Date().toISOString() };
     ctx.save({ screenshots: full });
@@ -241,7 +257,10 @@ export async function captureScreenshots(ctx: StepCtx): Promise<Screenshots | un
   // 1.3 F3: the backend this change really meets – the backendOf-matched part, a related ticket's branch, the ticket's PR,
   // else the base branch (it was "the first other part", which could be any repository)
   const backendSha = await backendShaFor(ctx);
-  const live = await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendSha, false);   // the report step asks (the PR waits for its screenshots)
+  // 2.8: "test_data" – you chose fake API answers (e.g. the MFA can't be passed here): no live stack, labelled pictures
+  const live: Awaited<ReturnType<typeof liveStackFor>> = mode === "test_data"
+    ? { reason: "you chose test data for these screenshots", noBackend: true }
+    : await liveStackFor(ctx.project, jiraKey(ctx.task) || undefined, `${ctx.task.id}-shots`, backendSha, false);   // the report step asks (the PR waits for its screenshots)
   try {
     const res = await withBuiltApp(ctx.project, `${ctx.task.id}-shots`, head, (a) => shootIn(ctx, a.dir, a.port, done, "env" in live ? live : undefined), "env" in live ? live.env : {});
     const signIn = "reason" in live && live.cause ? { cause: live.cause, evidence: live.evidence } : undefined;
@@ -504,12 +523,15 @@ function failingLines(out: string): string {
  * approval stays valid and the publish goes on by itself once the cause is solved ("resume", or the login sent in
  * Teams) – or undefined to go on. `part`: one repository of a two-repository ticket (its own folder and data).
  */
-export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: ProjectConfig): Promise<{ status: "pause"; reason: string } | undefined> {
+export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: ProjectConfig, when: "before" | "after" = "after"): Promise<{ status: "pause"; reason: string } | undefined> {
   const p = project ?? ctx.project;
+  // 2.8: taken before the PR question (preview) or after your approval (the publish step) – only the wording differs
+  const waits = when === "before" ? "Before I ask you about the PR, it waits for its screenshots" : "Approved – the PR waits only for its screenshots";
+  const skipText = when === "before" ? "to go on without them" : "to raise the PR without them";
   const t = part ? getTask(part.id) ?? part : ctx.task;
   const { isFrontendProject } = await import("./steps.js");
   const { ensureProfile } = await import("./testProfile.js");
-  if (!isFrontendProject(p) || !webApp(p) || t.data?.screenshotsWaived) return undefined;
+  if (!isFrontendProject(p) || !webApp(p) || screenshotsModeOf(t) === "skip") return undefined;
   const pctx: StepCtx = part ? { ...ctx, task: t, project: p, save: (x: Record<string, any>) => { mergeData(t.id, x); } } as StepCtx : ctx;
   try {
     const { groupMembers } = await import("./routing.js");
@@ -529,9 +551,11 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
     if (s?.signIn?.cause) { try { (await import("../brain/lessons.js")).lessonFromScreenshots(p, { cause: s.signIn.cause, evidence: s.signIn.evidence, source: ref }); } catch { /* best effort */ } }
     const decision = await askForLogin(p, login, ref, s?.signIn);
     if (decision.askedForKeys) {
-      mergeData(t.id, { blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });
-      if (part) ctx.save({ blocked: { reason: "qa-login", why: login, at: new Date().toISOString() } });   // the lead waits at its publish – the login reply resumes it
-      return { status: "pause", reason: `Approved – the PR waits only for its screenshots: fresh cloud keys are needed (asked in Teams – ${decision.keys && ["expired", "invalid"].includes(decision.keys.state) ? `checked: ${decision.keys.evidence}` : `the backend's log: ${decision.evidence ?? "–"}`}). Nothing is pushed yet.\n${login}` };
+      // 2.8: an SSO profile is remembered on the pause – autoResume continues by itself once "aws sso login" was run
+      const b = { reason: "qa-login", why: login, at: new Date().toISOString(), ...(decision.sso ? { ssoProfile: decision.sso } : {}) };
+      mergeData(t.id, { blocked: b });
+      if (part) ctx.save({ blocked: b });   // the lead waits at its publish – the login reply resumes it
+      return { status: "pause", reason: `${waits}: fresh cloud keys are needed (asked in Teams – ${decision.keys && ["expired", "invalid"].includes(decision.keys.state) ? `checked: ${decision.keys.evidence}` : `the backend's log: ${decision.evidence ?? "–"}`}). Nothing is pushed yet.\n${login}` };
     }
     const { retryAfterFor, CAUSE_TEXT } = await import("./cloudKeys.js");
     // the try count lives outside data.blocked: a resume clears the pause marker (autoResume), the count must survive
@@ -544,12 +568,12 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
     const blocked = { reason: "screenshots", why, cause: decision.cause, at: new Date().toISOString(), ...(retryAfter ? { retryAfter, retries: attempt } : {}) };
     mergeData(t.id, { blocked });
     if (part) ctx.save({ blocked });
-    return { status: "pause", reason: `Approved – the PR waits only for its screenshots: ${why}.\n${retryAfter ? `I try again by myself after ${new Date(retryAfter).toLocaleTimeString()}. ` : ""}Nothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again now, or "skip screenshots ${ref}" to raise the PR without them.` };
+    return { status: "pause", reason: `${waits}: ${why}.\n${retryAfter ? `I try again by myself after ${new Date(retryAfter).toLocaleTimeString()}. ` : ""}Nothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again now, or "skip screenshots ${ref}" ${skipText} (or "use test data for the screenshots of ${ref}").` };
   }
   const why = truncate([s?.reason, ...(s?.problems ?? [])].filter(Boolean).join(" · ") || "no page could be captured", 400);
   mergeData(t.id, { blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
   if (part) ctx.save({ blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
-  return { status: "pause", reason: `Approved – the PR waits only for its screenshots, which could not be taken: ${why}\nNothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again, or "skip screenshots ${ref}" to raise the PR without them.` };
+  return { status: "pause", reason: `${waits}, which could not be taken: ${why}\nNothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again, or "skip screenshots ${ref}" ${skipText}.` };
 }
 
 /**
@@ -575,7 +599,18 @@ export async function refreshPrScreenshots(ctx: StepCtx, repo: string, num: numb
     const shotCtx: StepCtx = { ...ctx, task: { ...ctx.task, data } } as StepCtx;
     shotCtx.save = (patch) => { mergeData(item.id, patch); shotCtx.task = { ...shotCtx.task, data: { ...shotCtx.task.data, ...patch } }; return shotCtx.task; };
     const s = await captureScreenshots(shotCtx);
-    if (!s?.taken) { audit("service", "screenshots.refresh_failed", ctx.task.id, { repo, num, reason: s?.reason }); return s; }
+    if (!s?.taken) {
+      audit("service", "screenshots.refresh_failed", ctx.task.id, { repo, num, reason: s?.reason });
+      // 2.8 (KAN-90, 28 Nov): never silently – a sign-in problem asks you (SSO login / keys / "use test data"), any other
+      // cause is said; the PR keeps its earlier pictures (fake answers never replace live ones without your word)
+      const ref = item.source_ref ?? item.id;
+      const login = liveLoginProblem(ctx.project, s);
+      if (login) await askForLogin(ctx.project, login, ref, s?.signIn).catch(() => undefined);
+      else await notify({ kind: "info", taskId: item.id, taskRef: ref, dedupeKey: `shots-refresh-failed:${item.id}:${num}:${String(s?.reason ?? "").slice(0, 40)}`,
+        title: `🖼️ ${ref}: the screenshots on PR #${num} could not be refreshed`,
+        body: `${truncate(s?.reason ?? "no page could be captured", 400)}\nThe PR keeps its earlier pictures. Say "retake screenshots ${ref}" to try again, or "use test data for the screenshots of ${ref}".` }).catch(() => {});
+      return s;
+    }
     const body = withScreenshots(getTask(item.id) ?? item, ctx.project, String(pr?.body ?? ""), gh.gitAuthHeader());
     await gh.updatePr(repo, num, { body });
     audit("service", "screenshots.pr_updated", ctx.task.id, { repo, num, pages: s.pages.length });

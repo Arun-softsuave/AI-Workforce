@@ -21,6 +21,7 @@ steps:
   - self_review          # 1.3 F5: the reviewer-style report from what ran (code only) – shown at "Raise PR?", in the PR body; blockers keep it "In review"
   - prepublish
   - report
+  - preview               # 2.8: screenshots + PDF report BEFORE the question, sent with it (the PR reuses them)
   - request_approval: { action: create_pr }
   - publish
   - ticket_report        # PDF report of the ticket (what was asked, decided and done, diagrams) sent to Teams

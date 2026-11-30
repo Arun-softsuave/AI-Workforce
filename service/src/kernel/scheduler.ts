@@ -53,7 +53,8 @@ export const isBuildJob = (j: Pick<Job, "type">): boolean => BUILD_JOB_TYPES.inc
  * the memory rule, area locks or the repo limit – only a slot. What stays heavy is the final full test suite before the
  * PR (claude-part-finish: prepublish) and publishing (screenshots): two full suites on one test database would clash.
  */
-const CLAUDE_LEAD_HEAVY_STEPS = new Set(["publish_parts"]);
+// 2.8: preview builds the app for the screenshots before the PR question – heavy like publishing
+const CLAUDE_LEAD_HEAVY_STEPS = new Set(["preview", "publish_parts"]);
 export function thinkingOnly(it: SchedItem | undefined): boolean {
   const r = it as any;
   if (r?.playbook === "claude-part-ws") return true;
