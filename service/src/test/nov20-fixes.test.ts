@@ -355,7 +355,7 @@ test("18: approving the PR re-records the planned results just before the push â
   assert.equal(onlyAcceptedSinceApproval({ data: { acceptWithPrDone: { from: "0".repeat(40), to: after } } } as any, head, repo), false, "approved a different commit");
   const steps = src("engine/steps.js");
   const pre = steps.slice(steps.indexOf("async prepublish(ctx)"), steps.indexOf("async report(ctx)"));
-  assert.match(pre, /plannedRecordedCheck\(ctx\.task\.id, check\)[\s\S]{0,400}acceptableWithPr\(info\)[\s\S]{0,900}greenOrFix\(ctx, wt, finalCheck, 2, true, withPr\)/, "every other check must still pass");
+  assert.match(pre, /plannedRecordedCheck\(ctx\.task\.id, check\)[\s\S]{0,400}acceptableWithPr\(info\)[\s\S]{0,900}greenOrFix\(ctx, wt, finalCheck, fixRoundsFor\(ctx\.settings\), true, withPr\)/, "every other check must still pass");
   const pub = steps.slice(steps.indexOf("  async publish(ctx)"), steps.indexOf("G.pushBranch(wt, repo, ctx.task.branch!"));
   assert.match(pub, /onlyAcceptedSinceApproval\(ctx\.task, a\.head_sha, wt\)/);
   assert.match(pub, /acceptWithPrNow\(ctx, wt, a\.approver/, "before the push");

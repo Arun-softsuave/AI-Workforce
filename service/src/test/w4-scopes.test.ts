@@ -109,6 +109,8 @@ function settings(patch: (s: Settings) => void = () => {}): Settings {
     team: { me: { github: "sneha" }, members: [] },
     engine: { version: "v2" },
   };
+  // 2.7: this file tests stacked PRs – the "open-pr" stacking mode (the default builds every ticket from the base)
+  s.workflow.stacking = "open-pr";
   patch(s);
   return s;
 }

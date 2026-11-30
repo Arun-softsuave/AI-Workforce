@@ -177,7 +177,10 @@ test("B4: a command that passed on exactly this code is reused; uncommitted chan
 
 // ------------------------------------------------------------------ B5: overlap wait + wake
 
-test("B5: an overlap wait says it once, remembers what it waits on, and is woken when that item moves", async () => {
+test("B5: an overlap wait says it once, remembers what it waits on, and is woken when that item moves", async (t) => {
+  // 2.7: waiting for another ticket on the same files is the "open-pr" stacking mode (the default builds from the base)
+  saveSettings({ ...S(), workflow: { ...S().workflow, stacking: "open-pr" } });
+  t.after(() => saveSettings(S()));
   const s = setup('node -e "process.exit(0)"');
   const first = createTask({ projectId: s.id, source: "jira", sourceId: `id-first-${s.id}`, sourceRef: `KAN-${8000 + n}`, title: "first", kind: "assigned", state: "RUNNING" as any, data: {} });
   setAreas(first.id, ["src/services/**"]);

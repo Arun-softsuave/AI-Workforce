@@ -408,7 +408,15 @@ const ENV_FAILURES: [RegExp, string][] = [
   [/No module named '?(pytest|jest|vitest|mocha)/i, "the test tool is not installed"],
   [/ConnectionRefusedError|could not connect to server|Connect call failed|ECONNREFUSED|password authentication failed/i, "the test database or service is not reachable"],
   [/docker[\s\S]{0,80}(not running|daemon|cannot connect)/i, "Docker is not running"],
+  // 2.7: the cloud sign-in of THIS computer (expired SSO, no keys) – CI runs with its own credentials
+  [/ExpiredToken(Exception)?\b|The security token included in the request is (expired|invalid)|Unable to locate credentials|NoCredentialsError|Token has expired and refresh failed|The SSO session associated with this profile has expired|UnrecognizedClientException/i, "the cloud credentials on this computer are missing or expired"],
 ];
+/** 2.7: the line of a run's output that says this computer's cloud credentials are missing or expired, else "". */
+export function cloudCredentialsMissing(output: string): string {
+  const re = ENV_FAILURES[ENV_FAILURES.length - 1][0];
+  const line = String(output ?? "").split(/\r?\n/).find((l) => re.test(l));
+  return line ? truncate(line.trim(), 160) : "";
+}
 export function environmentFailure(output: string): string | undefined {
   for (const [re, why] of ENV_FAILURES) if (re.test(output ?? "")) return why;
   return undefined;
@@ -550,6 +558,16 @@ function reportDiffRaw(ctx: StepCtx): string {
  * L2 / B8: before building, another ticket changing the same files in this repository either goes first (this one waits
  * and says so) or – when its PR is already open – this one is stacked on its branch. Checked once per build.
  */
+/** 2.7: "resolve" (default) – every conflict with the base is resolved before the PR question; "ask" – the old pause. */
+export function baseConflictsMode(s?: { workflow?: { baseConflicts?: "resolve" | "ask" } }): "resolve" | "ask" {
+  return s?.workflow?.baseConflicts === "ask" ? "ask" : "resolve";
+}
+
+/** 2.7: "never" (default) – every ticket starts from the latest base; "open-pr" – stack on another ticket's open PR (old). */
+export function stackingMode(s?: { workflow?: { stacking?: "never" | "open-pr" } }): "never" | "open-pr" {
+  return s?.workflow?.stacking === "open-pr" ? "open-pr" : "never";
+}
+
 export async function overlapCheckFor(ctx: StepCtx, wt: string): Promise<StepResult | undefined> { return overlapCheck(ctx, wt); }
 async function overlapCheck(ctx: StepCtx, wt: string): Promise<StepResult | undefined> {
   if (ctx.task.data.overlapChecked || ctx.task.kind === "pr_fix") return undefined;
@@ -558,6 +576,18 @@ async function overlapCheck(ctx: StepCtx, wt: string): Promise<StepResult | unde
   if (!areas.length) { ctx.save({ overlapChecked: true }); return undefined; }
   const hit = overlappingItem(ctx.task as any, areas);
   const ref = ctx.task.source_ref ?? ctx.task.id;
+  // 2.7 (KAN-90): every ticket starts from the latest base – another ticket on the same files is only noted (never waited
+  // for, never stacked on); the final merge of the base before the PR question resolves any conflict between the two
+  if (stackingMode(ctx.settings) === "never") {
+    if (hit) {
+      await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `overlap-note:${ctx.task.id}:${hit.id}`, title: `ℹ️ ${ref} and ${hit.ref} change the same area`,
+        body: `Both change ${areas.slice(0, 3).join(", ")} in ${ctx.project.id}. ${ref} is built from the latest ${ctx.project.github?.baseBranch ?? "base branch"} as always; before I ask you about its PR I merge the latest base and resolve any conflict with ${hit.ref}.` }).catch(() => {});
+    }
+    if (ctx.task.data.waitsOnItem) ctx.save({ waitsOnItem: null });
+    setAreas(ctx.task.id, areas);
+    ctx.save({ overlapChecked: true });
+    return undefined;
+  }
   if (hit && !hit.prOpen) {
     const reason = `waiting for ${hit.ref} – it is changing the same files right now`;
     await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `overlap:${ctx.task.id}:${hit.id}`, title: `⏳ ${ref} waits for ${hit.ref}`,
@@ -681,27 +711,36 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   }
   // 21 Nov (lessons): which files conflict with the base (resolved or not) – the seen count in the Brain says how often
   try { lessonsFromConflict(ctx.project, { files: names, base: baseBranch, source: ctx.task.source_ref ?? ctx.task.id }); } catch { /* never breaks the merge */ }
-  const files = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary */ } return { path: p, ...conflictStats(t) }; });
-  const simple = isSimpleConflict(files);
+  const allFiles = names.map((p) => { let t = ""; try { t = fs.readFileSync(path.join(wt, p), "utf8"); } catch { /* binary */ } return { path: p, ...conflictStats(t) }; });
+  const simple = isSimpleConflict(allFiles);
+  // 2.7: "resolve" (default) – before the PR every conflict is resolved here (you asked for it, 30 Nov); "ask" – the old
+  // pause for a bigger one. Lock files are rebuilt by the package manager; binaries and recorded results stay yours.
+  const resolveAll = baseConflictsMode(ctx.settings) === "resolve";
+  const { lockRegenFor, regenerateLockfile } = await import("./steps/rebase.js");
+  const locks = resolveAll ? names.filter((n) => lockRegenFor(n)) : [];
+  const files = allFiles.filter((f) => !locks.includes(f.path));
   if (!simple) {
     // 21 Nov: a bigger conflict before the PR (nothing is pushed yet) is resolved too when you said go ahead – "resume"
     // after it stopped here – or in auto mode; the tests run on the result and the PR approval comes after. Lock files,
     // binaries and recorded expected output stay yours. (KAN-56: its stacked base moved, and "resume" stopped again.)
     // your OK is the "resume" after prepublish stopped and offered it (baseConflictAsked is set only there – the early CI
     // run, which just skips the rebase, never counts as asking you)
-    const goAhead = ctx.task.data.baseConflictAsked === true;
+    const goAhead = ctx.task.data.baseConflictAsked === true || resolveAll;
     const auto = goAhead ? undefined : decideGate("big_conflict", ctx.task, { settings: ctx.settings, project: ctx.project });
     if (!goAhead && !auto?.proceed) return abort(`${names.length} file${names.length === 1 ? "" : "s"} conflict – ${BIG_CONFLICT}`);
-    const yours = names.map((n) => ({ n, why: mustStayWithYou(n) })).filter((x) => x.why);
+    const yours = names.filter((n) => !locks.includes(n)).map((n) => ({ n, why: mustStayWithYou(n) })).filter((x) => x.why);
     if (yours.length) return abort(`these conflicted files must be resolved by you: ${yours.map((x) => `${x.n} (${x.why})`).join("; ")}`);
     if (auto?.auto) await recordAutoDecision(ctx.task, "big_conflict", auto.why, { what: `resolving ${names.length} conflicted file${names.length === 1 ? "" : "s"} with the latest ${baseBranch} (before the PR – nothing pushed)` });
   }
-  await ctx.agent("implementer", [
+  if (files.length) await ctx.agent("implementer", [
     `Merging the latest ${baseBranch} into this work hit conflicts. Resolve ONLY the conflicts in the files below: keep the intent of both sides (this work AND what landed on ${baseBranch}), remove every conflict marker, change nothing else, do not commit.`,
     files.map((f) => `### ${f.path}\n${untrusted(`conflict:${f.path}`, truncate(fs.readFileSync(path.join(wt, f.path), "utf8"), 8000))}`).join("\n\n"),
   ].join("\n\n"), { cwd: wt, tools: ["Read", "Edit", "Grep", "Glob"], maxTurns: simple ? 20 : 60 });
   const left = files.filter((f) => { try { return /^(<<<<<<<|>>>>>>>)( |$)/m.test(fs.readFileSync(path.join(wt, f.path), "utf8")); } catch { return true; } });
   if (left.length) return abort("some conflicts could not be resolved safely");
+  // lock files last: re-locked against the manifest the agent just merged
+  const stuckLocks = locks.filter((l) => !regenerateLockfile(wt, l));
+  if (stuckLocks.length) return abort(`these conflicted files must be resolved by you: ${stuckLocks.map((l) => `${l} (lock file – its package manager could not re-lock it here)`).join("; ")}`);
   if (attributionInDiff(G.git(wt, ["diff", "HEAD", "--", ...names], { allowFail: true })).length) return abort("the resolution mentioned AI authorship");
   try { G.git(wt, ["add", "-A"]); } catch (e: any) { return abort(`git could not stage the resolution: ${truncate(String(e?.message ?? e), 200)}`); }
   const done = commitMerge(wt, msg, baseRef);
@@ -721,7 +760,11 @@ export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok:
   const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
   const latest = G.resolveBase(ctx.project.local.path, baseBranch);
   if (latest.sha === ctx.task.data.baseSha) return { ok: true, baseBranch, moved: false };
-  if (!G.rebaseOnto(wt, latest.ref)) {
+  // 2.7 (KAN-90): the base is MERGED in (nothing is pushed yet, so the history style is free) – the commits that already
+  // passed stay in the branch, so their cached test results still count; a team that rebases keeps its rebase
+  const { teamUpdateStyle } = await import("./steps/rebase.js");
+  const rebased = teamUpdateStyle(ctx.project) === "rebase" && G.rebaseOnto(wt, latest.ref);
+  if (!rebased) {
     // E8: nothing is pushed yet – bring the latest base in and let the coding agent resolve a SMALL conflict; the
     // checks and tests run again on the result. A bigger one still stops and tells you.
     const resolved = await resolveBaseConflict(ctx, wt, latest.ref, baseBranch);
@@ -731,6 +774,51 @@ export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok:
   // B7: a lockfile the base changed gets its own packages (the link moves)
   await ensureNodePackages(wt, ctx.project.local.path);
   return { ok: true, baseBranch, moved: true };
+}
+
+/**
+ * 2.7 (KAN-90): right before the push after your PR approval – the latest base merged in, so the PR never opens with a
+ * conflict (KAN-90: approved 11:30, PRs 12:04, conflict alerts 12:22 and 14:21). A clean merge goes on (CI runs
+ * everything on the PR); a merge with conflicts is resolved and the change's tests run (fix rounds as usual). When that
+ * fails the approved code is pushed exactly as approved (the PR's conflict job takes over) – never worse than before.
+ * The merge is recorded (data.baseAfterApproval) so the approval binding accepts it, even after a restart.
+ */
+export async function mergeBaseAfterApproval(ctx: StepCtx, wt: string, approvedHead: string): Promise<{ merged: boolean; resolved: string[]; baseBranch?: string; kept?: string }> {
+  if (baseConflictsMode(ctx.settings) !== "resolve") return { merged: false, resolved: [] };
+  if (G.git(wt, ["status", "--porcelain", "--untracked-files=no"], { allowFail: true }).trim()) return { merged: false, resolved: [], kept: "uncommitted changes in the folder" };
+  const before = G.headSha(wt);
+  const oldBase = (getTask(ctx.task.id) ?? ctx.task).data.baseSha;
+  ctx.save({ baseConflictResolved: null });
+  let b: Awaited<ReturnType<typeof bringInLatestBase>>;
+  try { b = await bringInLatestBase(ctx, wt); } catch (e: any) { b = { ok: false, baseBranch: "", why: String(e?.message ?? e) }; }
+  const undo = (why: string) => {
+    G.git(wt, ["merge", "--abort"], { allowFail: true });
+    G.git(wt, ["reset", "--hard", "-q", before], { allowFail: true });
+    ctx.save({ baseSha: oldBase });
+    audit("service", "publish.base_after_approval_kept", ctx.task.id, { why: truncate(why, 300) });
+    return { merged: false, resolved: [] as string[], baseBranch: b.baseBranch, kept: why };
+  };
+  if (!b.ok) return undo(b.why);
+  if (!b.moved) return { merged: false, resolved: [], baseBranch: b.baseBranch };
+  const resolved: string[] = (getTask(ctx.task.id) ?? ctx.task).data.baseConflictResolved ?? [];
+  if (resolved.length) {
+    const g = await greenOrFix(ctx, wt, `After merging the latest ${b.baseBranch} (after your PR approval)`, fixRoundsFor(ctx.settings), false).catch((e: any) => ({ ok: false as const, failure: String(e?.message ?? e), rounds: 0 }));
+    if (!g.ok) return undo(`the tests failed after resolving: ${truncate(g.failure, 300)}`);
+  }
+  ctx.save({ baseAfterApproval: { from: before, to: G.headSha(wt), approved: approvedHead, base: b.baseBranch, resolved, at: new Date().toISOString() } });
+  audit("service", "publish.base_after_approval", ctx.task.id, { base: b.baseBranch, resolved });
+  return { merged: true, resolved, baseBranch: b.baseBranch };
+}
+
+/** 2.7: one Teams line for what mergeBaseAfterApproval did that you should know (conflicts resolved, or kept as approved). */
+async function tellBaseAfterApproval(ctx: StepCtx, merges: { ref: string; r: { merged: boolean; resolved: string[]; baseBranch?: string; kept?: string } }[]): Promise<void> {
+  const lines = merges.flatMap(({ ref, r }) => r.merged && r.resolved.length
+    ? [`- ${ref}: ${r.baseBranch ?? "the base"} moved after your OK – merged it in and resolved ${r.resolved.length} file${r.resolved.length === 1 ? "" : "s"} (${r.resolved.slice(0, 5).join(", ")}${r.resolved.length > 5 ? ", …" : ""}); the tests pass`]
+    : r.kept && r.kept !== "uncommitted changes in the folder" ? [`- ${ref}: could not bring the latest ${r.baseBranch ?? "base"} in (${r.kept}) – pushed exactly as you approved; I handle the conflict on the PR`] : []);
+  if (!lines.length) return;
+  const ref = ctx.task.source_ref ?? ctx.task.id;
+  await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `base-after-approval:${ctx.task.id}:${sha256(lines.join("|")).slice(0, 12)}`,
+    title: `🔀 ${ref}: brought the latest base in before the push`, body: lines.join("\n") }).catch(() => {});
 }
 
 /**
@@ -842,7 +930,7 @@ export function excludeTestOutputs(wt: string): void {
 }
 
 /** Run the project's detected lint / format / type checks on the changed files. */
-async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
+async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[] } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
   const ran: string[] = [];
   const notRun: string[] = [];
@@ -884,7 +972,9 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const codeOnly = (j: (typeof jobs)[number]) => !j.kinds.some((k) => ["build", "test", "eval", "baseline"].includes(k));
   // a person's check the PR already fails (named by the caller) is reported there, not run again
   const skip = new Set((opts.skipJobs ?? []).map((s) => s.trim().toLowerCase()));
-  const ordered = [...jobs.filter(codeOnly), ...jobs.filter((j) => !codeOnly(j))].filter((j) => !skip.has(j.job.trim().toLowerCase()));
+  // 2.7: a quick re-check after a fix runs only the job(s) that failed (the full run follows once they pass)
+  const only = opts.onlyJobs?.length ? new Set(opts.onlyJobs.map((s) => s.trim().toLowerCase())) : undefined;
+  const ordered = [...jobs.filter(codeOnly), ...jobs.filter((j) => !codeOnly(j))].filter((j) => !skip.has(j.job.trim().toLowerCase()) && (!only || only.has(j.job.trim().toLowerCase())));
   const done = new Set<string>();
   let buildPhase = false;
   // 21 Nov (B4): the variables that decide a CI step's result – not the folder path or a service's random port
@@ -951,6 +1041,9 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             // serve here – Docker on Windows, a scanner still loading its database): left to GitHub CI, which runs it with
             // its own service, never a failure of the change (26 Nov: ClamAV paused KAN-90 twice)
             if (job.services.length && serviceUnreachable(r.output)) { notRun.push(`${job.job} (its service did not answer on this computer: ${serviceUnreachable(r.output)} – GitHub CI runs this job with its own service)`); break; }
+            // 2.7: a job that failed only because this computer's cloud sign-in is missing or expired (SSO, keys) – GitHub
+            // CI runs it with its own credentials; never a fix round for the change
+            if (cloudCredentialsMissing(r.output) && !failingTestIds(r.output).length) { notRun.push(`${job.job} (this computer's cloud credentials are missing or expired: ${cloudCredentialsMissing(r.output)} – GitHub CI runs it)`); break; }
             if (killedForMemory(r.output, r.code)) { notRun.push(`${job.job} (killed for lack of memory on this computer, also with ${workers} worker${workers === 1 ? "" : "s"} – GitHub CI runs it)`); break; }
             // only failures THIS change causes block it: the same step on the base branch's latest commit (once per
             // commit, cached) – what fails there too comes from this computer or was already broken (19 Nov: WebKit
@@ -1262,6 +1355,14 @@ export function revertProtectedConfig(ctx: StepCtx, wt: string): string[] {
  *   - still red → the exact failures go to the implementer, its fix is committed, and everything runs again.
  * `untested`: the test command could not run on this computer (no test database…) – reported, not fixed.
  */
+/** 2.7: a quick re-check after a failed project check (not a CI job): runChecks with a job name that matches none runs only the project's checks. */
+const NO_CI_JOB = "~project-checks-only~";
+/** 2.7: the most fix rounds one final check may take – rounds stop earlier when the same failure repeats (greenOrFix). */
+export function fixRoundsFor(s?: { limits?: { fixRounds?: number } }): number {
+  const n = Number(s?.limits?.fixRounds);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 10) : 5;
+}
+
 export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds = 2, wholeSuite = false, skipJobs: string[] = []): Promise<
   { ok: true; flaky?: boolean; untested?: string; ran: string[]; rounds: number; notRun?: string[]; preexisting?: string[] } | { ok: false; failure: string; rounds: number; needsPerson?: string; personOutput?: string; personReport?: string }> {
   await ensureLockedEnv(wt);
@@ -1270,8 +1371,11 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
   // 21 Nov (B1/B2): the rounds and what each tried are saved per caller, so a restart continues at its round and the next
   // fix sees the earlier ones; cleared when the call ends
   const stateKey = `green:${slugify(when).slice(0, 40)}`;
-  const saved: { round?: number; attempts?: Attempt[] } = (ctx.task.data.greenState ?? {})[stateKey] ?? {};
-  const keep = (s: { round: number; attempts: Attempt[] } | null) => {
+  const saved: { round?: number; attempts?: Attempt[]; lastJob?: string; lastFiles?: string[] } = (ctx.task.data.greenState ?? {})[stateKey] ?? {};
+  // 2.7 (KAN-90): what failed last round – after a fix only that is re-checked first (the full run follows once it passes)
+  let lastJob: string | undefined = saved.lastJob;
+  let lastFiles: string[] | undefined = Array.isArray(saved.lastFiles) ? saved.lastFiles : undefined;
+  const keep = (s: { round: number; attempts: Attempt[]; lastJob?: string; lastFiles?: string[] } | null) => {
     const all = { ...(ctx.task.data.greenState ?? {}) };
     if (s) all[stateKey] = s; else delete all[stateKey];
     if (s || stateKey in (ctx.task.data.greenState ?? {})) ctx.save({ greenState: all });
@@ -1284,7 +1388,27 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     if (dirty() && !G.git(wt, ["diff", "-w", "--ignore-blank-lines"], { allowFail: true }).trim() && !G.git(wt, ["ls-files", "--others", "--exclude-standard"], { allowFail: true }).trim()) {
       commitWithConvention(ctx, wt, "apply the project's formatting", "chore");
     }
-    let checks = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs });
+    let flaky = false;
+    let untested: string | undefined;
+    const oldTests: string[] = [];
+    // 2.7 (KAN-90): after a fix round, first only what failed before – when it still fails, the next fix starts at once
+    // (no whole suite in between); when it passes, the full run below checks everything once
+    if (round > 0 && (lastJob || lastFiles?.length)) {
+      if (lastJob) {
+        const q = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs, onlyJobs: [lastJob] });
+        if (!q.ok && !q.needsPerson) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${q.output}`;
+      } else if (testCmd && lastFiles?.length) {
+        const q = await runTests(ctx, testCmd, wt, lastFiles);
+        if (q.code !== 0 && !q.envError && !environmentFailure(q.output)) {
+          const c = compactOutput(q.output, q.code);
+          failure = `Tests fail:\n${c.failures.length ? c.text : truncate(failingSection(q.output), 4000)}`;
+        }
+      }
+      audit("service", "build.quick_recheck", ctx.task.id, { when, round, job: lastJob, files: lastFiles?.length ?? 0, passed: !failure });
+    }
+    let checks: Awaited<ReturnType<typeof runChecks>> = { ok: true, output: "", ran: [] };
+    if (!failure) {
+    checks = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs });
     // a formatter / fixer hook rewrote files: keep its work and check again (one more time is enough)
     if (!checks.ok && !checks.needsPerson && dirty()) {
       commitWithConvention(ctx, wt, "apply the project's formatting", "chore");
@@ -1292,10 +1416,12 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     }
     // an eval / recorded baseline that changed is a person's decision – reported, never "fixed" by the agent
     if (!checks.ok && checks.needsPerson) return endWith({ ok: false as const, failure: checks.output, rounds: round, needsPerson: checks.needsPerson, personOutput: checks.personOutput, personReport: checks.personReport });
-    let flaky = false;
-    let untested: string | undefined;
-    const oldTests: string[] = [];
-    if (!checks.ok) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${checks.output}`;
+    lastJob = undefined; lastFiles = undefined;
+    if (!checks.ok) {
+      failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${checks.output}`;
+      // the failed CI job by name; a failed project check (lint command) is re-run by any quick re-check anyway
+      lastJob = /CI check "([^"]+)" fails/.exec(checks.output)?.[1] ?? NO_CI_JOB;
+    }
     else if (testCmd) {
       const t = await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);
       const env = t.envError ? `no test database: ${t.envError}` : t.code !== 0 ? environmentFailure(t.output) : undefined;
@@ -1315,15 +1441,19 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
             const c = compactOutput(again.output, again.code);
             const fresh = cmp?.preexisting.length ? `New failures (they pass on ${baseLabel(ctx)}; leave the others alone):\n${cmp.newOnes.slice(0, 20).join("\n")}\n\n` : "";
             failure = `Tests fail:\n${fresh}${c.failures.length ? c.text : truncate(failingSection(again.output), 4000)}`;
+            lastFiles = rerun?.length ? rerun : undefined;
           }
         }
       }
     }
+    }
     if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: oldTests.length ? [...(checks.preexisting ?? []), ...oldTests] : checks.preexisting });
     if (round >= rounds) return endWith({ ok: false as const, failure, rounds: round });
-    audit("service", "build.fix_round", ctx.task.id, { when, round: round + 1, failure: truncate(failure, 400) });
     // B2: the same failure as the round before → the strongest model, thinking harder
     const sig = failureSignature(failure);
+    // 2.7: rounds go on while the failure changes (progress); the same failure after the strongest model's try stops
+    if (sameInARow(history, sig.sig) >= 2) return endWith({ ok: false as const, failure, rounds: round });
+    audit("service", "build.fix_round", ctx.task.id, { when, round: round + 1, failure: truncate(failure, 400) });
     const escalate = sameInARow(history, sig.sig) >= 1;
     const before = G.headSha(wt);
     const fixRule = "Fix the root cause in the code (or in a test you added that is wrong). Do not weaken, skip or delete existing tests or checks, do not disable a lint rule, and do not change the team's check settings (lint / format / type / test / CI configuration files – such changes are put back). Keep the change minimal.";
@@ -1346,7 +1476,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     if (dirty()) commitWithConvention(ctx, wt, round === 0 ? "fix failing checks" : "fix failing checks (again)", "bug");
     // B1: out of turns is a round like any other – what it changed is committed and checked; the history says so
     history.push({ n: round + 1, failureSig: sig.sig, failure: sig.summary, diffStat: diffStatSince(wt, before), summary: r.outOfTurns ? "ran out of turns before finishing" : String(r.data?.summary ?? ""), escalated: escalate || undefined });
-    keep({ round: round + 1, attempts: history.slice(-6) });
+    keep({ round: round + 1, attempts: history.slice(-6), ...(lastJob ? { lastJob } : {}), ...(lastFiles?.length ? { lastFiles } : {}) });
   }
 }
 
@@ -2366,6 +2496,14 @@ export const STEPS: Record<string, StepFn> = {
         : `Resolve in ${wt} and say "resume ${ctx.task.source_ref}".`;
       return { status: "pause", reason: `Conflicts with the latest ${based.baseBranch}${based.why ? ` (${based.why})` : ""}. ${offer}`, waitsFor: "user" };
     }
+    // 2.7 (KAN-90): the final check already passed on exactly this code and this base (a restart, a resume, an upgrade)
+    // – nothing runs again; the result and its warnings stand
+    { const now = getTask(ctx.task.id) ?? ctx.task; const fc = now.data.finalChecks;
+      if (!based.moved && fc?.passed && fc.head === G.headSha(wt) && fc.base && fc.base === now.data.baseSha && Array.isArray(now.data.prepublishWarnings)
+        && !G.git(wt, ["status", "--porcelain", "--untracked-files=no"], { allowFail: true }).trim()) {
+        audit("service", "prepublish.reused", ctx.task.id, { head: fc.head });
+        return { status: "ok", note: `already passed on this code (${String(fc.at ?? "").slice(0, 16).replace("T", " ")}) – not run again${now.data.prepublishWarnings.length ? `; ${now.data.prepublishWarnings.join("; ")}` : ""}` };
+      } }
     // 21 Nov (B1): a re-run after a restart on the same code and the same base does not redo the clean-up passes below
     const prep = ctx.task.data.prepublishPrep;
     const reuse = !based.moved && !!prep && prep.head === G.headSha(wt) && prep.base === ctx.task.data.baseSha;
@@ -2444,7 +2582,7 @@ export const STEPS: Record<string, StepFn> = {
     // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
     const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
     for (const h of handVerified) warnings.push(`CI check "${h.job}" was not imitated locally – ${h.why} (run by hand by ${h.by}, ${h.at.slice(0, 16).replace("T", " ")}); GitHub's CI runs it on the PR.`);
-    let g = await greenOrFix(ctx, wt, finalCheck, 2, true, handVerified.map((h) => h.job));
+    let g = await greenOrFix(ctx, wt, finalCheck, fixRoundsFor(ctx.settings), true, handVerified.map((h) => h.job));
     // a recorded-results check (eval / replay) that the PLAN named, whose new results only ADD to the old ones (no
     // pass/fail change) and that the repository accepts with one command of its own: it does not stop the work – the PR
     // approval message explains it and approving the PR re-records them (20 Nov). Anything else stops and asks.
@@ -2458,13 +2596,13 @@ export const STEPS: Record<string, StepFn> = {
           ctx.save({ acceptWithPr: { check, command: info.acceptCommand }, acceptWithPrDone: null });
           warnings.push(`Recorded results "${check}" change as planned: ${truncate(info.summary, 500)} – no pass/fail result changed, only additions. Approving this PR also re-records them with the repository's own \`${info.acceptCommand}\` (committed in the PR). Reject if those results are not what you want.`);
           withPr.push(check);
-          g = await greenOrFix(ctx, wt, finalCheck, 2, true, withPr);   // every OTHER check must still pass
+          g = await greenOrFix(ctx, wt, finalCheck, fixRoundsFor(ctx.settings), true, withPr);   // every OTHER check must still pass
           continue;
         }
       }
       const pc = await personCheckStop(ctx, wt, g, "Before the PR");
       if (!pc.accepted) return pc.result;
-      g = await greenOrFix(ctx, wt, finalCheck, 2, true, withPr);
+      g = await greenOrFix(ctx, wt, finalCheck, fixRoundsFor(ctx.settings), true, withPr);
     }
     if (!g.ok && g.needsPerson) return (await personCheckStop(ctx, wt, g, "Before the PR")).result!;
     if (!withPr.length && ctx.task.data.acceptWithPr) ctx.save({ acceptWithPr: null });
@@ -2486,7 +2624,7 @@ export const STEPS: Record<string, StepFn> = {
     { const nt: string[] = (ctx.task.data.selfReview?.notTested ?? []).filter((x: string) => !(ctx.task.data.testsUnavailable && /could not run on this computer/.test(x)));
       if (nt.length) warnings.push(`Not tested: ${nt.join("; ")}`); }
     // 2.2 (B1): what the final checks PROVED – the PR checklist is ticked from this (the Claude path has no earlier record)
-    ctx.save({ finalChecks: { passed: true, head: G.headSha(wt), checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
+    ctx.save({ finalChecks: { passed: true, head: G.headSha(wt), base: (getTask(ctx.task.id) ?? ctx.task).data.baseSha, checks: g.ran ?? [], tests: g.untested ? "not run" : "passed", scope: "full suite vs base", flaky: !!g.flaky,
       preexisting: g.preexisting ?? [], notRun: g.notRun ?? [], at: new Date().toISOString() },
       scans: { ...(getTask(ctx.task.id)?.data.scans ?? {}), secrets: "clean", attribution: "clean" } });
     // 2.4 (bug): the PR text, the integration check and Teams read data.tests – on the Claude path it was never set, so a
@@ -2669,10 +2807,13 @@ export const STEPS: Record<string, StepFn> = {
     const P = await import("./personCheck.js");
     const bind = verifyBinding(a, wt);
     // the only commit since the approval is the re-recorded results that approval covered: not a change after it
-    if (!bind.ok && !P.onlyAcceptedSinceApproval(ctx.task, a.head_sha, wt)) return { status: "pause", reason: `STALE: ${bind.reason}` };
+    if (!bind.ok && !P.onlyAcceptedSinceApproval(ctx.task, a.head_sha, wt) && !P.onlyOursSinceApproval(ctx.task, a.head_sha, wt)) return { status: "pause", reason: `STALE: ${bind.reason}` };
     const gh = clients.github();
     const repo = ctx.project.github?.repo;
     if (!gh || !repo) return { status: "fail", reason: "GitHub is not connected for this project" };
+    // 2.7: the latest base merged in right before the push – the PR never opens with a conflict (you approved the change;
+    // a merge the plugin makes for it is told, not asked again)
+    if (a.head_sha) await tellBaseAfterApproval(ctx, [{ ref: ctx.task.source_ref ?? ctx.task.id, r: await mergeBaseAfterApproval(ctx, wt, a.head_sha) }]);
     // approved → the frontend's screenshots now, before anything is pushed (a PR never goes out without them)
     { const { screenshotsForPr } = await import("./screenshots.js"); const wait = await screenshotsForPr(ctx); if (wait) return wait; }
     // approved → the planned recorded results are re-recorded now, last thing before the push
@@ -2977,11 +3118,20 @@ export const STEPS: Record<string, StepFn> = {
       const part = getTask(b.id);
       const project = part ? getProject(part.project_id) : undefined;
       if (!part || !project?.github?.repo || !part.worktree || !fs.existsSync(part.worktree)) return { status: "fail", reason: `The ${b.project ?? b.id} part or its workspace is missing` };
-      const { onlyAcceptedSinceApproval } = await import("./personCheck.js");
+      const { onlyAcceptedSinceApproval, onlyOursSinceApproval } = await import("./personCheck.js");
       const changed = G.headSha(part.worktree) !== b.headSha || G.diffHash(part.worktree, b.baseSha) !== b.diffHash;
-      if (changed && !onlyAcceptedSinceApproval(part, b.headSha, part.worktree)) return { status: "pause", reason: `STALE: the ${part.project_id} change was modified after your approval – refresh to approve again` };
+      if (changed && !onlyAcceptedSinceApproval(part, b.headSha, part.worktree) && !onlyOursSinceApproval(part, b.headSha, part.worktree)) return { status: "pause", reason: `STALE: the ${part.project_id} change was modified after your approval – refresh to approve again` };
       items.push({ part, project, b });
     }
+    // 2.7: each repository gets the latest base merged in right before the push (told, not asked again)
+    { const merges: { ref: string; r: Awaited<ReturnType<typeof mergeBaseAfterApproval>> }[] = [];
+      for (const it of items) {
+        const partCtx: StepCtx = { ...ctx, task: getTask(it.part.id) ?? it.part, project: it.project } as StepCtx;
+        partCtx.save = (patch) => { partCtx.task = mergeData(it.part.id, patch); return partCtx.task; };
+        merges.push({ ref: it.part.source_ref ?? it.part.project_id, r: await mergeBaseAfterApproval(partCtx, it.part.worktree!, it.b.headSha) });
+        it.part = getTask(it.part.id) ?? it.part;
+      }
+      await tellBaseAfterApproval(ctx, merges); }
     const prs: { project: string; repo: string; number: number; url: string; title: string; body: string; existing: boolean }[] = [];
     // approved → each frontend part's screenshots now, before ANY repository is pushed (a PR never goes out without them)
     for (const { part, project } of items) {

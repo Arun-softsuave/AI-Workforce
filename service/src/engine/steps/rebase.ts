@@ -12,6 +12,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { audit } from "../../core/db.js";
 import { mergeData, getTask } from "../tasks.js";
 import { truncate } from "../../core/util.js";
@@ -45,6 +46,38 @@ export function mustStayWithYou(p: string): string | undefined {
   if (NEVER_SIMPLE.test(p)) return /\.lock$|lock\.json$|lock\.yaml$|go\.sum$/i.test(p) ? "lock file – regenerate it with the package manager" : "binary file";
   if (RECORDED.test(p)) return "recorded expected output – a person decides which version is right";
   return undefined;
+}
+
+/**
+ * 2.7: how a conflicted lock file is rebuilt – the base's version is taken, then the repository's own package manager
+ * re-locks it against this work's manifest. Only managers that can re-lock without installing; undefined = stays yours.
+ */
+export const LOCK_REGEN: { file: RegExp; tool: string; args: string[] }[] = [
+  { file: /(^|\/)package-lock\.json$/, tool: "npm", args: ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"] },
+  { file: /(^|\/)pnpm-lock\.yaml$/, tool: "pnpm", args: ["install", "--lockfile-only", "--ignore-scripts"] },
+  { file: /(^|\/)uv\.lock$/, tool: "uv", args: ["lock"] },
+  { file: /(^|\/)poetry\.lock$/, tool: "poetry", args: ["lock", "--no-update"] },
+];
+export function lockRegenFor(p: string): { tool: string; args: string[] } | undefined {
+  const r = LOCK_REGEN.find((x) => x.file.test(p));
+  return r ? { tool: r.tool, args: r.args } : undefined;
+}
+
+/**
+ * Rebuild a conflicted lock file during a merge of the base: take the base's version ("theirs" while merging the base
+ * into this branch), then re-lock in its folder. true = rebuilt and staged; false = it stays with you (no tool, failed).
+ */
+export function regenerateLockfile(wt: string, file: string): boolean {
+  const how = lockRegenFor(file);
+  if (!how) return false;
+  try {
+    G.git(wt, ["checkout", "--theirs", "--", file]);
+    const dir = path.dirname(path.join(wt, file));
+    const r = spawnSync(how.tool, how.args, { cwd: dir, shell: process.platform === "win32", windowsHide: true, encoding: "utf8", timeout: 10 * 60_000 });
+    if (r.status !== 0) return false;
+    G.git(wt, ["add", "--", file]);
+    return true;
+  } catch { return false; }
 }
 
 /** The checks a git hook (pre-commit) reported as failed, from git's error text. */
@@ -265,12 +298,17 @@ export const REBASE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     }
     const test = ctx.project.local.testCommand;
     if (test) {
-      const t = await G.runCommand(test, wt, 15 * 60_000).catch((e: any) => ({ code: 1, output: String(e?.message ?? e) }));
-      if (t.code !== 0) {
+      // 2.7 (KAN-90): the change's own tests through the usual check (cached results, failures the base has too don't
+      // count, this computer's environment problems are not failures) with ONE fix round – GitHub CI runs the whole suite
+      // on the push. Before: the whole suite raw, and the first failure gave up without saying what failed.
+      const S = await import("../steps.js");
+      const g = await S.greenOrFix(ctx, wt, `After resolving the conflict with ${r.base}`, 1, false).catch((e: any) => ({ ok: false as const, failure: String(e?.message ?? e), rounds: 0 }));
+      if (!g.ok) {
         G.git(wt, ["reset", "--hard", before], { allowFail: true });
         recordConflict(ctx.task.id, { state: "open", num: r.num, base: r.base, files: names, why: "tests failed after resolving" });
-        await tell(ctx, `⚠️ PR #${r.num} (${ref}) conflicts with ${r.base}`, `I resolved the conflict in ${names.join(", ")} but the tests then failed, so nothing was pushed. Please resolve it on ${r.branch}.`, r.url);
-        return { status: "done", note: "tests failed after resolving – told you" };
+        audit("service", "rebase.tests_failed", ctx.task.id, { num: r.num, failure: truncate(g.failure, 2000) });
+        await tell(ctx, `⚠️ PR #${r.num} (${ref}) conflicts with ${r.base}`, `I resolved the conflict in ${names.join(", ")}, but the tests still fail after a fix attempt, so nothing was pushed:\n\n${truncate(g.failure, 1500)}\n\nSay "resolve the conflicts on PR ${r.num} yourself" to let me try again, or resolve it on ${r.branch}.`, r.url);
+        return { status: "done", note: "tests failed after resolving – told you what failed" };
       }
     }
     ctx.save({ rebase: { ...r, changed: true, resolved: names, big, how: `merged ${r.base} in, resolved ${names.length > 4 ? `${names.length} files` : names.join(", ")}` } });

@@ -284,7 +284,7 @@ test("16: a new test in a __tests__ folder of another feature is kept in the PR"
 test("17: a red final check is fixed by the coding agent instead of failing the ticket", async () => {
   const src = (await import("node:fs")).readFileSync(new URL("../../src/engine/steps.ts", import.meta.url), "utf8");
   assert.ok(!/return \{ status: "fail", reason: `(Final test run failed|Project checks failed) after rebase/.test(src), "no hard fail on the final check");
-  assert.match(src, /const finalCheck = "Final check before the PR[\s\S]{0,1200}greenOrFix\(ctx, wt, finalCheck, 2, true[,)]/);
+  assert.match(src, /const finalCheck = "Final check before the PR[\s\S]{0,1200}greenOrFix\(ctx, wt, finalCheck, fixRoundsFor\(ctx\.settings\), true[,)]/);
   assert.match(src, /greenOrFix\(ctx, wt, "After the review fixes"\)/, "the review's fixes are checked and tested too");
 });
 

@@ -902,7 +902,8 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
       out = r.data; error = r.error;
       if (out && typeof out === "object") by = "planner";
     }
-    const plan = normalisePlan(out, sc, { repos, defaultRepo, stack: (ctx.settings as any).scopes?.stack !== false, by });
+    const { stackingMode } = await import("../steps.js");
+    const plan = normalisePlan(out, sc, { repos, defaultRepo, stack: (ctx.settings as any).scopes?.stack !== false && stackingMode(ctx.settings) === "open-pr", by });
     if (error) plan.notes.push(`Planned from the ticket text only (the planner failed: ${truncate(error, 80)}).`);
     ctx.save({ scope: { ...sc, plan } });
     audit("service", "scope.planned", ctx.task.id, { tickets: plan.tickets.length, waves: plan.waves.length, edges: plan.edges.length, by });
@@ -999,8 +1000,16 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
       }
       children[key] = child.id;
     }
+    // 2.7: with stacking "never" (default) a ticket that depends on another one in the SAME repository starts from the
+    // latest base right away (you chose this, 30 Nov) – its conflicts are resolved at the final merge of the base; the
+    // order stays in the plan and the merge note. Dependencies across repositories still wait as before.
+    const repoOf = (k: string) => sc.plan!.tickets.find((t) => t.key === k)?.repo;
+    const { stackingMode } = await import("../steps.js");
+    const never = stackingMode(ctx.settings) === "never";
     for (const e of sc.plan.edges) {
       const a = children[e.from], b = children[e.to];
+      if (never && e.type === "stacks_on") continue;
+      if (never && e.type === "depends_on" && repoOf(e.from) && repoOf(e.from) === repoOf(e.to)) continue;
       if (a && b) addEdge(a, b, e.type);
     }
     ctx.save({ scope: { ...sc, children, spawnedAt: sc.children ? (sc as any).spawnedAt : nowIso() } });

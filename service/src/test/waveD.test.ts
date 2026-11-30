@@ -216,7 +216,7 @@ test("E8b (21 Nov): a BIG conflict before the PR stops once and offers; your \"r
     return { ok: true, text: "{}", data: {}, tokensIn: 1, tokensOut: 1, costUsd: 0, model: "m" } as any;
   } };
   const t = task({ project: "e8b", ref: "KAN-801", data: { baseSha: base, testsUnavailable: { reason: "test" } } });
-  const ctx = ctxOf({ ...getTask(t.id)!, worktree: repo, branch: "feat/KAN-801", data: { ...getTask(t.id)!.data, baseSha: base, testsUnavailable: { reason: "test" } } } as any, runner);
+  const ctx = ctxOf({ ...getTask(t.id)!, worktree: repo, branch: "feat/KAN-801", data: { ...getTask(t.id)!.data, baseSha: base, testsUnavailable: { reason: "test" } } } as any, runner, S((x) => { x.workflow.baseConflicts = "ask"; }));   // 2.7: the old "ask" mode (the default resolves every conflict)
   // 1st: too big to resolve without an OK (normal mode) → it stops, offers, and nothing was changed
   const first = await STEPS.prepublish(ctx);
   assert.equal(first.status, "pause", JSON.stringify(first));
@@ -234,7 +234,7 @@ test("E8b (21 Nov): a BIG conflict before the PR stops once and offers; your \"r
 
   // auto mode: the same big conflict is resolved on the first try – no stop
   sh(repo, "reset", "-q", "--hard", "HEAD~1");
-  const autoSettings = { ...S(), workflow: { ...S().workflow, mode: "auto" } } as any;
+  const autoSettings = { ...S(), workflow: { ...S().workflow, mode: "auto", baseConflicts: "ask" } } as any;
   const actx = ctxOf({ ...ctx.task, data: { ...ctx.task.data, baseSha: base, baseConflictResolved: null, baseConflictAsked: null, prepublishPrep: null } } as any, runner, autoSettings);
   const r = await STEPS.prepublish(actx);
   assert.equal(r.status, "ok", JSON.stringify(r));

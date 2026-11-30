@@ -28,6 +28,11 @@ export interface Settings {
     implementLoops: number; reviewRounds: number; maxDiffLines: number;
     /** 21 Nov (B6): no further build-type job starts while free memory is below this (GB). */
     minFreeGbForHeavy?: number;
+    /**
+     * 2.7: the most fix rounds one final check may take (default 5). Rounds continue only while the number of failures
+     * drops; the same failure twice in a row stops earlier.
+     */
+    fixRounds?: number;
   };
   notifications: {
     primary: Channel; fallback: Channel[]; quietHours?: string; digestTime: string;
@@ -79,6 +84,23 @@ export interface Settings {
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
      */
     leadSessions?: "per-phase" | "single";
+    /**
+     * 2.7 (KAN-90): "never" (default) – every ticket starts from the latest base branch (dev); a ticket touching the same
+     * area as another open PR is only noted, and conflicts are resolved at the final merge of the base. "open-pr" – the
+     * old behaviour: build on top of the other ticket's open PR branch (stacked PRs).
+     */
+    stacking?: "never" | "open-pr";
+    /**
+     * 2.7: "resolve" (default) – before the PR question the latest base is merged and EVERY conflict is resolved by the
+     * coding agent (binaries / recorded results excepted), then tested. "ask" – a conflict bigger than a few lines pauses
+     * for your OK (the old behaviour).
+     */
+    baseConflicts?: "resolve" | "ask";
+    /**
+     * 2.8: true (default) – screenshots and the PDF report are made BEFORE the "raise the PR?" question and sent with it;
+     * the PR reuses them. false – the old order (screenshots after your approval, PDF after the PR).
+     */
+    previewBeforeApproval?: boolean;
   };
   service: { port: number };
   /** How pull requests are raised and looked after (set at onboarding: `aiw prefs`). */
@@ -100,6 +122,12 @@ export interface Settings {
   engine: { version: EngineVersion };
   /** The Teams Conductor (conductor/conductor.ts). On unless `enabled: false` (then the older intent model reads messages). */
   conductor?: { enabled: boolean };
+  /**
+   * 2.9: the Teams Operator (chat/operator.ts) – one Claude session with the plugin's tools reads every Teams message the
+   * exact commands don't cover, like a Claude Code terminal. Off unless `enabled: true` (the Conductor path stays as the
+   * fallback either way). tier: the model it uses (default "large").
+   */
+  operator?: { enabled?: boolean; tier?: "small" | "medium" | "large" };
   /** Figma: "token" (default) uses the access token; "desktop" uses the Figma desktop app's local MCP server. */
   figma?: { mode?: "token" | "desktop" };
 }

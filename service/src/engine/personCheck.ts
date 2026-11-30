@@ -150,6 +150,19 @@ export function onlyAcceptedSinceApproval(t: Pick<Task, "data">, approvedHead: s
   return !!d && !!approvedHead && d.from === approvedHead && G.headSha(wt) === d.to;
 }
 
+/**
+ * 2.7: every commit since the approval is one the plugin itself made for that approval – the latest base merged in right
+ * before the push (data.baseAfterApproval) and/or the re-recorded results (data.acceptWithPrDone), in either order.
+ * Any other change after the approval is still stale.
+ */
+export function onlyOursSinceApproval(t: Pick<Task, "data">, approvedHead: string | null | undefined, wt: string): boolean {
+  if (!approvedHead) return false;
+  const links = [t.data?.baseAfterApproval, t.data?.acceptWithPrDone].filter((x): x is { from: string; to: string } => !!x?.from && !!x?.to);
+  let at = approvedHead;
+  for (let pass = 0; pass < 2; pass++) for (const l of links) if (l.from === at) at = l.to;
+  return at !== approvedHead && G.headSha(wt) === at;
+}
+
 /** The saved explanations of a ticket part (or its parts). */
 export function personChecksOf(itemId: string): Record<string, PersonCheckInfo> {
   return (getTask(itemId)?.data?.personChecks ?? {}) as Record<string, PersonCheckInfo>;

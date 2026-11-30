@@ -110,7 +110,8 @@ test("L2 / B8: a ticket that changes the same files as one being built waits for
   assert.equal(overlappingItem(getTask(second.id)! as any, ["src/payments/**"])?.ref, first.source_ref);
   assert.equal(overlappingItem(getTask(second.id)! as any, ["src/web/**"]), undefined);
   const base = sh(repo, "rev-parse", "HEAD");
-  const ctx = { task: { ...getTask(second.id)!, worktree: repo, data: { ...getTask(second.id)!.data, baseSha: base } }, project: { id: "ovl", local: { path: repo } }, settings: S(),
+  // 2.7: waiting for / stacking on another ticket is the "open-pr" stacking mode (the default builds from the base)
+  const ctx = { task: { ...getTask(second.id)!, worktree: repo, data: { ...getTask(second.id)!.data, baseSha: base } }, project: { id: "ovl", local: { path: repo } }, settings: S((s) => { s.workflow.stacking = "open-pr"; }),
     runner: undefined, params: {}, usage: { tokensIn: 0, tokensOut: 0, cost: 0, agents: [] }, save: (p: any) => { ctx.task = { ...ctx.task, data: { ...ctx.task.data, ...p } }; return ctx.task; } } as any as StepCtx;
   ctx.agent = makeAgentCaller(() => ctx);
   const r = await STEPS.implement_test(ctx);
