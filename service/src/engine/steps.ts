@@ -1633,12 +1633,30 @@ const section = (title: string, body: string) => (body.trim() ? `**${title}**\n$
  * when the item has a design document (W5a) one line pointing at it – its ≤ 10-line summary is in `aiw explain`.
  */
 export function planMessage(t: Task): string {
-  const full = planDetails(t);
+  const full = withLeadNotes(t, planDetails(t));
   const v = docVersion(t.data.leadId ?? t.id);
   if (!v) return full;
   const doc = `📘 Design document v${v} – \`aiw explain ${t.source_ref ?? t.id}\` shows it.`;
   const at = full.lastIndexOf("\n\n💰 ");
   return at >= 0 ? `${full.slice(0, at)}\n\n${doc}${full.slice(at)}` : `${full}\n\n${doc}`;
+}
+
+/**
+ * 3.1: what the lead could not get (request_info) and what it flagged (flag_situation), placed before the cost line of
+ * the plan message. Unchanged text when there is nothing.
+ */
+export function withLeadNotes(t: Task, text: string): string {
+  const src = t.data.leadId ? getTask(t.data.leadId)?.data ?? t.data : t.data;
+  const missing: any[] = Array.isArray(src?.missingInfo) ? src.missingInfo : [];
+  const flagged: any[] = (Array.isArray(src?.situations) ? src.situations : []).filter((x: any) => x.move !== "needs_user" && x.move !== "stop_ticket");
+  const lines = [
+    ...missing.map((m) => `- Missing: ${m.what}${m.reason ? ` (${m.reason})` : ""}`),
+    ...flagged.map((x) => `- ${x.move === "skip_screenshots" ? "No screenshots" : x.move === "no_tests_possible" ? "Not testable here" : "Note"}: ${x.what}`),
+  ];
+  if (!lines.length) return text;
+  const block = `⚠️ Worth knowing\n${lines.join("\n")}`;
+  const at = text.lastIndexOf("\n\n💰 ");
+  return at >= 0 ? `${text.slice(0, at)}\n\n${block}${text.slice(at)}` : `${text}\n\n${block}`;
 }
 
 /** The whole plan, readable in a chat: nothing is cut off (long messages are split into parts by the Teams sender). */

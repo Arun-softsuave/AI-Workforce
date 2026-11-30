@@ -138,9 +138,13 @@ export interface Settings {
    * repoFacts – frontend or not, CI job kinds and how money is stored, decided once per repository and saved;
    * failureReader – a failure code can't place (no base comparison, a job with services) is read before a fix round;
    * progressRounds – review and integration rounds go on while the findings drop (hard cap limits.fixRounds);
-   * plannerOrder – a batch's order follows the scope planner when it answered (text-found links only fill gaps).
+   * plannerOrder – a batch's order follows the scope planner when it answered (text-found links only fill gaps);
+   * missingInfo (3.1) – the lead can ask for missing information (request_info: code fetches it, or asks you) and the
+   *   brief gets the code graph's starting point;
+   * situations (3.1) – the lead can flag a stage that doesn't fit (flag_situation) and Claude reads a pause / failure
+   *   before the code's fixed text is sent (retry once, a concrete question, or the cause in plain words).
    */
-  judgment?: { repoFacts?: boolean; failureReader?: boolean; progressRounds?: boolean; plannerOrder?: boolean };
+  judgment?: { repoFacts?: boolean; failureReader?: boolean; progressRounds?: boolean; plannerOrder?: boolean; missingInfo?: boolean; situations?: boolean };
   /** Figma: "token" (default) uses the access token; "desktop" uses the Figma desktop app's local MCP server. */
   figma?: { mode?: "token" | "desktop" };
 }
@@ -312,6 +316,7 @@ export function removeProject(id: string): boolean {
 }
 
 /** 3.0: is this Claude judgment on? (settings.judgment.<key>, true unless set to false – false runs the old code path). */
-export function judgmentOn(key: "repoFacts" | "failureReader" | "progressRounds" | "plannerOrder", s: Settings = loadSettings()): boolean {
+export type JudgmentKey = "repoFacts" | "failureReader" | "progressRounds" | "plannerOrder" | "missingInfo" | "situations";
+export function judgmentOn(key: JudgmentKey, s: Settings = loadSettings()): boolean {
   return s.judgment?.[key] !== false;
 }

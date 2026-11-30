@@ -19,7 +19,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, type ProjectConfig } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, type ProjectConfig } from "../../core/config.js";
+import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
+import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
@@ -322,7 +324,9 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
     const L = await import("../../intake/links.js");
     const text = S.ticketText(getTask(lead.id)!);
     links = [...new Set(L.urlsIn(text))].slice(0, 15).map((u) => { const c = L.classifyLink(u); return { url: c.url ?? u, kind: c.kind }; });
-    const readable = links.filter((l) => l.kind === "confluence" || l.kind === "web").slice(0, 3);
+    // 3.1 (A3): a project whose earlier tickets had to ask for linked pages gets more of them read up front
+    const linkLimit = judgmentOn("missingInfo") && pastNeeds(lead.project_id).kinds.includes("url") ? 6 : 3;
+    const readable = links.filter((l) => l.kind === "confluence" || l.kind === "web").slice(0, linkLimit);
     const docs: string[] = [];
     if (readable.length) {
       const got = await L.resolveLinks(readable.map((l) => L.classifyLink(l.url)), { timeoutMs: 20_000 });
@@ -344,8 +348,44 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
     const ask = await findDesignFrames({ ...ctx, task: getTask(lead.id)! }, projects, { lead: true });
     if (ask) return ask;
   } catch (e: any) { logger.warn("lead inputs: Figma frames not found", { error: e?.message }); }
+  // 3.1 (A2): where the code graph points for this ticket – run by the code once, so every session starts from it
+  try { const cs = await codeStartFor(getTask(lead.id)!, targets); if (cs.length) mergeData(lead.id, { codeStart: cs }); }
+  catch (e: any) { logger.warn("lead inputs: code graph not asked", { error: e?.message }); }
   mergeData(lead.id, { leadInputsAt: new Date().toISOString() });
   return undefined;
+}
+
+/** Most of one repository's code-graph starting point kept for the brief. */
+export const CODE_START_CHARS = 4000;
+/** Test hook: the graph query (tests answer without Graphify). */
+let graphAsk: ((repo: string, question: string) => Promise<string>) | undefined;
+export function setCodeStartQueryForTests(fn: typeof graphAsk): void { graphAsk = fn; }
+
+/**
+ * 3.1 (A2): per repository with a code graph, the graph's answer to the ticket's title and criteria (cached by the graph
+ * file's version). A miss ("No matching code") or no graph adds nothing. Off with judgment.missingInfo = false.
+ */
+export async function codeStartFor(lead: Task, targets: string[]): Promise<{ repo: string; text: string }[]> {
+  if (!judgmentOn("missingInfo")) return [];
+  const Gr = await import("../../brain/graph.js");
+  const k = lead.data.ticket ?? {};
+  const criteria = Array.isArray(k.criteria) ? k.criteria.join("; ") : String(k.criteria ?? k.acceptance ?? "");
+  const question = `${lead.title ?? k.title ?? ""}. ${criteria}`.replace(/\s+/g, " ").trim().slice(0, 500);
+  if (!question) return [];
+  const out: { repo: string; text: string }[] = [];
+  for (const repo of [...new Set(targets)]) {
+    try {
+      if (!graphAsk && !Gr.hasGraph(repo)) continue;
+      const { cacheGet, cachePut } = await import("../../knowledge/broker.js");
+      const version = graphAsk ? "test" : `${repo}:${fs.statSync(Gr.graphFile(repo)).mtimeMs}`;
+      const key = `codestart:${repo}:${question}`;
+      let text = graphAsk ? undefined : cacheGet(key, version)?.text;
+      if (text === undefined) { text = graphAsk ? await graphAsk(repo, question) : await Gr.graphQuery(repo, question, 1500); if (!graphAsk) cachePut(key, version, text); }
+      if (!text?.trim() || /^(No matching code|The code graph could not answer|Several matches)/.test(text.trim())) continue;
+      out.push({ repo, text: text.slice(0, CODE_START_CHARS) });
+    } catch { /* this repository's starting point is optional */ }
+  }
+  return out;
 }
 
 /** Unique, non-empty lines in their first order (feedback written twice is shown once – nothing else is dropped). */
@@ -380,6 +420,7 @@ export async function ticketContext(lead: Task): Promise<string> {
     frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : noDesign,
     S.scopeNoteBlock(lead).trim(),
     feedback ? `## Feedback from the user (all of it – apply every point)\n${feedback}` : "",
+    infoBlock(lead.data),
     (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (put the ones still open after reading the code in your ONE ask_user batch)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
   ].filter(Boolean).join("\n\n");
 }
@@ -389,9 +430,23 @@ function briefOf(lead: Task, parts: Task[], context: string): string {
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
     context,
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
+    codeStartBlock(lead.data),
+    pastNeedsLine(lead.project_id),
     sizeRule(lead.size),
     `## Your first job\nSteps 1–4: understand the ticket (start from the project knowledge below), write the design document, run goldfish_review, then ask_user once if the user must decide something, write the handoff_note, and request_plan_approval.`,
   ].filter(Boolean).join("\n\n");
+}
+
+/** 3.1 (A2): where the code graph points for this ticket – computed by the code before the session, a starting point to verify. */
+export function codeStartBlock(data: Record<string, any>): string {
+  const xs: { repo: string; text: string }[] = Array.isArray(data?.codeStart) ? data.codeStart : [];
+  if (!xs.length) return "";
+  return `## Where the code graph points (starting point – verify; then code_affected on what you change)\n${xs.map((x) => `### ${x.repo}\n${x.text}`).join("\n\n")}`;
+}
+
+/** 3.1 (A3): what earlier tickets of the project had to ask for (empty when nothing, or judgment.missingInfo is off). */
+function pastNeedsLine(projectId: string): string {
+  try { if (!judgmentOn("missingInfo")) return ""; return pastNeeds(projectId).line; } catch { return ""; }
 }
 
 /** Navex "run only the steps the ticket needs": a small ticket is done by the lead itself. */
@@ -945,7 +1000,11 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
       if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) };
       if (o.kind === "finish") {
-        ctx.save({ leadResult: { summary: o.summary, criteria: o.criteria ?? [], gaps: o.gaps ?? [] }, criteriaEvidence: o.criteria ?? [], plan: { ...(lead.data.plan ?? {}), summary: lead.data.plan?.summary ?? o.summary } });
+        // 3.1: what could not be fetched and what was flagged as a gap go to the PR text and the report with the session's gaps
+        const fresh = getTask(lead.id)!.data;
+        const extraGaps = [...missingLines(fresh).map((m) => `Built without: ${m}`), ...situationLines({ situations: (fresh.situations ?? []).filter((x: any) => x.gap) })];
+        const gaps = [...(o.gaps ?? []), ...extraGaps.filter((g) => !(o.gaps ?? []).includes(g))];
+        ctx.save({ leadResult: { summary: o.summary, criteria: o.criteria ?? [], gaps }, criteriaEvidence: o.criteria ?? [], plan: { ...(lead.data.plan ?? {}), summary: lead.data.plan?.summary ?? o.summary } });
         return { status: "ok", note: o.summary ? String(o.summary).slice(0, 140) : "lead finished" };
       }
       // plan: the existing plan gate decides (your rules, auto mode, notices) and sends it to Teams

@@ -380,6 +380,21 @@ export const AGENTS: Record<string, AgentDef> = {
     schema: obj({ verdict: { type: "string", enum: ["change", "environment", "preexisting", "flaky", "unsure"] }, confidence: { type: "string", enum: ["high", "medium", "low"] }, evidence: str, why: str }),
     tools: ["Read", "Grep", "Glob"],
   },
+  // 3.1: a step paused or failed with the code's fixed text – Claude reads the situation first (engine/situations.ts)
+  "situation-reader": {
+    tier: "medium",
+    system: [
+      "You are the senior engineer looking after an automated ticket pipeline. One step has just paused or failed with the pipeline's own fixed text. You get the step, its reason, the steps before it, the item's state and recent events.",
+      "Decide what really happened (cause, in plain words a developer understands at once) and the ONE best next move:",
+      "- retry_once: a passing glitch (a timeout, a network error, a session that stopped early, a lock held a moment) – running the same step again will most likely work;",
+      "- ask_user: the developer must decide or provide something – write one concrete question with 2-4 short options, the recommended one first;",
+      "- keep: the pipeline's own handling is right (or you are not sure).",
+      "Never suggest skipping an approval, pushing, or treating a failed check as passed. When the evidence does not prove your reading, answer keep with confidence low. evidence: the exact line(s) from what you were given that prove it.",
+      "Never mention AI, Claude or any tool.",
+    ].join("\n"),
+    schema: obj({ cause: str, move: { type: "string", enum: ["keep", "retry_once", "ask_user"] }, question: str, options: { type: "array", items: str }, confidence: { type: "string", enum: ["high", "medium", "low"] }, evidence: str }),
+    tools: [],
+  },
   // 3.0: what each CI job of a repository really is and how it stores money – decided once per repository (brain/repoFacts.ts)
   "repo-facts": {
     tier: "medium",
@@ -480,7 +495,7 @@ export const AGENTS: Record<string, AgentDef> = {
  *  low: classify / distil / describe;  medium: review, knowledge, CI fix, reports;  high: explore, lead, plan, build M/L.
  */
 export const AGENT_EFFORT: Record<string, Effort> = {
-  triage: "low", intent: "low", "image-describer": "low", "repo-facts": "low", "failure-reader": "medium", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
+  triage: "low", intent: "low", "image-describer": "low", "repo-facts": "low", "failure-reader": "medium", "situation-reader": "medium", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
   "doc-reader": "medium", onboarder: "medium", analyst: "medium", analyser: "medium", "plan-reviewer": "medium", reviewer: "medium",
   "pr-reviewer": "medium", "integration-reviewer": "medium", "comment-resolver": "medium", coordinator: "medium", interviewer: "medium",
   "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", "ci-explainer": "medium", reporter: "medium", "report-writer": "medium",

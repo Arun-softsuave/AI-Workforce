@@ -350,6 +350,28 @@ async function runLoop(start: Job): Promise<Job> {
       item = getItem(item.id)!;
     }
 
+    // 3.1 (B2): a pause or failure with the step's fixed text – Claude reads the situation first. Code checks the move:
+    // retry once (never an effector step), a concrete question (the pause still happens), or the cause added to the text.
+    const S3 = (result.status === "pause" || result.status === "fail") ? await import("../engine/situations.js") : undefined;
+    const readSit = S3?.situationRunner(settings, async (prompt) => (await ctx.agent("situation-reader", prompt, { maxTurns: 2 } as any))?.data);
+    if (S3 && readSit && (result.status === "pause" || result.status === "fail")) {
+      const r0 = result;
+      const d = await S3.decideSituation({
+        item, jobId: job.id, jobData: job.data, step: spec.name, steps: recipe.steps.map((s) => s.name), idx,
+        status: r0.status, reason: r0.reason, waitsFor: r0.status === "pause" ? r0.waitsFor : undefined, noRetry: EFFECTOR_STEPS.has(spec.name),
+      }, readSit, settings).catch(() => undefined);
+      if (d?.kind === "retry") {
+        const tries = { ...(job.data.situationRetries ?? {}) };
+        tries[spec.name] = (tries[spec.name] ?? 0) + 1;
+        job = mergeJobData(job.id, { situationRetries: tries });
+        result = { status: "later", reason: d.reason, retryAt: d.retryAt };
+      } else if (d?.kind === "ask") {
+        result = { status: "pause", reason: d.reason, waitsFor: "user" };
+      } else if (d && d.reason !== r0.reason) {
+        result = { ...r0, reason: d.reason };
+      }
+    }
+
     // 21 Nov (B5): one step row per distinct wait – a "later" with the same reason as the last one (polling) adds none
     // (measured: ~80 "waiting for X – it is changing the same files" rows for one ticket)
     if (result.status === "later" && job.data?.laterReason === result.reason) dropStepRow(sid);

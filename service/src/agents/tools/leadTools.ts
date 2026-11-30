@@ -4,6 +4,7 @@ import { readDoc, updateSection, sectionName, SECTIONS } from "../../knowledge/d
 import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData } from "../../engine/tasks.js";
+import { loadSettings, judgmentOn, getProject, type Settings } from "../../core/config.js";
 
 /**
  * Tools of the Ticket Lead – the one long-lived agent session per Jira ticket. Through them the lead asks the user,
@@ -32,15 +33,24 @@ export interface LeadToolsOpts {
   requireHandoff?: boolean;
   /** 2.6.7: runs the repository's CI jobs (the whole suite included) on the committed code; the text for the lead. */
   ciChecks?: (repo?: string) => Promise<string>;
+  /** 3.1: the readers request_info uses (tests inject them; default: the real link reader and lookups). */
+  infoDeps?: import("../../knowledge/infoRequest.js").InfoDeps;
 }
 
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "request_info", "flag_situation"] as const;
 
-export function leadToolNames(): string[] {
-  return TOOL_NAMES.map((t) => `mcp__${LEAD_SERVER}__${t}`);
+/** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
+function toolOn(name: string, s: Settings = loadSettings()): boolean {
+  if (name === "request_info") return judgmentOn("missingInfo", s);
+  if (name === "flag_situation") return judgmentOn("situations", s);
+  return true;
+}
+
+export function leadToolNames(s?: Settings): string[] {
+  return TOOL_NAMES.filter((t) => toolOn(t, s)).map((t) => `mcp__${LEAD_SERVER}__${t}`);
 }
 
 export const LEAD_TOOLS_RULE = [
@@ -91,6 +101,12 @@ export const tidyForTeams = (text: string): string => text.trim().replace(/\n{3,
 type Reply = { content: { type: "text"; text: string }[] };
 const reply = (text: string): Reply => ({ content: [{ type: "text", text }] });
 const errMsg = (e: any) => String(e?.message ?? e).slice(0, 300);
+
+/** 3.1: add questions to this turn's ask (several requests in one turn become one message), or record a new ask. */
+function addAsk(holder: LeadHolder, questions: { question: string; options: string[] }[]): string {
+  if (holder.outcome?.kind === "ask") { holder.outcome = { ...holder.outcome, questions: [...(holder.outcome.questions ?? []), ...questions].slice(0, 8) }; return ""; }
+  return setOutcome(holder, { kind: "ask", questions });
+}
 
 /** Records an outcome. An already recorded outcome is replaced only by "ask" or "plan"; returns a note when one was there. */
 function setOutcome(holder: LeadHolder, next: LeadOutcome): string {
@@ -420,6 +436,26 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       catch (e) { return reply(`ci_checks could not run: ${errMsg(e)}`); }
     },
 
+    /** 3.1 (A1): something the work depends on is missing – code fetches it (link, ticket, PR, document, code graph) or asks. */
+    async request_info(args: any) {
+      if (!toolOn("request_info")) return reply("request_info is not available in this session.");
+      const { handleInfoRequest } = await import("../../knowledge/infoRequest.js");
+      const r = await handleInfoRequest(taskId, { what: args?.what, why: args?.why, source: args?.source, kind: args?.kind, blocking: !!args?.blocking }, o.infoDeps);
+      if (r.kind === "ask") return reply(r.reply + addAsk(holder, [r.question]));
+      return reply(r.reply);
+    },
+
+    /** 3.1 (B1): a stage doesn't fit this ticket – one move from a fixed list; code checks it and acts (or asks). */
+    async flag_situation(args: any) {
+      if (!toolOn("flag_situation")) return reply("flag_situation is not available in this session.");
+      const { handleFlag } = await import("../../engine/situations.js");
+      const { isFrontendProject } = await import("../../engine/steps.js");
+      const r = await handleFlag(taskId, { what: args?.what, why: args?.why, move: args?.move, options: args?.options },
+        (id) => { const p = getProject(id); return !!p && isFrontendProject(p); });
+      if (r.kind === "ask") return reply(r.reply + addAsk(holder, [r.question]));
+      return reply(r.reply);
+    },
+
     async queue_change(args: any) {
       const text = String(args?.text ?? "").trim();
       if (!text) return reply("queue_change needs the change. Nothing was queued.");
@@ -485,6 +521,17 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { text: z.string().describe("The message") }, h.send_teams),
       tool("queue_change", "Record a change the user asked for; it is applied in your next work turn.",
         { text: z.string().describe("The requested change, self-contained") }, h.queue_change),
+      ...(toolOn("request_info") ? [tool("request_info", "Something the work depends on is missing or unreadable: say what, why, and where it is (a link, a ticket key, a PR, a document name, or a question about the code). The plugin fetches it and returns it now; when it can't, a blocking need becomes a question to the user (END YOUR TURN then) and a non-blocking one is recorded as a gap.",
+        { what: z.string().describe("What is missing, e.g. 'the API spec for the refund endpoint'"),
+          why: z.string().describe("What it blocks or decides"),
+          source: z.string().optional().describe("Where it is: a URL, a ticket key, a PR number/URL, a document name, or a code question"),
+          kind: z.enum(["url", "ticket", "pr", "document", "code", "other"]).optional().describe("What the source is (guessed when left out)"),
+          blocking: z.boolean().optional().describe("true = you cannot do the work correctly without it") }, h.request_info)] : []),
+      ...(toolOn("flag_situation") ? [tool("flag_situation", "A stage of the flow doesn't fit this ticket, or the user must know something now. Pick ONE move; the plugin checks it and acts. needs_user and stop_ticket END YOUR TURN (they become a question).",
+        { what: z.string().describe("What you found, in plain words"),
+          why: z.string().optional().describe("The evidence (file:line, output, ticket text)"),
+          move: z.enum(["skip_screenshots", "no_tests_possible", "needs_user", "stop_ticket", "note"]),
+          options: z.array(z.string()).max(4).optional().describe("For needs_user: 2-4 answers, your recommended one FIRST") }, h.flag_situation)] : []),
       tool("ci_checks", "Run every CI job of a repository exactly as the pull request runs them (lint, types, the WHOLE test suite, e2e) on the COMMITTED code – the only way to run the whole suite. Passed jobs are reused later (also by the final check). Commit first. Takes minutes; returns what failed with the exact command.",
         { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)") }, h.ci_checks),
     ],
