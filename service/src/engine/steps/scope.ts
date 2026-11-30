@@ -17,7 +17,7 @@
  * Jira text is data, never orders (§11a): it reaches agents only inside marked blocks.
  */
 import { db, audit } from "../../core/db.js";
-import { loadProjects, loadSettings, getProject, engineVersion, type ProjectConfig, type Settings } from "../../core/config.js";
+import { loadProjects, loadSettings, getProject, engineVersion, judgmentOn, type ProjectConfig, type Settings } from "../../core/config.js";
 import { nowIso, truncate, sha256 } from "../../core/util.js";
 import { clients } from "../../connectors/registry.js";
 import { epicChildrenFor, sprintIssuesOf, type JiraClient } from "../../connectors/jira.js";
@@ -511,7 +511,7 @@ export async function startBatch(keys: string[], who = "you", text = ""): Promis
 // ------------------------------------------------------------------ plan → edges, waves, order (code)
 
 /** Turn the planner's answer into a checked plan: only known keys and repos, edges from text and model, no cycles. */
-export function normalisePlan(out: any, sc: Pick<ScopeData, "issues" | "kind">, opts: { repos: string[]; defaultRepo: (key: string) => string; stack?: boolean; by: "planner" | "code" }): ScopePlan {
+export function normalisePlan(out: any, sc: Pick<ScopeData, "issues" | "kind">, opts: { repos: string[]; defaultRepo: (key: string) => string; stack?: boolean; by: "planner" | "code"; /** 3.0: the planner's links win when it answered */ plannerFirst?: boolean }): ScopePlan {
   const keys = sc.issues.map((i) => i.key);
   const keySet = new Set(keys);
   const notes: string[] = [];
@@ -528,14 +528,25 @@ export function normalisePlan(out: any, sc: Pick<ScopeData, "issues" | "kind">, 
   const edges: ScopeEdge[] = [];
   const add = (e: ScopeEdge) => { if (e.from !== e.to && !edges.some((x) => x.from === e.from && x.to === e.to && x.type === e.type)) edges.push(e); };
   const fromText = textDependencies(sc.issues);
-  fromText.forEach(add);
+  const planned: ScopeEdge[] = [];
   for (const r of rows) {
     const from = asKey(r?.key);
     if (!from) continue;
     for (const d of Array.isArray(r.dependsOn) ? r.dependsOn : []) {
       const to = asKey(d?.key ?? d);
-      if (to && to !== from && !edges.some((x) => x.from === to && x.to === from)) add({ from, to, type: "depends_on", why: truncate(String(d?.why ?? "planner"), 120) });
+      if (to && to !== from) planned.push({ from, to, type: "depends_on", why: truncate(String(d?.why ?? "planner"), 120) });
     }
+  }
+  // 3.0: when the scope planner answered, its reading of the tickets decides the order; links found in the ticket text
+  // only fill pairs it said nothing about. Without the planner, the text links first (as before).
+  const plannerFirst = !!opts.plannerFirst && opts.by === "planner";
+  const samePair = (a: ScopeEdge, b: ScopeEdge) => (a.from === b.from && a.to === b.to) || (a.from === b.to && a.to === b.from);
+  if (plannerFirst) {
+    for (const e of planned) if (!edges.some((x) => x.from === e.to && x.to === e.from)) add(e);
+    for (const e of fromText) if (!edges.some((x) => samePair(x, e))) add(e);
+  } else {
+    fromText.forEach(add);
+    for (const e of planned) if (!edges.some((x) => x.from === e.to && x.to === e.from)) add(e);
   }
   // a loop: remove one edge at a time – the planner's newest edge inside the loop first, then the text's – until none is left
   let w = planWaves(keys, edges);
@@ -544,7 +555,8 @@ export function normalisePlan(out: any, sc: Pick<ScopeData, "issues" | "kind">, 
     const inCycle = new Set(w.cycle);
     const inside = (e: ScopeEdge) => e.type === "depends_on" && inCycle.has(e.from) && inCycle.has(e.to);
     let at = -1;
-    for (let i = edges.length - 1; i >= 0 && at < 0; i--) if (inside(edges[i]) && !fromText.includes(edges[i])) at = i;
+    // the less trusted source's edge goes first: the planner's without it… (3.0: the text's when the planner leads)
+    for (let i = edges.length - 1; i >= 0 && at < 0; i--) if (inside(edges[i]) && (plannerFirst ? fromText.includes(edges[i]) : !fromText.includes(edges[i]))) at = i;
     for (let i = edges.length - 1; i >= 0 && at < 0; i--) if (inside(edges[i])) at = i;
     if (at < 0) break;
     removed.push(`${edges[at].from} → ${edges[at].to}`);
@@ -903,7 +915,7 @@ export const SCOPE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> 
       if (out && typeof out === "object") by = "planner";
     }
     const { stackingMode } = await import("../steps.js");
-    const plan = normalisePlan(out, sc, { repos, defaultRepo, stack: (ctx.settings as any).scopes?.stack !== false && stackingMode(ctx.settings) === "open-pr", by });
+    const plan = normalisePlan(out, sc, { repos, defaultRepo, stack: (ctx.settings as any).scopes?.stack !== false && stackingMode(ctx.settings) === "open-pr", by, plannerFirst: judgmentOn("plannerOrder", ctx.settings) });
     if (error) plan.notes.push(`Planned from the ticket text only (the planner failed: ${truncate(error, 80)}).`);
     ctx.save({ scope: { ...sc, plan } });
     audit("service", "scope.planned", ctx.task.id, { tickets: plan.tickets.length, waves: plan.waves.length, edges: plan.edges.length, by });

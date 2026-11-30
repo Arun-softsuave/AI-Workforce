@@ -484,6 +484,8 @@ const PREFS: Record<string, { path: string[]; kind: "bool" | "enum" | "text" | "
   "pr.autoQaIssues": { path: ["pr", "autoQaIssues"], kind: "bool", text: (v) => v ? "create QA issues without asking" : "show QA issues before creating them" },
   "workflow.planApproval": { path: ["workflow", "planApproval"], kind: "enum", values: ["always", "autonomy", "skip"], text: (v) => v === "skip" ? "no plan approval" : v === "always" ? "ask me to approve every plan" : "ask for plan approval per project" },
   "workflow.prApproval": { path: ["workflow", "prApproval"], kind: "enum", values: ["ask", "skip"], text: (v) => v === "skip" ? "raise PRs without asking" : "ask before raising a PR" },
+  // 3.0: the Teams Operator on / off ("turn the operator off") – off = the fixed phrases and the Conductor read messages
+  "operator.enabled": { path: ["operator", "enabled"], kind: "bool", text: (v) => v ? "read every Teams message with Claude and act on it (the Operator)" : "read Teams messages with the fixed phrases and the Conductor (Operator off)" },
   // 21 Nov (Phase D): auto mode – the plugin decides plans, PRs, conflicts and fixes; credentials, already-built
   // tickets, budget and destructive changes still come to you
   "workflow.mode": { path: ["workflow", "mode"], kind: "enum", values: ["auto", "normal"], text: (v) => v === "auto" ? "auto mode – I decide plans, PRs, conflicts and fixes myself; credentials, already-built tickets, budget and destructive changes still come to you; Start stays yours" : "normal mode – plans, PRs, conflict pushes and fixes wait for you as your settings say" },

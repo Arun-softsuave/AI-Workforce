@@ -15,6 +15,7 @@ import { AGENTS } from "../agents/catalog.js";
 import { git } from "../git/git.js";
 import { listDocuments } from "./docs.js";
 import { detectConventions } from "./conventions.js";
+import { repoFactsText } from "./repoFacts.js";
 import { lessonsBlock } from "./lessons.js";
 
 /** Day-one study of a project (Brain Architecture doc §2). Resumable and budgeted. */
@@ -76,6 +77,8 @@ export async function onboardProject(projectId: string, opts: { useAi?: boolean;
   for (const fw of map.stack.frameworks) addFact(repo, "architecture", `The project uses ${fw}.`, "manifest detection");
   // Team conventions (base branch, branch/commit style, rule files, PR template, checks, docstrings, test layout, CI, Jira ticket style)
   try { await detectConventions(projectId); } catch (e: any) { logger.warn("convention detection failed", { error: e.message }); }
+  // 3.0: what each CI job really is and how money is stored – decided by Claude once (again when the workflows change)
+  if (opts.useAi !== false) await decideRepoFacts(projectId);
   // The rules card every agent starts with (one model call at most, only when the team's instruction files are long)
   try { tokens += (await buildRulesCard(projectId, { useAi: opts.useAi })).tokens; } catch (e: any) { logger.warn("rules card failed", { error: e.message }); }
   // 7: write the index; 8: user confirms via `aiw brain confirm`
@@ -94,7 +97,26 @@ export function refreshProject(projectId: string): void {
   // Conventions are re-detected at most once a day, so new rule files or a changed workflow are picked up automatically.
   const age = Date.now() - new Date(p.conventions?.detectedAt ?? 0).getTime();
   // the rules card is rebuilt with it (a model call only when the team's instruction files changed)
-  if (age > 24 * 3_600_000) detectConventions(projectId).then(() => buildRulesCard(projectId)).catch(() => {});
+  if (age > 24 * 3_600_000) detectConventions(projectId).then(() => buildRulesCard(projectId)).then(() => decideRepoFacts(projectId)).catch(() => {});
+}
+
+/**
+ * 3.0: the repository facts Claude decides once (brain/repoFacts.ts) – a model call only when they are missing or the
+ * workflow files changed. Never throws; with the mock model nothing is decided (the word rules stay).
+ */
+export async function decideRepoFacts(projectId: string, opts: { force?: boolean } = {}): Promise<void> {
+  if (loadSettings().models.provider === "mock") return;
+  try {
+    const { ensureRepoFacts } = await import("./repoFacts.js");
+    const project = getProject(projectId);
+    if (!project) return;
+    await ensureRepoFacts(project, async (prompt) => {
+      const def = AGENTS["repo-facts"];
+      const r = await getRunner().run({ agent: "repo-facts", tier: def.tier, system: def.system, schema: def.schema, cwd: project.local.path, tools: def.tools, maxTurns: 20, maxBudgetUsd: 1, prompt });
+      recordUsage(`brain:${projectId}`, r, { agent: "repo-facts" });
+      return r;
+    }, opts);
+  } catch (e: any) { logger.warn("repo facts failed", { error: e?.message }); }
 }
 
 export function confirmBrain(projectId: string): number {
@@ -164,6 +186,8 @@ export function brainSummary(projectId: string): string {
   const docs = readHandbook(p.local.path);
   const map = loadCodeMap(projectId);
   const facts = activeFacts(p.local.path);
+  let factsText = "";
+  try { factsText = repoFactsText(projectId); } catch { /* optional */ }
   return [
     `Brain for "${projectId}" (${p.local.path})`,
     `Map: ${map ? `${map.files.length} files, generated ${map.generatedAt}` : "not built"}`,
@@ -171,6 +195,8 @@ export function brainSummary(projectId: string): string {
     `Handbook: ${docs.filter((d) => d.file !== "lessons" && d.narrative).length}/5 sections, ${facts.filter((f) => f.file !== "lessons").length} active facts (${facts.filter((f) => f.file !== "lessons" && f.status === "unverified").length} unverified)`,
     `Lessons from earlier work: ${facts.filter((f) => f.file === "lessons").length} (${facts.filter((f) => f.file === "lessons" && f.status === "verified").length} verified)`,
     `Documents: ${listDocuments(projectId).map((d) => `${d.title}${d.private ? " (private)" : ""}`).join(", ") || "none – add a PRD with \`aiw brain add-doc\`"}`,
+    // 3.0: what Claude decided about this repository (CI job kinds, money) – correct it in projects.yaml if it is wrong
+    ...(factsText ? ["", factsText] : []),
     "", truncate(docs[0].narrative, 1200),
   ].join("\n");
 }

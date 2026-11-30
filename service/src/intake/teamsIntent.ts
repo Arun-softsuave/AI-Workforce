@@ -609,7 +609,10 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
       const p0 = pendingItems();
       const waitingRefs = [...p0.approvals.map((a) => a.task), ...p0.questions, ...p0.starts].map((t) => t.source_ref ?? t.id);
       const quotedElsewhere = !!ctx.quotedItem && !waitingRefs.some((r) => r === ctx.quotedItem || r.split("@")[0] === String(ctx.quotedItem).split("@")[0]);
-      if (!plainDecision(text, waitingRefs.length) || quotedElsewhere) {
+      // a bare yes / number the fast rules can place on ONE item (the only one waiting, or the quoted / focused one) stays
+      // with them; anything else – or one they can't place – goes to the Operator
+      const plain = plainDecision(text, waitingRefs.length) || (isPlainReply(text) && placedByRules(text, p0));
+      if (!plain || quotedElsewhere) {
         const r = await operatorTurn(text, who, ctx);
         if (r !== undefined) return r;
       }
@@ -680,6 +683,16 @@ export function askDeskRoute(text: string, p: Pending = pendingItems()): { keys:
 }
 
 /** A secret pasted into chat: known key formats, JWTs, NAME=secret lines or a long key-like string (URLs ignored). */
+/** 3.0: "yes", "1", "2.", "no" … – a short reply the fast rules may settle. */
+export function isPlainReply(text: string): boolean {
+  return /^(y|ya|yes|yeah|yep|yup|ok|okay|sure|approve|approved|go ahead|lgtm|proceed|do it|no|nope|[1-9])[\s.!👍✅]*$/i.test(String(text ?? "").trim());
+}
+/** 3.0: the fast rules place this short reply on one item (a decision, not "which one?"). */
+export function placedByRules(text: string, p: Pending): boolean {
+  const r: any = ruleIntent(text, p, true);
+  return !!r && ("option" in r || ("intent" in r && ["approve", "reject", "answer"].includes(r.intent?.intent) && !!r.intent?.ref));
+}
+
 export function pastedSecret(text: string): boolean {
   const t = String(text ?? "").replace(/https?:\/\/\S+/g, " ");
   return redactKnownKeys(t) !== t || redactChatSecrets(t) !== t || /\b(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/.test(t);

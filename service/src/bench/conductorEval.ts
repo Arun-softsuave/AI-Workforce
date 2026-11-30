@@ -25,7 +25,12 @@ export interface CaseResult { id: string; text: string; via: "fast" | "conductor
 /** 2.9: an Operator tool call in the same "tool[:sub]" form (Conductor tools as canonical; screenshots_mode carries its mode). */
 export function canonicalOp(tool: string, args: Record<string, any> = {}): Call {
   if (tool === "screenshots_mode") return { name: `screenshots_mode:${args.mode ?? "live"}`, ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
-  if (["resume", "resolve_conflicts", "retake_screenshots", "regenerate_report", "work_now"].includes(tool)) return { name: tool, ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
+  // 3.0: an Operator action that runs exactly a Conductor action counts as that action (resolve_conflicts on an open PR
+  // IS fix_pr rebase with resolveAll; resume IS control resume)
+  if (tool === "resolve_conflicts") return { name: "fix_pr:rebase", ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
+  if (tool === "resume") return { name: "control:resume", ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
+  if (tool === "regenerate_report") return { name: "report", ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };   // the same report as "send me the PDF"
+  if (["retake_screenshots", "work_now"].includes(tool)) return { name: tool, ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
   if (["tickets_overview", "ticket_detail", "ci_status", "live_state", "cost", "ask_session"].includes(tool)) return { name: "status", ref: typeof args.key === "string" ? normRef(args.key) : undefined };
   return canonical(tool, args);
 }
@@ -100,7 +105,7 @@ async function main(): Promise<void> {
   const { createTask, getTask } = await import("../engine/tasks.js");
   const { requestApproval } = await import("../approvals/approvals.js");
   const { setFocus, logChat } = await import("../notify/chatLog.js");
-  const { ruleIntent, pastedSecret } = await import("../intake/teamsIntent.js");
+  const { ruleIntent, pastedSecret, isPlainReply, placedByRules } = await import("../intake/teamsIntent.js");
   const { pendingItems } = await import("../conductor/tools.js");
   const { ADAPT } = await import("../engine/adapt.js");
   const { planTurn } = await import("../conductor/conductor.js");
@@ -145,7 +150,7 @@ async function main(): Promise<void> {
     const adapt = ADAPT.exec(text);
     if (pastedSecret(text)) { via = "special"; calls = [{ name: "secret" }]; }
     else if (adapt) { via = "special"; calls = [{ name: "adapt", ref: normRef(adapt[1]) }]; }
-    else if (useOperator && !(() => { const p = pendingItems(); return plainDecision(text, p.approvals.length + p.questions.length + p.starts.length) && !s.quoted; })()) {
+    else if (useOperator && !(() => { const p = pendingItems(); return (plainDecision(text, p.approvals.length + p.questions.length + p.starts.length) || (isPlainReply(text) && placedByRules(text, p))) && !s.quoted; })()) {
       via = "operator";
       const before = opCost();
       const { lastOperatorCalls: _x } = await import("../chat/operator.js");

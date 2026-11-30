@@ -1,3 +1,4 @@
+import { moneyFactFor } from "../brain/repoFacts.js";
 import { git } from "./git.js";
 
 /**
@@ -130,6 +131,12 @@ export function moneyConvention(dir: string, rev?: string): string | undefined {
 export function scanMoney(diff: string, dir: string, rev?: string): { findings: NumericFinding[]; convention?: string } {
   const found = numericScan(diff, "minor");
   if (!found.length) return { findings: [] };
+  // 3.0: how this repository stores money, as Claude decided it from its models and migrations (brain/repoFacts.ts):
+  // floats already → a minor note, not a blocker; exact → major with that evidence; mixed / not decided → the grep below
+  const fact = dir ? moneyFactFor(dir) : undefined;
+  if (fact?.storage === "none") return { findings: found };
+  if (fact?.storage === "float") return { findings: found.map((f) => ({ ...f, detail: `${f.detail} – this repository already stores money as floats${fact.evidence ? ` (${fact.evidence})` : ""}` })) };
+  if (fact?.storage === "exact") return { findings: found.map((f) => ({ ...f, severity: "major" as const, detail: `${f.detail} – the repo keeps money exactly (${fact.evidence || "decided from its models"})` })), convention: fact.evidence || "decided from the repository's models" };
   const convention = dir ? moneyConvention(dir, rev) : undefined;
   const where = convention?.split(": ")[0];
   return { findings: convention ? found.map((f) => ({ ...f, severity: "major" as const, detail: `${f.detail} – the repo keeps money exactly elsewhere (${where})` })) : found, convention };

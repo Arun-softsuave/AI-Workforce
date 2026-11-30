@@ -1,6 +1,7 @@
 import type { Tier } from "../core/config.js";
 import { QUESTION_SCHEMA } from "../core/questions.js";
 import { PROFILE_SCHEMA } from "../engine/testProfile.js";
+import { REPO_FACTS_SCHEMA } from "../brain/repoFacts.js";
 import { VIEWPORTS } from "../engine/viewports.js";
 import { edgeCaseGuidance } from "../engine/qualityRules.js";
 
@@ -367,6 +368,30 @@ export const AGENTS: Record<string, AgentDef> = {
     schema: PROFILE_SCHEMA as Record<string, unknown>,
     tools: ["Read", "Grep", "Glob"],
   },
+  // 3.0: a failure the code could not place (no comparison with the base, a job that needs services) – read before a fix round
+  "failure-reader": {
+    tier: "medium",
+    system: [
+      "You are a senior engineer reading ONE failed check or test run of a change, before anyone tries to fix the code. You can read the code (read-only).",
+      "Decide what caused it: change (this change broke it – the code or a test it added is wrong), environment (it could not run properly on THIS computer: a service, database, scanner or cloud sign-in not available, a missing tool, a port, memory – the same run in CI would not hit it), preexisting (it fails the same way without this change – the base branch already has it), flaky (timing / order / randomness, not caused by the change), or unsure.",
+      "Never call a real failure of the change environment, preexisting or flaky to make it go away. When the output does not prove it, answer unsure. evidence: the exact line(s) of the output (or file:line) that prove your verdict.",
+      "Never mention AI, Claude or any tool.",
+    ].join("\n"),
+    schema: obj({ verdict: { type: "string", enum: ["change", "environment", "preexisting", "flaky", "unsure"] }, confidence: { type: "string", enum: ["high", "medium", "low"] }, evidence: str, why: str }),
+    tools: ["Read", "Grep", "Glob"],
+  },
+  // 3.0: what each CI job of a repository really is and how it stores money – decided once per repository (brain/repoFacts.ts)
+  "repo-facts": {
+    tier: "medium",
+    system: [
+      "You read ONE repository's own files (CI workflows, scripts, configs, models / schemas, migrations) and decide facts about it that word rules get wrong.",
+      "For each CI job: what it really checks (kinds), whether a coding agent may fix it (auto / careful) or a person must decide its result (human: model evals, recorded expected output, deploys, paid or private services), and whether it needs a running service. Base every answer on what the job actually runs, not on its name.",
+      "For money: how amounts are stored in the code and database today. exact = Decimal / numeric / integer cents; float = float / double; mixed = both; none = no money in this repository.",
+      "Read only. Never run commands. Never copy secret values. Quote the file you based each answer on.",
+    ].join("\n"),
+    schema: REPO_FACTS_SCHEMA as Record<string, unknown>,
+    tools: ["Read", "Grep", "Glob"],
+  },
   "report-writer": {
     // 2.4: quality first – the report a team lead reads is written on the medium model (2.3 had moved it to small)
     tier: "medium",
@@ -455,7 +480,7 @@ export const AGENTS: Record<string, AgentDef> = {
  *  low: classify / distil / describe;  medium: review, knowledge, CI fix, reports;  high: explore, lead, plan, build M/L.
  */
 export const AGENT_EFFORT: Record<string, Effort> = {
-  triage: "low", intent: "low", "image-describer": "low", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
+  triage: "low", intent: "low", "image-describer": "low", "repo-facts": "low", "failure-reader": "medium", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
   "doc-reader": "medium", onboarder: "medium", analyst: "medium", analyser: "medium", "plan-reviewer": "medium", reviewer: "medium",
   "pr-reviewer": "medium", "integration-reviewer": "medium", "comment-resolver": "medium", coordinator: "medium", interviewer: "medium",
   "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", "ci-explainer": "medium", reporter: "medium", "report-writer": "medium",

@@ -15,6 +15,7 @@ process.env.AIW_NO_DOCKER = "1";                           // tests never start 
 process.env.AIW_NO_CLOUD_CHECK = "1";                      // tests never call a cloud's identity check (a fetch is injected where tested)
 process.env.AIW_NO_WEB_FETCH = "1";                       // tests never read public web pages (core/safeFetch.ts; a fetch is injected where tested)
 process.env.AIW_INSTALL_DEFAULTS = "0";                    // tests start from DEFAULT_SETTINGS (the fresh-install test turns it on)
+process.env.AIW_OPERATOR = "0";                             // 3.0: the Teams Operator is on by default – never a real Claude process in tests (tests that need it set their own turn)
 process.env.AIW_ASK_DESK = "code";                         // 2.2: the Ask desk answers from code in tests – never a real Claude process
 process.env.AIW_FAST_RETRY = "1";                          // sign-in retries wait milliseconds, not minutes
 process.env.AIW_FREE_MEM_GB ??= "64";                      // the scheduler's memory hold does not depend on this computer (B6)

@@ -118,6 +118,18 @@ export function profileOf(project: ProjectConfig): TestProfile {
   } as TestProfile;
 }
 
+/**
+ * 3.0: the repository's role as the stack-profiler MODEL decided it (backend / frontend / fullstack / library), from the
+ * saved profile – or undefined when no model decided it (then the caller keeps its own rule). A projects.yaml
+ * `qa.profile.role` override always wins.
+ */
+export function decidedRole(project: Pick<ProjectConfig, "id"> & { qa?: ProjectConfig["qa"] }): TestProfile["role"] | undefined {
+  const o = (project.qa?.profile as any)?.role;
+  if (typeof o === "string" && o) return o as TestProfile["role"];
+  const saved = readJson(file(project.id)) as (TestProfile & { decidedBy?: string }) | undefined;
+  return saved?.source === "detected" && saved.decidedBy === "model" && saved.role && saved.role !== "other" ? saved.role : undefined;
+}
+
 /** Is a fresh detected profile on file? */
 export function hasDetectedProfile(projectId: string): boolean {
   const p = readJson(file(projectId));
@@ -150,7 +162,9 @@ export async function ensureProfile(project: ProjectConfig, agent: (name: string
       `## What the built-in rules would guess\n${JSON.stringify({ ...guess, at: undefined, source: undefined }, null, 1)}`,
       "Read the repository's own files to confirm or correct every field. Do not modify anything.",
     ].join("\n\n"), { cwd: project.local.path, tools: ["Read", "Grep", "Glob"], maxTurns: 25 });
-    const p: TestProfile = { ...guess, ...(r.data ?? {}), version: PROFILE_VERSION, source: "detected", at: new Date().toISOString() };
+    // 3.0: whether the model really decided (a role it chose) or only the built-in guess was kept
+    const decided = !!r.data && typeof r.data === "object" && typeof (r.data as any).role === "string";
+    const p: TestProfile = { ...guess, ...(r.data ?? {}), version: PROFILE_VERSION, source: "detected", ...(decided ? { decidedBy: "model" } : {}), at: new Date().toISOString() } as TestProfile;
     ensureDir(paths.projectDir(project.id));
     fs.writeFileSync(file(project.id), JSON.stringify(p, null, 2));
     return profileOf(project);

@@ -440,7 +440,10 @@ test("G19 + job questions: a request outside the ticket is asked, the answer rea
   saveSettings(settings());
 });
 
-test("G14: the PR fell behind main → main merged in (no force-push); a real conflict stops and tells, nothing pushed", async () => {
+test("G14: the PR fell behind main → main merged in (no force-push); a real conflict stops and tells, nothing pushed", async (t) => {
+  // 3.0: stopping on a bigger open-PR conflict is the "ask" mode (the default resolves it, then asks before the push)
+  saveSettings(settings((s) => { s.workflow.prConflicts = "ask"; }));
+  t.after(() => saveSettings(settings()));
   threads = [];
   pushAs("main", "docs/notes.md", "notes\n", "docs on main");
   const head0 = remoteHead("feat/KAN-9/refund");

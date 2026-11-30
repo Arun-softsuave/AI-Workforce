@@ -445,6 +445,8 @@ export class MockRunner implements Runner {
         return { summary: "Addressed the review comments (mock).", items: ns.map((n) => ({ n, action: "fix", reason: "The reviewer is right.", instruction: `Address comment ${n}.`, reply: "Done – changed as suggested.", otherRepo: "", question: "", options: [] })) };
       }
       case "stack-profiler": return {};                       // keep the built-in rules (mock)
+      case "repo-facts": return {};                           // 3.0: no decided facts (mock) – the word rules stay
+      case "failure-reader": return {};                       // 3.0: no verdict (mock) – the old path decides
       case "qa-planner": return { risk: "medium", summary: "Check the changed behaviour (mock).", areas: ["changed code"], testFiles: [], browser: { needed: false, checks: [] }, gaps: [] };
       case "qa-tester": return { checks: [], problems: [] };
       case "qa-triager": return { verdict: "pass", summary: "Everything that ran passed (mock).", suites: [{ suite: "unit", passed: 1, failed: 0, skipped: 0, result: "pass" }], findings: [], gaps: [] };

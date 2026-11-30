@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadSettings, getProject, engineVersion, type ProjectConfig, type Settings } from "../core/config.js";
+import { loadSettings, getProject, engineVersion, judgmentOn, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
@@ -45,7 +45,7 @@ import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "
 import { testWorkers, capTestWorkers, killedForMemory } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
-import { ensureProfile, profileOf } from "./testProfile.js";
+import { ensureProfile, profileOf, decidedRole } from "./testProfile.js";
 import { writePlan, writeUnderstanding, writeContract, docBlock } from "./steps/design_doc.js";
 import { selfReviewSection, selfReviewAppendix, reviewHold } from "./steps/selfReview.js";
 import { readDoc as readDesignDoc } from "../knowledge/designDoc.js";
@@ -572,6 +572,37 @@ export function liveLine(ctx: Pick<StepCtx, "task" | "project">, step: string, l
   } catch { /* the live view is optional */ }
 }
 
+/**
+ * 3.0: Claude reads a failure the code could not place (no comparison with the base, a CI job that needs services)
+ * before it becomes a fix round. Only a HIGH-confidence verdict with quoted evidence counts; anything else (or a model
+ * error, or settings.judgment.failureReader = false) returns undefined and the old path decides. Cached per commit and
+ * failure text; every verdict is audited (failure.read).
+ */
+export async function readFailure(ctx: StepCtx, wt: string, failure: string, why: string): Promise<{ verdict: "change" | "environment" | "preexisting" | "flaky"; evidence: string; why: string } | undefined> {
+  if (!judgmentOn("failureReader", ctx.settings)) return undefined;
+  const key = `failread:${G.headSha(wt)}:${sha256(failure).slice(0, 16)}`;
+  let v: any;
+  const cached = getMeta(key);
+  if (cached) { try { v = JSON.parse(cached); } catch { v = undefined; } }
+  if (!v) {
+    try {
+      liveLine(ctx, "checks", "reading the failure before fixing it", undefined, true);
+      const r = await ctx.agent("failure-reader", [
+        `## Why you are asked\nThe plugin could not decide on its own: ${why}.`,
+        `## The change\n${ctx.project.id}, folder ${wt}, base ${ctx.task.data.baseSha ?? "?"}.`,
+        `## The failure (data)\n${untrusted("check-output", truncate(failure, 8000))}`,
+      ].join("\n\n"), { cwd: wt, tools: ["Read", "Grep", "Glob"], maxTurns: 12 } as any);
+      v = r?.data;
+    } catch { return undefined; }
+    if (!v || typeof v !== "object" || !v.verdict) return undefined;
+    setMeta(key, JSON.stringify(v));
+    audit("service", "failure.read", ctx.task.id, { verdict: v.verdict, confidence: v.confidence, why, evidence: truncate(String(v.evidence ?? ""), 300) });
+  }
+  if (v.confidence !== "high" || !String(v.evidence ?? "").trim() || v.verdict === "unsure") return undefined;
+  if (!["change", "environment", "preexisting", "flaky"].includes(v.verdict)) return undefined;
+  return { verdict: v.verdict, evidence: String(v.evidence), why: String(v.why ?? "") };
+}
+
 /** 2.7: "resolve" (default) – every conflict with the base is resolved before the PR question; "ask" – the old pause. */
 export function baseConflictsMode(s?: { workflow?: { baseConflicts?: "resolve" | "ask" } }): "resolve" | "ask" {
   return s?.workflow?.baseConflicts === "ask" ? "ask" : "resolve";
@@ -1082,6 +1113,14 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             // what the page really showed at the failure (read now – the folder is cleaned after the check)
             const pages = failurePageSnapshots(wt, r.output);
             const output = `CI check "${job.job}" fails – \`${s.command}\` (this exact command runs on the PR):\n${detail}${compactOutput(r.output, r.code).text || truncate(r.output.split(/\r?\n/).filter(Boolean).slice(-25).join("\n"), 3000)}${pages ? `\n\n${pages}` : ""}`;
+            // 3.0: the code could not place this failure (the job needs services, or there was no base comparison) – Claude
+            // reads it before it becomes a fix round: this computer's environment or already broken on the base → not
+            // blocking (named in the PR); anything else, or not sure → the failure stands, as before. A person's check never.
+            if (job.fixable !== "human" && !newOnes) {
+              const v = await readFailure(ctx, wt, output, job.services.length ? "the job needs services" : "no comparison with the base was possible");
+              if (v?.verdict === "environment") { notRun.push(`${job.job} (read as this computer's environment: ${truncate(v.evidence, 160)} – GitHub CI runs it)`); break; }
+              if (v?.verdict === "preexisting") { preexisting.push(`${job.job}: read as already failing on ${baseLabel(ctx)} – ${truncate(v.evidence, 160)}`); break; }
+            }
             // evals and recorded baselines are a person's call: a changed expectation is never "fixed" by the agent
             return { ok: false, output, ran, notRun, preexisting, ...(job.fixable === "human" ? { needsPerson: job.job, personOutput: r.output.split(/\r?\n/).slice(-120).join("\n"), personReport: reportFilesText(wt, r.output) } : {}) };
           }
@@ -1460,6 +1499,13 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
             const fresh = cmp?.preexisting.length ? `New failures (they pass on ${baseLabel(ctx)}; leave the others alone):\n${cmp.newOnes.slice(0, 20).join("\n")}\n\n` : "";
             failure = `Tests fail:\n${fresh}${c.failures.length ? c.text : truncate(failingSection(again.output), 4000)}`;
             lastFiles = rerun?.length ? rerun : undefined;
+            // 3.0: no comparison with the base was possible – Claude reads the failure before it becomes a fix round
+            if (!cmp) {
+              const v = await readFailure(ctx, wt, failure, "no comparison with the base was possible");
+              if (v?.verdict === "environment") { untested = `read as this computer's environment: ${truncate(v.evidence, 200)}`; failure = ""; lastFiles = undefined; }
+              else if (v?.verdict === "preexisting") { oldTests.push(`the project's tests: read as already failing on ${baseLabel(ctx)} – ${truncate(v.evidence, 200)}`); failure = ""; lastFiles = undefined; }
+              else if (v?.verdict === "flaky") { flaky = true; noteFlaky(ctx, rerun ?? []); failure = ""; lastFiles = undefined; }
+            }
           }
         }
       }
@@ -1599,9 +1645,17 @@ export function planMessage(t: Task): string {
 /** A migration file (Alembic, Django, Rails, Prisma, Knex, Flyway, plain SQL migrations …). */
 export const MIGRATION_FILE = /(^|\/)(migrations?|alembic\/versions|db\/migrate|prisma\/migrations|flyway)\/|\.sql$/i;
 
-/** A frontend repository (by its role or its name). */
-export function isFrontendProject(p: Pick<ProjectConfig, "id" | "roles">): boolean {
-  return p.roles.some((r) => /frontend|uiux/.test(r)) || /front|web|ui\b|app\b/i.test(p.id);
+/**
+ * A frontend repository. 3.0: an explicit frontend role wins; else what the stack-profiler model decided from the
+ * repository's own files (a backend named "app-api" is not a frontend); else the old name rule.
+ */
+export function isFrontendProject(p: Pick<ProjectConfig, "id" | "roles"> & { qa?: ProjectConfig["qa"] }): boolean {
+  if (p.roles.some((r) => /frontend|uiux/.test(r))) return true;
+  if (judgmentOn("repoFacts")) {
+    const role = decidedRole(p);
+    if (role) return role === "frontend" || role === "fullstack";
+  }
+  return /front|web|ui\b|app\b/i.test(p.id);
 }
 
 /** C6: a frontend change with no Figma link in the ticket – said once in the plan (and the PR shows screenshots). */
@@ -2465,7 +2519,11 @@ export const STEPS: Record<string, StepFn> = {
     // F4: money held as a float in the diff goes to the code reviewer as findings to confirm (with their evidence)
     let money = "";
     try { const m = scanMoney(G.diffAgainst(wt, ctx.task.data.baseSha), wt, ctx.task.data.baseSha); if (m.findings.length) money = `\n\n## Money scan of the diff (confirm each; a major one must be fixed)\n${m.findings.slice(0, 15).map(numericFindingText).join("\n")}`; } catch { /* a scan never breaks the review */ }
-    for (let round = 0; round <= rounds; round++) {
+    // 3.0: past the usual rounds the review goes on only while the blocking findings keep dropping (hard cap fixRounds)
+    const progress = judgmentOn("progressRounds", ctx.settings);
+    const maxRounds = progress ? Math.max(rounds, fixRoundsFor(ctx.settings)) : rounds;
+    let lastBlocking = Number.POSITIVE_INFINITY;
+    for (let round = 0; round <= maxRounds; round++) {
       const diff = truncate(G.diffAgainst(wt, ctx.task.data.baseSha), 30_000);
       const doc = designDocFor(ctx.task, "reviews");
       const out = await Promise.all(pending.map((k) => ctx.agent(`reviewer:${k}`,
@@ -2481,7 +2539,11 @@ export const STEPS: Record<string, StepFn> = {
       }
       const failing = pending.filter((k) => !results[k].pass && results[k].issues.some((x: any) => x.severity !== "minor"));
       if (!failing.length) { ctx.save({ reviews: results, unresolvedIssues: [] }); return settle({ status: "ok", note: `${kinds.join(", ")} passed` }); }
-      if (round === rounds) break;
+      const blocking = failing.reduce((n, k) => n + results[k].issues.filter((x: any) => x.severity !== "minor").length, 0);
+      if (round === maxRounds) break;
+      if (round >= rounds && !(blocking < lastBlocking)) break;     // no progress past the usual rounds: stop, as before
+      if (round >= rounds) liveLine(ctx, "reviews", `review round ${round + 2}: ${blocking} finding${blocking === 1 ? "" : "s"} left (was ${lastBlocking})`, undefined, true);
+      lastBlocking = blocking;
       const issues = failing.flatMap((k) => results[k].issues.map((x: any) => ({ reviewer: k, ...x })));
       await ctx.agent("implementer", `${ticketBlock(ctx.task)}\n\n## Fix these review findings (keep the change minimal)\n${json(issues)}\n\n## Plan\n${json(ctx.task.data.plan ?? {})}`,
         // 21 Nov (B1): 60 turns ran out on real tickets; out of turns keeps what it fixed (committed below) instead of crashing the step
@@ -3138,10 +3200,14 @@ export const STEPS: Record<string, StepFn> = {
       ctx.save({ integration: { ...integ, pass: true, rounds } });
       return { status: "ok", note: "the repositories fit together" };
     }
-    if (rounds >= 2) {
-      ctx.save({ integration: { ...integ, pass: false, rounds } });
+    // 3.0: past the usual 2 rounds the fixing goes on only while the blocking items keep dropping (hard cap fixRounds)
+    const lastCount = typeof ctx.task.data.integration?.blockingCount === "number" ? ctx.task.data.integration.blockingCount : Number.POSITIVE_INFINITY;
+    const noProgress = rounds >= 2 && (!judgmentOn("progressRounds", ctx.settings) || rounds >= fixRoundsFor(ctx.settings) || !(blocking.length + failingTests.length < lastCount));
+    if (noProgress) {
+      ctx.save({ integration: { ...integ, pass: false, rounds, blockingCount: blocking.length + failingTests.length } });
       return { status: "ok", note: `${blocking.length} integration issues remain – shown at the PR approval` };
     }
+    (integ as any).blockingCount = blocking.length + failingTests.length;
     // §1 (2.1): a Claude-led ticket – its own session fixes every repository's problems (it wrote that code); then each
     // repository's final checks run again and this check follows. Without a session, the parts are reworked as before.
     if (ctx.task.playbook === "dev-claude") {

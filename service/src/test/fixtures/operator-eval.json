@@ -5,7 +5,7 @@
     { "id": "op-01", "text": "bypass the MFA and take the screenshots for KAN-52", "expect": ["screenshots_mode:test_data KAN-52"] },
     { "id": "op-02", "text": "the login won't work on this machine, just use fake data for the screenshots", "setup": { "focus": "KAN-40" }, "expect": ["screenshots_mode:test_data KAN-40"] },
     { "id": "op-03", "text": "Ok", "setup": { "paused": { "ref": "FIX-131@nue-backend", "why": "Stuck: the project's checks fail – CI check \"ClamAV Integration\" fails" }, "quoted": "FIX-131@nue-backend" }, "expect": ["resume FIX-131@nue-backend", "control:resume FIX-131@nue-backend"] },
-    { "id": "op-04", "text": "resolve them yourself and continue", "setup": { "paused": { "ref": "KAN-52@nue-backend", "why": "Conflicts with the latest dev (5 files conflict – bigger than I resolve without your OK)" }, "focus": "KAN-52" }, "expect": ["resolve_conflicts KAN-52", "resume KAN-52", "fix_pr:rebase KAN-52"] },
+    { "id": "op-04", "text": "resolve them yourself and continue", "setup": { "paused": { "ref": "KAN-52@nue-backend", "why": "Conflicts with the latest dev (5 files conflict – bigger than I resolve without your OK)" }, "focus": "KAN-52" }, "expect": ["resolve_conflicts KAN-52", "resume KAN-52", "control:resume KAN-52", "fix_pr:rebase KAN-52"] },
     { "id": "op-05", "text": "resolve the conflicts on KAN-52 and push", "expect": ["resolve_conflicts KAN-52", "fix_pr:rebase KAN-52"] },
     { "id": "op-06", "text": "skip the screenshots on KAN-40, nothing visual changed", "expect": ["screenshots_mode:skip KAN-40"] },
     { "id": "op-07", "text": "on KAN-52 also show the number of questions next to each section", "expect": ["work_now KAN-52", "fix_pr:comments KAN-52"] },

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { applyCiFacts, factsForFolder } from "./repoFacts.js";
 
 /**
  * What the repository's CI runs on a pull request, read from .github/workflows (no AI, no tokens).
@@ -113,12 +114,14 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
   return jobs;
 }
 
-export function detectCiPipeline(repo: string): CiPipeline | undefined {
+export function detectCiPipeline(repo: string, opts: { raw?: boolean } = {}): CiPipeline | undefined {
   const dir = path.join(repo, ".github", "workflows");
   if (!fs.existsSync(dir)) return undefined;
   const files = fs.readdirSync(dir).filter((f) => /\.ya?ml$/i.test(f)).sort();
   const jobs = files.flatMap((f) => { try { return parseWorkflow(f, fs.readFileSync(path.join(dir, f), "utf8")); } catch { return []; } });
-  return { files, jobs, detectedAt: new Date().toISOString() };
+  const parsed = { files, jobs, detectedAt: new Date().toISOString() };
+  // 3.0: what each job really is, as Claude decided it for these exact workflows (brain/repoFacts.ts) – else the word rules
+  return opts.raw ? parsed : applyCiFacts(parsed, factsForFolder(repo));
 }
 
 /** The pipeline job a failing GitHub check belongs to ("Lint & Format" or "CI / lint (3.12)"). */

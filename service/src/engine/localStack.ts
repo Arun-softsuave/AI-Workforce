@@ -833,6 +833,20 @@ export interface LoginDecision { askedForKeys: boolean; cause: SignInCause; evid
  * evidence instead, at most once an hour per frontend, and the work tries again by itself. On 20 Nov the user was asked
  * for "fresh AWS keys" for every ticket while the keys were fine.
  */
+/** 3.0: a sign-in failure no pattern explains, read by Claude (one short call, no tools) – "" when off, mock or failed. */
+export async function readSignInFailure(why: string, evidence?: string): Promise<string> {
+  const { loadSettings, judgmentOn } = await import("../core/config.js");
+  const s = loadSettings();
+  if (s.models.provider === "mock" || !judgmentOn("failureReader", s)) return "";
+  const { getRunner, untrusted } = await import("../agents/runner.js");
+  const { AGENTS } = await import("../agents/catalog.js");
+  const def = AGENTS["failure-reader"];
+  const r = await getRunner().run({ agent: "failure-reader", tier: def.tier, system: def.system, schema: def.schema, maxTurns: 2, maxBudgetUsd: 0.3,
+    prompt: `## Why you are asked\nThe live sign-in to the local app failed and no known cause matched. Say the cause in one plain sentence (why).\n\n## What failed (data)\n${untrusted("sign-in", `${why}\n${evidence ?? ""}`.slice(0, 4000))}` });
+  const w = String((r.data as any)?.why ?? "").trim();
+  return w ? w.slice(0, 300) : "";
+}
+
 export async function askForLogin(frontend: ProjectConfig, why: string, waiting?: string, signIn?: { cause?: SignInCause; evidence?: string }): Promise<LoginDecision> {
   const backend = backendOf(frontend);
   const { classifySignIn, checkCloudKeys, CAUSE_TEXT } = await import("./cloudKeys.js");
@@ -847,10 +861,14 @@ export async function askForLogin(frontend: ProjectConfig, why: string, waiting?
   if (!needKeys) {
     audit("service", "qa.login.not_keys", undefined, { frontend: frontend.id, cause: c.cause, keys: check?.state });
     if (recently(`qa.login.noted:${frontend.id}`, 3_600_000)) return decision;
+    // 3.0: no known pattern matched – Claude reads the failure and says the cause in plain words (keys are still asked
+    // for only when the identity check proves them bad, above)
+    let plain = "";
+    if (c.cause === "unknown") plain = await readSignInFailure(why, c.evidence).catch(() => "");
     await notify({ kind: "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login-note:${frontend.id}:${Date.now()}`,
       title: `ℹ️ ${waiting ?? frontend.id}: the live sign-in failed – not a key problem, nothing needed from you`,
       body: [
-        `Cause: ${CAUSE_TEXT[c.cause]}.${c.evidence ? ` Evidence: \`${c.evidence}\`` : ""}`,
+        `Cause: ${plain || CAUSE_TEXT[c.cause]}.${c.evidence ? ` Evidence: \`${c.evidence}\`` : ""}`,
         check ? `Cloud keys: ${check.state} (${check.evidence}).` : "",
         waiting ? `${waiting} waits for its screenshots and tries again by itself.` : "The work goes on; those checks are marked not tested in the live local app.",
       ].filter(Boolean).join("\n") }).catch(() => {});

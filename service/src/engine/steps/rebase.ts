@@ -102,6 +102,9 @@ export function mergeMessages(project: Pick<ProjectConfig, "conventions">, task:
 /** Your explicit order on this job: "resolve the conflicts yourself" (payload.resolveAll). */
 function resolveAllOrdered(ctx: StepCtx): boolean {
   if (jobEvents(runningJob(ctx.task.id)).some((e) => e.type === "user_command" && e.payload.command === "rebase" && e.payload.resolveAll === true)) return true;
+  // 3.0: "resolve-then-ask" (default) – a bigger conflict on an open PR is resolved and tested too; the push still waits
+  // for your OK (rebase_publish asks for every bigger one). "ask" – stop and tell you, as before.
+  if (ctx.settings.workflow?.prConflicts !== "ask") return true;
   // 21 Nov (Phase D): auto mode resolves bigger conflicts too (lock files, binaries and recorded output stay yours;
   // the tests run before anything is pushed). Recorded when the push is decided (rebase_publish).
   return decideGate("big_conflict", ctx.task, { settings: ctx.settings, project: ctx.project }).proceed;

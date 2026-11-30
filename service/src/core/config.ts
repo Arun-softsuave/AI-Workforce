@@ -101,6 +101,11 @@ export interface Settings {
      * the PR reuses them. false – the old order (screenshots after your approval, PDF after the PR).
      */
     previewBeforeApproval?: boolean;
+    /**
+     * 3.0: a conflict on an OPEN PR that is too big to resolve automatically: "resolve-then-ask" (default) – the coding
+     * agent resolves it, the tests run, and the push still waits for your OK; "ask" – stop and tell you (the old way).
+     */
+    prConflicts?: "resolve-then-ask" | "ask";
   };
   service: { port: number };
   /** How pull requests are raised and looked after (set at onboarding: `aiw prefs`). */
@@ -128,6 +133,14 @@ export interface Settings {
    * fallback either way). tier: the model it uses (default "large").
    */
   operator?: { enabled?: boolean; tier?: "small" | "medium" | "large" };
+  /**
+   * 3.0: where Claude decides instead of code patterns (each true by default; false = the old code path):
+   * repoFacts – frontend or not, CI job kinds and how money is stored, decided once per repository and saved;
+   * failureReader – a failure code can't place (no base comparison, a job with services) is read before a fix round;
+   * progressRounds – review and integration rounds go on while the findings drop (hard cap limits.fixRounds);
+   * plannerOrder – a batch's order follows the scope planner when it answered (text-found links only fill gaps).
+   */
+  judgment?: { repoFacts?: boolean; failureReader?: boolean; progressRounds?: boolean; plannerOrder?: boolean };
   /** Figma: "token" (default) uses the access token; "desktop" uses the Figma desktop app's local MCP server. */
   figma?: { mode?: "token" | "desktop" };
 }
@@ -181,6 +194,8 @@ export const DEFAULT_SETTINGS: Settings = {
   pr: { draft: false, autoFixCi: true, autoReview: false, autoPostReview: false, autoQaIssues: false },
   team: { members: [] },
   engine: { version: "v2" },
+  // 3.0 (30 Nov): the Teams Operator is on – measured 69/70 on the Teams bench (Conductor 56/57 on its 57 of them)
+  operator: { enabled: true },
 };
 
 export const DEFAULT_BUDGET: ProjectConfig["budget"] = {
@@ -294,4 +309,9 @@ export function removeProject(id: string): boolean {
   const next = list.filter((x) => x.id !== id);
   saveProjects(next);
   return next.length !== list.length;
+}
+
+/** 3.0: is this Claude judgment on? (settings.judgment.<key>, true unless set to false – false runs the old code path). */
+export function judgmentOn(key: "repoFacts" | "failureReader" | "progressRounds" | "plannerOrder", s: Settings = loadSettings()): boolean {
+  return s.judgment?.[key] !== false;
 }

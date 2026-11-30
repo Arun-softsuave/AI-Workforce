@@ -35,12 +35,14 @@ const lead = (state = "RUNNING", data: Record<string, any> = {}): { lead: Task; 
 };
 
 test("2.9: the Operator is off unless you switch it on – and never with the mock model", () => {
+  const before = process.env.AIW_OPERATOR;
+  delete process.env.AIW_OPERATOR;                           // tests run with AIW_OPERATOR=0 (helpers.ts) – look at the settings themselves here
   assert.equal(operatorEnabled(S()), false);
   assert.equal(operatorEnabled(S((s) => { s.operator = { enabled: true }; })), false, "mock model: no Operator");
   assert.equal(operatorEnabled({ ...S((s) => { s.operator = { enabled: true }; }), models: { ...DEFAULT_SETTINGS.models, provider: "claude" } } as Settings), true);
   process.env.AIW_OPERATOR = "0";
   assert.equal(operatorEnabled({ ...S((s) => { s.operator = { enabled: true }; }), models: { ...DEFAULT_SETTINGS.models, provider: "claude" } } as Settings), false, "AIW_OPERATOR=0 turns it off");
-  delete process.env.AIW_OPERATOR;
+  if (before === undefined) delete process.env.AIW_OPERATOR; else process.env.AIW_OPERATOR = before;
 });
 
 test("2.9: free wording goes to the Operator; exact commands, secrets and a plain yes for the one waiting item never do", async () => {
