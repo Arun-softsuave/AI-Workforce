@@ -514,6 +514,12 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     if (t.data?.leadId) { try { resumeTask(t.data.leadId); } catch { /* not paused */ } }   // a two-repo ticket waits at its lead's publish
     return `OK – ${t.source_ref ?? m[1]} goes on without screenshots; the PR says they were skipped on your request.`;
   } }
+  // 2.8: "use test data for the screenshots of KAN-54" / "use fake data for KAN-54" – screenshots on fake API answers,
+  // labelled as test data (the sign-in / MFA can't be passed here); the waiting work goes on
+  { const m = /^\s*use\s+(?:the\s+)?(?:test|fake|mock|stub(?:bed)?)\s+data\s+(?:for\s+(?:the\s+)?screenshots?\s+)?(?:of\s+|for\s+|on\s+)?([A-Z][A-Z0-9]+-\d+(?:@[\w-]+)?)\s*$/i.exec(text); if (m) {
+    const { OPERATOR_ACTIONS } = await import("../chat/operator.js");
+    return OPERATOR_ACTIONS.screenshotsMode(m[1].toUpperCase().replace(/@(.*)$/, (_x, r) => `@${r.toLowerCase()}`), "test_data", who);
+  } }
   // "screenshots KAN-54@nue-frontend" / "retake screenshots KAN-54@nue-frontend" – (re)take them for its open PR now
   { const m = /^\s*(?:re-?take\s+|take\s+)?screenshots?\s+(?:for\s+)?(\S+)\s*$/i.exec(text); if (m && !/^skip$/i.test(m[1])) {
     const t = getTask(m[1]);
@@ -594,6 +600,21 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const done = alreadyDecided(text, ctx.quotedItem ?? getFocus());
     if (done) return done;
   } catch { /* the normal path decides */ }
+  // 2.9 (30 Nov): the Operator – one Claude session with the plugin's tools reads every message the exact commands above
+  // did not take, and acts (like a Claude Code terminal). A bare yes / no / number while exactly one thing waits (and no
+  // other item is quoted) stays with the fast rules below. Off, or failed before acting → the usual path below.
+  try {
+    const { operatorEnabled, operatorTurn, plainDecision } = await import("../chat/operator.js");
+    if (operatorEnabled()) {
+      const p0 = pendingItems();
+      const waitingRefs = [...p0.approvals.map((a) => a.task), ...p0.questions, ...p0.starts].map((t) => t.source_ref ?? t.id);
+      const quotedElsewhere = !!ctx.quotedItem && !waitingRefs.some((r) => r === ctx.quotedItem || r.split("@")[0] === String(ctx.quotedItem).split("@")[0]);
+      if (!plainDecision(text, waitingRefs.length) || quotedElsewhere) {
+        const r = await operatorTurn(text, who, ctx);
+        if (r !== undefined) return r;
+      }
+    }
+  } catch (e: any) { logger.warn("operator failed – using the usual path", { error: e?.message }); }
   // 21 Nov (dev-claude): a message about a ticket led by its own Claude session goes to that session (the fixed
   // commands and answers to its questions stay below); "" = the session already answered in Teams
   // 2.2 (A2): a QUESTION about state (status, CI, cost, what is blocked…) or one naming 0 or 2+ tickets goes to the

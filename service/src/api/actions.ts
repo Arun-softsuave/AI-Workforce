@@ -113,7 +113,7 @@ const WHAT: Record<ActionKey, string> = {
 };
 
 /** Run one dashboard action (same code as the Teams command), then tell Teams in one line. */
-export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; answers?: string[]; who: string }): Promise<ActionResult> {
+export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; answers?: string[]; who: string; /** 2.9: who sent it – the dashboard (default) or a Claude Code terminal through the same API */ via?: "dashboard" | "claude-code" }): Promise<ActionResult> {
   const t = getTask(o.id);
   if (!t) return { ok: false, message: "That item no longer exists." };
   const ref = refOf(t);
@@ -179,8 +179,8 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
   }
   audit(`user:${o.who}`, "dashboard.action", t.id, { action: o.action, ok: res.ok });
   if (res.ok) {
-    try { mergeData(t.id, { lastAction: { action: o.action, what: WHAT[o.action], text: shown ? truncate(String(shown), 120) : undefined, channel: "dashboard", at: new Date().toISOString() } }); } catch { /* item gone */ }
-    await echoToTeams(t, `${WHAT[o.action]}${shown && WAS_ANSWER.has(o.action) ? `: ${truncate(String(shown), 120)}` : ""}`, res.message);
+    try { mergeData(t.id, { lastAction: { action: o.action, what: WHAT[o.action], text: shown ? truncate(String(shown), 120) : undefined, channel: o.via ?? "dashboard", at: new Date().toISOString() } }); } catch { /* item gone */ }
+    await echoToTeams(t, `${WHAT[o.action]}${shown && WAS_ANSWER.has(o.action) ? `: ${truncate(String(shown), 120)}` : ""}`, res.message, o.via);
   }
   return res;
 }
@@ -189,12 +189,12 @@ const WAS_ANSWER = new Set<ActionKey>(["option", "answer", "answers", "change"])
 const PR_ACTIONS = new Set<ActionKey>(["fix_ci", "resolve_comments", "rebase", "resolve_conflicts"]);
 
 /** One short line in Teams (and the inbox) about what was just done on the dashboard. Never throws. */
-export async function echoToTeams(t: Task, what: string, result?: string): Promise<void> {
+export async function echoToTeams(t: Task, what: string, result?: string, via: "dashboard" | "claude-code" = "dashboard"): Promise<void> {
   const ref = refOf(t);
   try {
     const first = String(result ?? "").split("\n").map((l) => l.replace(/\*\*|`/g, "").trim()).find(Boolean) ?? "";
     await notify({ kind: "info", taskId: t.id, taskRef: ref, dedupeKey: `dash:${t.id}:${Date.now()}`,
-      title: `✅ From the dashboard – ${ref}: you ${what}`, body: first ? String((first) ?? "") : "Done." });
+      title: `✅ From ${via === "claude-code" ? "Claude Code" : "the dashboard"} – ${ref}: you ${what}`, body: first ? String((first) ?? "") : "Done." });
   } catch { /* the action itself already happened */ }
 }
 

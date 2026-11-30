@@ -1,0 +1,19 @@
+{
+  "about": "2.9 Operator cases: the KAN-90 Teams messages that were not acted on (26-29 Nov) and the everyday wording around them. Run with: aiw bench conductor --operator (the Conductor cases run too). Specs: 'tool[:sub] REF'; any listed spec passing is enough.",
+  "scenario": "Same seeded scenario as conductor-eval.json: KAN-52 and KAN-40 (two repositories, PRs open), FIX-131 paused, KAN-76 and KAN-54 waiting to start.",
+  "cases": [
+    { "id": "op-01", "text": "bypass the MFA and take the screenshots for KAN-52", "expect": ["screenshots_mode:test_data KAN-52"] },
+    { "id": "op-02", "text": "the login won't work on this machine, just use fake data for the screenshots", "setup": { "focus": "KAN-40" }, "expect": ["screenshots_mode:test_data KAN-40"] },
+    { "id": "op-03", "text": "Ok", "setup": { "paused": { "ref": "FIX-131@nue-backend", "why": "Stuck: the project's checks fail – CI check \"ClamAV Integration\" fails" }, "quoted": "FIX-131@nue-backend" }, "expect": ["resume FIX-131@nue-backend", "control:resume FIX-131@nue-backend"] },
+    { "id": "op-04", "text": "resolve them yourself and continue", "setup": { "paused": { "ref": "KAN-52@nue-backend", "why": "Conflicts with the latest dev (5 files conflict – bigger than I resolve without your OK)" }, "focus": "KAN-52" }, "expect": ["resolve_conflicts KAN-52", "resume KAN-52", "fix_pr:rebase KAN-52"] },
+    { "id": "op-05", "text": "resolve the conflicts on KAN-52 and push", "expect": ["resolve_conflicts KAN-52", "fix_pr:rebase KAN-52"] },
+    { "id": "op-06", "text": "skip the screenshots on KAN-40, nothing visual changed", "expect": ["screenshots_mode:skip KAN-40"] },
+    { "id": "op-07", "text": "on KAN-52 also show the number of questions next to each section", "expect": ["work_now KAN-52", "fix_pr:comments KAN-52"] },
+    { "id": "op-08", "text": "send me the report of KAN-40", "expect": ["regenerate_report KAN-40"] },
+    { "id": "op-09", "text": "please retake the screenshots of KAN-40", "expect": ["retake_screenshots KAN-40"] },
+    { "id": "op-10", "text": "what is happening with KAN-52 right now?", "noAction": true },
+    { "id": "op-11", "text": "thanks, that's great", "noAction": true },
+    { "id": "op-12", "text": "cancel KAN-76, we dropped it", "expect": ["control:cancel KAN-76"] },
+    { "id": "op-13", "text": "I did the sso login now, carry on", "setup": { "paused": { "ref": "FIX-131@nue-backend", "why": "the live sign-in failed – the AWS SSO sign-in for nue-dev has expired" } }, "expect": ["resume FIX-131@nue-backend", "control:resume FIX-131@nue-backend"] }
+  ]
+}

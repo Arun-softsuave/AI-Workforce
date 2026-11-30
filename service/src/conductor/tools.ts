@@ -420,7 +420,7 @@ export async function toolDecide(args: ToolArgs, ctx: ToolCtx): Promise<ToolResu
   if (decision === "reject") {
     const why = (args.text ?? "").trim();
     if (why.length < 3) return asking(`What should I change for ${ref}?`);
-    const r = await decideAndApply(ref, "rejected", ctx.who, "teams-personal", why);
+    const r = await decideAndApply(ref, "rejected", ctx.who, (ctx.channel ?? "teams-personal") as any, why);
     return said(r.message, r.ok);
   }
   if (decision === "approve_with_change") {
@@ -440,7 +440,7 @@ export async function toolDecide(args: ToolArgs, ctx: ToolCtx): Promise<ToolResu
       ? `✅ Approved ${ref} with your change: "${truncate(change, 120)}". I'm updating the plan with it, then building – the updated plan comes here for information, no second approval.`
       : `✅ Approved ${ref} with your change: "${truncate(change, 120)}".`);
   }
-  const r = await decideAndApply(ref, "approved", ctx.who, "teams-personal");
+  const r = await decideAndApply(ref, "approved", ctx.who, (ctx.channel ?? "teams-personal") as any);
   return said(r.message, r.ok);
 }
 
@@ -468,7 +468,7 @@ export async function toolSetDirective(args: ToolArgs, ctx: ToolCtx): Promise<To
   const skip = String(r.directive.value) === "skip";
   if (now && a?.state === "pending" && now.state === "AWAITING_APPROVAL" && skip
     && ((rule === "plan_approval" && ["implement_plan", "confirm_requirements"].includes(a.action)) || (rule === "pr_approval" && a.action === "create_pr"))) {
-    const d = await decideAndApply(refOf(now), "approved", ctx.who, "teams-personal");
+    const d = await decideAndApply(refOf(now), "approved", ctx.who, (ctx.channel ?? "teams-personal") as any);
     out.push(d.message);
   }
   return said(out.join("\n"));

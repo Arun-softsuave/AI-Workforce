@@ -6,6 +6,9 @@
  *
  * Run as its own process (the scratch home must be set before the database opens):
  *   node dist/bench/conductorEval.js --home <dir> [--tier medium|large] [--effort low|medium|high] [--only id,id]
+ * 2.9: --operator routes like Teams does with the Operator on (exact commands, a plain yes/no/number while one thing
+ * waits → the fast rules, everything else → the Operator in dry-run: reads run, actions are only recorded) over the
+ * Conductor cases AND the Operator's own cases (fixtures/operator-eval.json – the KAN-90 phrases).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -13,10 +16,22 @@ import { fileURLToPath } from "node:url";
 
 export interface EvalCase {
   id: string; text: string; expect?: string[]; all?: string[]; noAction?: boolean;
-  setup?: { focus?: string; approval?: { ref: string; action: string }; question?: { ref: string; questions: { question: string; options: string[] }[] }; history?: [string, string][] };
+  setup?: { focus?: string; approval?: { ref: string; action: string }; question?: { ref: string; questions: { question: string; options: string[] }[] }; history?: [string, string][];
+    /** 2.9: an item paused for a reason (what "ok" / "go on" most likely means) */ paused?: { ref: string; why: string }; quoted?: string };
 }
 export interface Call { name: string; ref?: string }
-export interface CaseResult { id: string; text: string; via: "fast" | "conductor" | "special"; calls: Call[]; pass: boolean; why?: string; costUsd: number }
+export interface CaseResult { id: string; text: string; via: "fast" | "conductor" | "operator" | "special"; calls: Call[]; pass: boolean; why?: string; costUsd: number }
+
+/** 2.9: an Operator tool call in the same "tool[:sub]" form (Conductor tools as canonical; screenshots_mode carries its mode). */
+export function canonicalOp(tool: string, args: Record<string, any> = {}): Call {
+  if (tool === "screenshots_mode") return { name: `screenshots_mode:${args.mode ?? "live"}`, ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
+  if (["resume", "resolve_conflicts", "retake_screenshots", "regenerate_report", "work_now"].includes(tool)) return { name: tool, ref: typeof args.ref === "string" ? normRef(args.ref) : undefined };
+  if (["tickets_overview", "ticket_detail", "ci_status", "live_state", "cost", "ask_session"].includes(tool)) return { name: "status", ref: typeof args.key === "string" ? normRef(args.key) : undefined };
+  return canonical(tool, args);
+}
+export function operatorFixturePath(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "test", "fixtures", "operator-eval.json");
+}
 
 /** Fast-path intents → the same names the Conductor's tools have. */
 const FAST: Record<string, string> = {
@@ -108,9 +123,13 @@ async function main(): Promise<void> {
     mk({ projectId: front, sourceRef: "KAN-54", title: "[FR-021] Correct a fact", state: "AWAITING_START", data: { ticket: { key: "KAN-54", title: "[FR-021] Correct a fact" } } });
   };
 
+  const useOperator = process.argv.includes("--operator");
   const fixture = JSON.parse(fs.readFileSync(arg("cases") ?? fixturePath(), "utf8"));
+  if (useOperator && !arg("cases")) fixture.cases.push(...JSON.parse(fs.readFileSync(operatorFixturePath(), "utf8")).cases);
   const only = arg("only")?.split(",");
   const cases: EvalCase[] = fixture.cases.filter((c: EvalCase) => !only || only.includes(c.id));
+  const { operatorTurn, plainDecision } = await import("../chat/operator.js");
+  const opCost = () => Number((db().prepare("SELECT COALESCE(SUM(cost_usd),0) AS c FROM steps WHERE agent = 'operator'").get() as any)?.c ?? 0);
   const results: CaseResult[] = [];
   for (const k of cases) {
     seed();
@@ -120,11 +139,24 @@ async function main(): Promise<void> {
     if (s.question) { const t = getTask(fix(s.question.ref))!; db().prepare("UPDATE tasks SET state='NEEDS_INFO', data=json_set(data,'$.questions',json(?)) WHERE id=?").run(JSON.stringify(s.question.questions), t.id); }
     for (const [dir, text] of s.history ?? []) logChat(dir === "in" ? "in" : "out", fix(text));
     if (s.focus) setFocus(fix(s.focus));
+    if (s.paused) { const t = getTask(fix(s.paused.ref))!; db().prepare("UPDATE tasks SET state='PAUSED', data=json_set(data,'$.blocked',json(?)) WHERE id=?").run(JSON.stringify({ reason: "user", why: s.paused.why, at: new Date().toISOString() }), t.id); }
     const text = fix(k.text);
     let via: CaseResult["via"] = "fast", calls: Call[] = [], cost = 0;
     const adapt = ADAPT.exec(text);
     if (pastedSecret(text)) { via = "special"; calls = [{ name: "secret" }]; }
     else if (adapt) { via = "special"; calls = [{ name: "adapt", ref: normRef(adapt[1]) }]; }
+    else if (useOperator && !(() => { const p = pendingItems(); return plainDecision(text, p.approvals.length + p.questions.length + p.starts.length) && !s.quoted; })()) {
+      via = "operator";
+      const before = opCost();
+      const { lastOperatorCalls: _x } = await import("../chat/operator.js");
+      const reply = await operatorTurn(text, "eval", s.quoted ? { quotedItem: fix(s.quoted) } : {}, { dryRun: true, noSession: true }).catch(() => undefined);
+      const { lastOperatorCalls } = await import("../chat/operator.js");
+      cost = opCost() - before;
+      calls = lastOperatorCalls.map((c) => canonicalOp(c.tool, c.args));
+      if (reply === undefined && !calls.length) calls = [{ name: "error" }];
+      else if (!calls.length) calls = [{ name: "reply" }];
+      void _x;
+    }
     else {
       const rule: any = ruleIntent(text, pendingItems(), true);
       if (rule && "reply" in rule) calls = [{ name: "reply" }];
@@ -147,8 +179,9 @@ async function main(): Promise<void> {
   const passed = results.filter((r) => r.pass).length;
   const out = { at: new Date().toISOString(), tier: arg("tier") ?? "default", effort: arg("effort") ?? "default", passed, total: results.length,
     rate: results.length ? Math.round((passed / results.length) * 1000) / 10 : 0, costUsd: Math.round(results.reduce((n, r) => n + r.costUsd, 0) * 1000) / 1000,
-    byPath: { fast: results.filter((r) => r.via !== "conductor").length, conductor: results.filter((r) => r.via === "conductor").length,
-      conductorPassed: results.filter((r) => r.via === "conductor" && r.pass).length }, misses: results.filter((r) => !r.pass) };
+    byPath: { fast: results.filter((r) => r.via === "fast" || r.via === "special").length, conductor: results.filter((r) => r.via === "conductor").length,
+      conductorPassed: results.filter((r) => r.via === "conductor" && r.pass).length, operator: results.filter((r) => r.via === "operator").length,
+      operatorPassed: results.filter((r) => r.via === "operator" && r.pass).length }, misses: results.filter((r) => !r.pass) };
   process.stdout.write(JSON.stringify(out, null, 1));
 }
 
