@@ -236,7 +236,10 @@ export async function getSession(frontend: ProjectConfig, backend: ProjectConfig
  *   3. sign up → log in → authenticator setup (the plugin keeps the secret and answers MFA itself) → signed in.
  * Email, password, authenticator secret and session go to the OS credential vault; nothing is logged.
  */
-export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | SignInFailure> {
+export async function createDemoAccount(frontend: ProjectConfig, backend: ProjectConfig, api: string, opts: { keep?: boolean; /** the folder the running backend's code is in (default: the project's folder) */ codeDir?: string } = {}): Promise<(Session & { made?: { email: string; password: string; totp?: string } }) | SignInFailure> {
+  // 3.2.1 (KAN-127): the code that RUNS – the screenshots' backend runs from its own copy at the commit under test, while
+  // the project's folder may sit on an old branch without the fields the running sign-up checks
+  const codeDir = opts.codeDir && fs.existsSync(opts.codeDir) ? opts.codeDir : backend.local.path;
   await syncClock();
   // keep=false: an account for a TEMPORARY database – used for this run only, never replacing the saved one (20 Nov)
   const keep = opts.keep !== false;
@@ -247,7 +250,7 @@ export async function createDemoAccount(frontend: ProjectConfig, backend: Projec
   const flow = await signUpFlow(origin, api, auth);
   const email = `qa-demo-aiw-${crypto.randomBytes(4).toString("hex")}@example.com`;
   const password = `Qa-${crypto.randomBytes(9).toString("base64url")}9!a`;
-  const proof = flow.proofField !== undefined || !flow.fromSpec ? emailProof(backend, email) : {};
+  const proof = flow.proofField !== undefined || !flow.fromSpec ? emailProof(backend, email, codeDir) : {};
   if ("reason" in proof) return proof;
   const msg = (r: { status: number; json: any }) => `HTTP ${r.status}${r.json?.error?.code ? ` ${r.json.error.code}` : ""}${r.json?.error?.message ? ` – ${String(r.json.error.message).slice(0, 120)}` : r.json?.detail ? ` – ${String(typeof r.json.detail === "string" ? r.json.detail : JSON.stringify(r.json.detail)).slice(0, 160)}` : ""}`;
   try {
@@ -257,9 +260,9 @@ export async function createDemoAccount(frontend: ProjectConfig, backend: Projec
     // allowed values only the backend's code lists (a validator over a constant) gets the first of them
     const asked = reg.status === 422 ? missingFields(reg.json) : [];
     if (asked.length) {
-      const files = profileOf(backend).language === "python" ? pythonFiles(backend.local.path) : [];
+      const files = profileOf(backend).language === "python" ? pythonFiles(codeDir) : [];
       for (const f of asked) {
-        const choices = files.length ? choicesInCode(backend.local.path, f, files) : [];
+        const choices = files.length ? choicesInCode(codeDir, f, files) : [];
         if (choices.length) body = { ...body, [f]: choices[0] };
         else if (body[f] === undefined || body[f] === null) body = { ...body, [f]: guessValue(f, {}, { email, password, proof: proof.token }) };
       }
@@ -486,11 +489,11 @@ export function findProofFunction(repo: string): { module: string; fn: string } 
  * from Teams). The function is found in the code (findProofFunction); `qa.profile.login.proofCommand` overrides it
  * ({email} is replaced; "none" = sign-up needs no proof).
  */
-function emailProof(backend: ProjectConfig, email: string): { token?: string } | { reason: string } {
+function emailProof(backend: ProjectConfig, email: string, codeDir = backend.local.path): { token?: string } | { reason: string } {
   const prof = profileOf(backend);
   const custom = prof.login.proofCommand;
   if (custom === "none") return {};
-  const repo = backend.local.path;
+  const repo = codeDir;
   const env = { ...process.env, ...backendEnv(backend), PYTHONPATH: repo, AIW_EMAIL: email };
   if (custom) {
     const r = spawnSync(custom.replace(/\{email\}/g, email), { cwd: repo, env, shell: true, encoding: "utf8", timeout: 60_000, windowsHide: true });

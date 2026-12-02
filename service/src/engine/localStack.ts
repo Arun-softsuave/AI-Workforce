@@ -669,7 +669,7 @@ function ssoHint(dotenv: Record<string, string>, saved: Record<string, string>):
   return p ? { AWS_PROFILE: p } : {};
 }
 
-export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean }
+export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean; /** the folder the backend runs from (its code at the commit under test) */ dir?: string }
 
 /**
  * Start a backend (at a commit) on a free port, the way its profile says. Database: the .env one first (shared or
@@ -739,7 +739,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
     const r = await startOnPort(cmd, wt, env, p, prof.health);
     if ("api" in r) {
       const stop = async () => { await r.kill(); cleanAll(); };
-      return { api: r.api, origin: r.api, port: p, db: dbWhere, stop, log: r.log, ownDb };
+      return { api: r.api, origin: r.api, port: p, db: dbWhere, stop, log: r.log, ownDb, dir: wt };
     }
     lastTail = r.tail;
     if (!r.portBusy) break;                                               // a real failure: another port would not help
@@ -1044,7 +1044,7 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   const codeMismatch = !!failed && /authenticator code/i.test(failed.reason) && failed.cause !== "keys_expired" && failed.cause !== "keys_invalid" && failed.cause !== "throttled";
   const makeOne = !!failed && (codeMismatch || !/authenticator code/i.test(failed.reason)) && (!account || codeMismatch || failed.cause === "account" || (!!stack.ownDb && failed.cause === "unknown"));
   if (failed && makeOne) {
-    const made = await signInByCause(() => createDemoAccount(frontend, backend, api, { keep: true }), stack.log);
+    const made = await signInByCause(() => createDemoAccount(frontend, backend, api, { keep: true, codeDir: stack.dir }), stack.log);
     if ("reason" in made) session = { ...(made as LiveFailure), reason: `${failed.reason}; ${(made as LiveFailure).reason}` };
     else {
       session = made;
