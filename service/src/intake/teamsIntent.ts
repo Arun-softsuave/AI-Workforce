@@ -524,11 +524,21 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
   { const m = /^\s*(?:re-?take\s+|take\s+)?screenshots?\s+(?:for\s+)?(\S+)\s*$/i.exec(text); if (m && !/^skip$/i.test(m[1])) {
     const t = getTask(m[1]);
     if (!t) return `I have no task ${m[1]}.`;
+    // 3.3: waiting for your PR approval – the pictures taken for the question are dropped and taken again when you approve
+    // (before anything is pushed), so the PR gets new ones
+    const waiting = t.state === "AWAITING_APPROVAL" || (t.data?.leadId && getTask(t.data.leadId)?.state === "AWAITING_APPROVAL");
+    if (waiting) {
+      const { mergeData, partsOf } = await import("../engine/tasks.js");
+      const targets = t.kind === "part" ? [t] : partsOf(t.id).length ? partsOf(t.id) : [t];
+      for (const x of targets) if (x.data?.screenshots) mergeData(x.id, { screenshots: null });
+      audit(`user:${who}`, "screenshots.retake_on_approval", t.id, {});
+      return `OK – ${t.source_ref ?? m[1]}'s screenshots are taken again when you approve the PR (before anything is pushed): only the pictures that prove the acceptance criteria, signed in with a local session unless the change is about signing in. The PR and the report get the new ones.`;
+    }
     if (t.state !== "PR_OPEN") return `${t.source_ref ?? m[1]} has no open PR yet – its screenshots are taken when you approve raising it.`;
     const { queueMissingPrScreenshots } = await import("../engine/screenshots.js");
     const q = queueMissingPrScreenshots(`asked by ${who}`, t.id);
     audit(`user:${who}`, "screenshots.requested", t.id, {});
-    return q.length ? `OK – taking the screenshots for ${t.source_ref ?? m[1]}'s PR now (live local app, desktop + mobile); they go in the PR description and I'll tell you.` : `Screenshots for ${t.source_ref ?? m[1]} are already being taken.`;
+    return q.length ? `OK – taking the screenshots for ${t.source_ref ?? m[1]}'s PR now (only the pictures that prove the acceptance criteria); they go in the PR description and I'll tell you.` : `Screenshots for ${t.source_ref ?? m[1]} are already being taken.`;
   } }
   // "accept results KAN-54@nue-backend Regression replay" – the owner's decision that a person's check (eval / recorded
   // baseline) has the right new results; the repository's own accept command then runs as CI runs it (never on the

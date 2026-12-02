@@ -741,7 +741,7 @@ export async function prScreenshotsStep(ctx: StepCtx): Promise<StepResult> {
     if (s?.taken && !liveLoginProblem(ctx.project, s)) {
       mergeData(item.id, { blocked: null });
       await notify({ kind: "info", taskId: item.id, taskRef: key, dedupeKey: `pr-shots:${item.id}:${sha}`, title: `📸 Screenshots added to PR #${pr.num} – ${key}`,
-        body: `${s.pages.length} page(s), desktop + mobile, in the PR description.${s.shareUrl ? `\n👀 ${s.shareUrl}` : ""}`, url: pr.url }).catch(() => {});
+        body: `${s.pages.length} picture(s) – each proving an acceptance criterion – in the PR description.${s.shareUrl ? `\n👀 ${s.shareUrl}` : ""}`, url: pr.url }).catch(() => {});
       return { status: "done", note: `${s.pages.length} page(s) added to PR #${pr.num}` } as StepResult;
     }
     const login = liveLoginProblem(ctx.project, s);

@@ -2787,8 +2787,8 @@ export const STEPS: Record<string, StepFn> = {
       const w = !webApp(ctx.project)
         ? "No screenshots in the PR – the repository has no Playwright set-up (set screenshots.startCommand for this project to enable them)"
         : ctx.settings.workflow.previewBeforeApproval === false
-          ? "Screenshots (desktop + mobile) are taken after you approve – before the PR is raised, never without them"
-          : "Screenshots (desktop + mobile) are taken before I ask you about the PR and come with that question – the PR uses the same ones";
+          ? "Screenshots (only those that prove the acceptance criteria) are taken after you approve – before the PR is raised, never without them"
+          : "Screenshots (only those that prove the acceptance criteria) are taken before I ask you about the PR and come with that question – the PR uses the same ones";
       if (!(ctx.task.data.prepublishWarnings ?? []).includes(w)) ctx.save({ prepublishWarnings: [...(ctx.task.data.prepublishWarnings ?? []), w] });
     }
     const d = ctx.task.data;
