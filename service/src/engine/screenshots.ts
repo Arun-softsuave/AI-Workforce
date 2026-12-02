@@ -815,7 +815,7 @@ export function withScreenshots(task: Task, project: ProjectConfig, body: string
     const label = s.stubbed ? ` – ${STUB_LABEL}` : "";
     // 3.3 (C5): one picture per criterion it proves (at most MAX_SHOTS), desktop – a mobile column only when one was taken
     section = s.pages.slice(0, MAX_SHOTS).map((p) => [
-      `**${p.criterion ? `${p.criterion} – ` : ""}${p.state || p.name}**${p.route ? ` (\`${p.route}\`)` : ""}${label}`,
+      `${p.criterion ? `**${p.criterion}** – ${p.state || p.name}` : `**${p.name}**${p.state ? ` – ${p.state}` : ""}`}${p.route ? ` (\`${p.route}\`)` : ""}${label}`,
       "",
       ...(p.mobile
         ? ["| Desktop | Mobile |", "|---|---|", `| ${p.desktop ? `<img src="${url(p.desktop)}" width="620" alt="${p.name} desktop">` : "–"} | <img src="${url(p.mobile)}" width="260" alt="${p.name} mobile"> |`]

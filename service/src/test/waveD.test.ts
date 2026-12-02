@@ -66,7 +66,8 @@ test("E12: at 80 % of the budget you are told once and the work goes on (it only
   const before = sent.length;
   await ctx.agent("analyst", "x");                                    // no BudgetPause thrown
   await new Promise((r) => setTimeout(r, 50));
-  assert.ok(sent.slice(before).some((m) => /80% of its token budget used/.test(m.title)), sent.map((m) => m.title).join(" | "));
+  // 3.3 (E3): the note says the real share (85 %), never a fixed "80 %"
+  assert.ok(sent.slice(before).some((m) => /8\d% of its token budget used/.test(m.title)), sent.map((m) => m.title).join(" | "));
   saveSettings(S());
 });
 

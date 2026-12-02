@@ -159,7 +159,9 @@ test("5: sign-in steps are retried by cause – throttling backs off, a reused c
   assert.equal(calls, 2, "renew: once per cause");
   const ls = src("engine/localStack.js");
   const fn = ls.slice(ls.indexOf("export async function liveStackFor"), ls.indexOf("export function ciDatabaseImage"));
-  assert.ok(fn.indexOf("signInReason(f)") < fn.indexOf("await stack.stop()"), "the backend's log is read before it is stopped");
+  // 3.3: the real sign-in's failure branch (the local-session branch before it stops the stack on its own failures)
+  const failBranch = fn.slice(fn.indexOf("const reason = `no login for the live local app"));
+  assert.ok(failBranch.indexOf("signInReason(f)") >= 0 && failBranch.indexOf("signInReason(f)") < failBranch.indexOf("await stack.stop()"), "the backend's log is read before it is stopped");
   assert.match(fn, /live\.lastProblem = \{ reason: `renewing the live sign-in failed/, "a failed renew is kept for the screenshots");
   assert.match(fn, /if \(stack\.ownDb && !account\)/, "a temporary database tries the kept account first");
   assert.ok(!/\bdelete\w*User|adminDeleteUser/i.test(fn), "no deletion calls to an identity provider");
@@ -227,7 +229,8 @@ test("7: a capture on fake answers after the live app failed is NOT taken and ne
   assert.match(SETTLE_HELPER, /maxAnimationMs = 3_000/);
   assert.match(SETTLE_HELPER, /animations: "disabled"/);
   assert.match(shotsSrc, /fs\.writeFileSync\(path\.join\(shots, SETTLE_FILE\), SETTLE_HELPER\);/, "written next to the spec");
-  assert.match(shotsSrc, /Take EVERY picture with the ready helper: \\`import \{ shot \} from "\.\/settle";\\`/, "the agent is told to use it");
+  // 3.3 (C5): proof() settles the page the same way first, then photographs only the block that proves the criterion
+  assert.match(shotsSrc, /Take EVERY picture with the ready helper: \\`import \{ (shot|proof) \} from "\.\/settle";\\`/, "the agent is told to use it");
 });
 
 test("8: work paused with a time to try again goes back in the queue once that time has passed (and keeps its try count)", async () => {

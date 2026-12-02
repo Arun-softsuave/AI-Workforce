@@ -99,7 +99,7 @@ export function rolesOf(me: any): string[] {
 }
 
 export const SESSION_WRITER_SYSTEM = [
-  "You write ONE small script that a test tool runs against a LOCAL copy of this backend with an empty TEMPORARY database, to get signed-in sessions for screenshots – without the sign-in screen, the identity service (Cognito, Auth0…) or MFA.",
+  "You write ONE small script that a test tool runs against a LOCAL copy of this backend with an empty TEMPORARY database, to get signed-in sessions for screenshots – without the sign-in screen, the cloud identity service or MFA.",
   "Read the backend's own code first: how users, organizations / teams and their roles are stored, how a successful login issues its session (the function that makes the access / refresh token or session cookie), and how the repository's own tests create signed-in users (fixtures, factories, conftest). Reuse those functions – do not re-implement token signing or password hashing.",
   "The script reads AIW_ROLE (one of the role names you list), AIW_EMAIL and AIW_GROUP from the environment. It creates (or finds, if it exists) the user with that email, approved and active, in the organization / team named AIW_GROUP with that role (creating the organization and an owner if the role needs one), using the database the backend's own settings point at (the environment already holds them). Then it issues a session for that user exactly as a successful login does.",
   "It prints ONE JSON line on stdout: {\"access\": \"<access token>\", \"refresh\": \"<refresh token or omit>\", \"cookies\": [{\"name\": \"...\", \"value\": \"...\"}] (omit if none)} – or {\"error\": \"<why>\"} on failure. Nothing else on stdout (logs to stderr).",

@@ -74,6 +74,12 @@ export function classifySignIn(input: SignInInput): SignInClass {
   const down = PATTERNS.find(([c]) => c === "service_down")![1];
   const downSaid = answer.find((a) => down.test(a)) ?? logLines.find((l) => down.test(l));
   if ((input.status && [502, 503, 504].includes(input.status)) || downSaid) return { cause: "service_down", evidence: quoteSafe(downSaid ?? `HTTP ${input.status}`) };
+  // 3.3 (E2): the app's OWN sign-up refused the plugin's test account as invalid (400/409/422, a validation error): the
+  // plugin's sign-up is out of date with the app's form (KAN-127: "Choose an industry"). Not "unclear", and waiting
+  // won't fix it – no retry is promised for it.
+  const all = answer.join(" ");
+  if (((input.status && [400, 409, 422].includes(input.status)) || /VALIDATION_ERROR|ValidationError|Unprocessable|value error/i.test(all)) && /test account|sign-?up|register/i.test(all))
+    return { cause: "signup_outdated", evidence: quoteSafe(all) };
   return { cause: "unknown", evidence: answer.length ? quoteSafe(answer.join(" ")) : undefined };
 }
 

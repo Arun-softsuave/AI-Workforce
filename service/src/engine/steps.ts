@@ -2700,14 +2700,6 @@ export const STEPS: Record<string, StepFn> = {
       warnings.push(`Large change: ${stat.added + stat.removed} lines in ${stat.files} files – consider splitting it${parts > 1 ? ` into the plan's ${parts} parts` : " into smaller PRs"} (say "reject KAN-x split it" and I'll do one part per PR)`.replace("KAN-x", ctx.task.source_ref ?? "it"));
     }
     if (protectedHits.length) warnings.push(`Touches protected paths: ${protectedHits.join(", ")}`);
-    // the final checks + tests on the rebased change; red is FIXED by the coding agent (up to 2 rounds), never a failed
-    // ticket on the first try (19 Nov: KAN-54 failed on one missing space, KAN-58 on a test added after the review).
-    // A flaky test is noted in the PR, never "fixed" (E3).
-    const finalCheck = "Final check before the PR (after rebasing on the latest base): the CI checks and the WHOLE test suite";
-    // 23 Nov: a CI job whose LOCAL imitation is broken on this computer (e.g. a port clash with a local database) but whose
-    // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
-    const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
-    for (const h of handVerified) warnings.push(`CI check "${h.job}" was not imitated locally – ${h.why} (run by hand by ${h.by}, ${h.at.slice(0, 16).replace("T", " ")}); GitHub's CI runs it on the PR.`);
     // 3.3 (D3): the latest base brought a migration with the same parent as this work's – two heads, `upgrade head` fails.
     // Re-chained here (our migration builds on the base's newest), before the tests run – not found by a failing CI job
     // and a fix round afterwards (KAN-127: ~12 minutes). Anything less simple goes to the fix rounds below as before.
@@ -2723,6 +2715,14 @@ export const STEPS: Record<string, StepFn> = {
         }
       }
     } catch (e: any) { logger.warn("migration heads check failed", { error: e?.message }); }
+    // the final checks + tests on the rebased change; red is FIXED by the coding agent (up to 2 rounds), never a failed
+    // ticket on the first try (19 Nov: KAN-54 failed on one missing space, KAN-58 on a test added after the review).
+    // A flaky test is noted in the PR, never "fixed" (E3).
+    const finalCheck = "Final check before the PR (after rebasing on the latest base): the CI checks and the WHOLE test suite";
+    // 23 Nov: a CI job whose LOCAL imitation is broken on this computer (e.g. a port clash with a local database) but whose
+    // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
+    const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
+    for (const h of handVerified) warnings.push(`CI check "${h.job}" was not imitated locally – ${h.why} (run by hand by ${h.by}, ${h.at.slice(0, 16).replace("T", " ")}); GitHub's CI runs it on the PR.`);
     let g = await greenOrFix(ctx, wt, finalCheck, fixRoundsFor(ctx.settings), true, handVerified.map((h) => h.job));
     // a recorded-results check (eval / replay) that the PLAN named, whose new results only ADD to the old ones (no
     // pass/fail change) and that the repository accepts with one command of its own: it does not stop the work – the PR
