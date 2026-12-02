@@ -38,7 +38,7 @@ const IMPLEMENTER_RULES = [
   "Add or update tests and run them (or the compact run_tests tool with the files) until they pass. For a bug, first add the test that reproduces it and see it fail, then fix. An unrelated failing test is left alone and named in your report (R3). Never change CI/deploy configuration unless the plan requires it.",
   "If you reach a decision you cannot make correctly from the ticket, plan, clarifications and code (a missing business rule, conflicting requirements, unclear expected behaviour), do NOT guess (R7): stop, keep what you have done so far, and return up to 3 questions to the lead, each with 2-4 short options and the one you recommend FIRST. Never ask about things the plan or clarifications already decide.",
   EDGE_CASES,
-  "Report to the lead: a short summary, the files changed, the tests added (file and name, and which edge case each covers), the test command you ran with its result, and anything you left open (say it plainly – never hide a TODO or a 'for now').",
+  "Report to the lead: a short summary, the tests added (file, name, edge case covered) and anything left open (never hide a TODO or a 'for now'); end with a STATE block (files changed, commits, test command and result, what is left) for the next helper.",
 ].join("\n");
 
 export const LEAD_SUBAGENTS: Record<string, LeadSubagent> = {

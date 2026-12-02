@@ -7,7 +7,10 @@ import { attributionHits } from "../core/attribution.js";
  * no push / gh / merge / publish, no attributed commits, no checkout of a protected branch, and file edits only inside
  * the ticket's worktrees. A deny carries a one-line reason the model can act on.
  */
-export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[]; /** 2.6.7: whole-suite runs only through ci_checks */ wholeSuiteGuard?: boolean }
+import { efficiencyGuard, type EfficiencyCtx, type HookMeta } from "./efficiencyGuard.js";
+
+export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[]; /** 2.6.7: whole-suite runs only through ci_checks */ wholeSuiteGuard?: boolean;
+  /** 3.2: the token rules (settings.efficiency) – absent = off */ efficiency?: EfficiencyCtx }
 export type GuardResult = { allow: true } | { allow: false; reason: string };
 
 export const DEFAULT_PROTECTED = ["main", "master", "dev", "develop"];
@@ -262,7 +265,17 @@ const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 // ------------------------------------------------------------------ the guard
 
-export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
+export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx, meta: HookMeta = {}): GuardResult {
+  const safety = safetyGuard(toolName, input, ctx);
+  if (!safety.allow || !ctx.efficiency) return safety;
+  // 3.2: the token rules come after the safety rules (a call refused for safety says so, not "use run_tests")
+  const segs = toolName === "Bash" ? shellSegments(String(input?.command ?? "")) : [];
+  const eff = efficiencyGuard(toolName, input, meta, ctx.efficiency, segs);
+  return eff.allow ? ALLOW : deny(eff.reason);
+}
+
+/** The safety rules (push, merge, protected branches, attribution, writes outside the worktrees, whole-suite runs). */
+function safetyGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
   if (toolName === "Bash") return checkBash(String(input?.command ?? ""), ctx);
   // the compact run_tests tool with no files runs the project's whole test command
   if (ctx.wholeSuiteGuard && /__run_tests$/.test(toolName) && !(Array.isArray(input?.files) && input.files.length)) return deny(WHOLE_SUITE_DENY("the whole test suite"));
@@ -300,7 +313,7 @@ export function activityLine(tool: string, input: any, response?: any): string {
 export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, input: any, response?: any, agent?: string) => void): any {
   const pre = async (input: any) => {
     let r: GuardResult;
-    try { r = leadGuard(String(input?.tool_name ?? ""), input?.tool_input ?? {}, ctx); }
+    try { r = leadGuard(String(input?.tool_name ?? ""), input?.tool_input ?? {}, ctx, { agentId: input?.agent_id ? String(input.agent_id) : undefined, transcriptPath: input?.transcript_path ? String(input.transcript_path) : undefined }); }
     catch (e: any) { r = deny(`The tool call could not be checked (${String(e?.message ?? e).slice(0, 120)}).`); }
     if (r.allow) return {};
     return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: r.reason } };

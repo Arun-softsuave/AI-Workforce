@@ -42,7 +42,7 @@ import { classifyFile, docstringLine, NEVER_PUSH } from "../brain/standards.js";
 import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrings } from "./standardsGuard.js";
 import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
 import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
-import { testWorkers, capTestWorkers, killedForMemory } from "./machine.js";
+import { testWorkers, capTestWorkers, killedForMemory, UsageLimit, usageLimitText } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
 import { ensureProfile, profileOf, decidedRole } from "./testProfile.js";
@@ -159,7 +159,9 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
     // 21 Nov (B1): out of turns (after its own continuations) is not a crash for a step that can go on from the folder –
     // measured: the implementer hit 60 turns 3 times and the whole step started again with a fresh session
     if (!r.ok && opts.softMaxTurns && outOfTurns({ result: { subtype: r.error, result: r.text }, error: r.error })) return { ...r, outOfTurns: true };
-    if (!r.ok) throw new Error(`${name} agent failed: ${r.error ?? "unknown error"}`);
+    // 3.2 (Step 5): a usage limit is not a crash – the step pauses until the reset (KAN-127: "implementer agent failed: success")
+    if (!r.ok) { const lim = usageLimitText(r.text, r.error); if (lim) throw new UsageLimit(lim); }
+    if (!r.ok) throw new Error(`${name} agent failed: ${r.error === "success" && r.text ? truncate(r.text, 300) : r.error ?? "unknown error"}`);
     return r;
   };
 }
@@ -1569,10 +1571,13 @@ async function sessionFix(ctx: StepCtx, wt: string | undefined, brief: string): 
   try {
     const { fixWithSession } = await import("./steps/claudeLead.js");
     const r = await fixWithSession(ctx.task.id, wt || undefined, brief);
+    // 3.2 (Step 5): the session hit the usage limit – the fallback agent would hit it too; the step waits for the reset
+    const lim = usageLimitText(r.error, r.text);
+    if (!r.handled && lim) throw new UsageLimit(lim);
     if (!r.handled) return undefined;
     if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");     // its tokens are added to the ticket by the turn
     return { ok: true, data: { summary: r.summary ?? "" } };
-  } catch { return undefined; }
+  } catch (e) { if (e instanceof UsageLimit) throw e; return undefined; }
 }
 
 /** `git diff --stat` of what changed since a commit (short), or "" when nothing / unknown. */

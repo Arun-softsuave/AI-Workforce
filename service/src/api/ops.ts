@@ -194,8 +194,19 @@ export function taskDetail(ref: string) {
     plan: t.data.plan, requirements: t.data.agreedRequirements ?? t.data.requirementsDraft, worktree: t.worktree,
     approval: a ? { id: a.id, action: a.action, state: a.state, head: a.head_sha?.slice(0, 7), expires: a.expires_at, approver: a.approver, channel: a.channel } : undefined,
     steps: stepsFor(t.id).map((s) => ({ name: s.name, status: s.status, agent: s.agent, model: s.model, tokens: s.tokens_in + s.tokens_out, error: s.error, note: safeJson<any>(s.output, {})?.note })),
+    // 3.2 (Step 0): what the lead and each helper really read (from the transcripts) – calls and peak context per agent
+    usage: usageView(t.data.lead?.usage),
     report,
   };
+}
+
+/** The lead's transcript usage as lines: the total, then the biggest agents first. */
+export function usageView(u: any): { total: string; agents: string[] } | undefined {
+  if (!u?.calls) return undefined;
+  const m = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
+  const agents = [...(u.agents ?? [])].sort((a: any, b: any) => b.tokensIn - a.tokensIn).slice(0, 12)
+    .map((a: any) => `${a.name}${a.model ? ` (${String(a.model).replace(/^claude-/, "")})` : ""}: ${m(a.tokensIn)} read, ${a.calls} calls, peak context ${m(a.peakContext)}`);
+  return { total: `${m(u.tokensIn)} read in ${u.calls} calls (peak context ${m(u.peakContext)})`, agents };
 }
 
 export function tasksList(states?: string[], limit = 50) {

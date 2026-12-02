@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, type ProjectConfig } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, efficiency, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
@@ -91,6 +91,32 @@ Every criterion has evidence that ran, ci_checks passes in every changed reposit
 
 ${rulesText()}`;
 
+/** 3.2 (Step 6): how long a streaming session may sit after a turn with no helper running before it is nudged on. */
+export const LEAD_STREAM_QUIET_MS = 45_000;
+
+/** An open input for a streaming session: the first message now, more pushed later, closed when the step is done. */
+export function leadInput(first: string): { iterable: AsyncIterable<any>; push(text: string): void; close(): void; readonly closed: boolean } {
+  const queue: string[] = [first];
+  let closed = false;
+  let wake: (() => void) | undefined;
+  const msg = (text: string) => ({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" });
+  return {
+    get closed() { return closed; },
+    push(text: string) { if (closed) return; queue.push(text); wake?.(); },
+    close() { closed = true; wake?.(); },
+    iterable: {
+      async *[Symbol.asyncIterator]() {
+        while (true) {
+          while (queue.length) yield msg(queue.shift()!);
+          if (closed) return;
+          await new Promise<void>((r) => { wake = r; });
+          wake = undefined;
+        }
+      },
+    },
+  };
+}
+
 /** L1: how often a lead that ended its turn without an outcome is told to carry on (it waits for its helpers). */
 // 2.3: each nudge re-reads the whole conversation – wait for helpers INSIDE the turn instead of ending it (was 25)
 export const LEAD_CONTINUATIONS = 6;
@@ -103,8 +129,9 @@ export const CONTINUE_AFTER_IDLE = "You and your helpers were silent for a long 
 
 /** Shell output kept in the conversation (every later turn re-reads it); tests go through the compact tools. */
 export const LEAD_BASH_MAX_OUTPUT = "8000";
-/** A Claude usage / rate limit – continuing would only fail again. */
-export const USAGE_LIMIT = /hit your .{0,20}limit|usage limit|rate.?limit|resets \d/i;
+/** A Claude usage / rate limit – continuing would only fail again (3.2: kept in engine/machine.ts for every step). */
+export { USAGE_LIMIT, usageResetAt } from "../machine.js";
+import { USAGE_LIMIT, usageResetAt } from "../machine.js";
 /** Where Claude Code writes background-task output (L15). */
 export const LEAD_TEMP_DIR = path.join(os.tmpdir(), "claude");
 
@@ -119,11 +146,12 @@ export const MODE_RULE: Record<LeadMode, string> = {
 };
 
 /** The lead's whole system prompt (the numbered rules inside LEAD_SYSTEM carry authorship and untrusted text). */
-export function leadSystemPrompt(toolsRule: string, mode: LeadMode): string {
+export function leadSystemPrompt(toolsRule: string, mode: LeadMode, extra = ""): string {
   // 2.4 (I1): a fix or chat session gets its own short role – not the planning steps (goldfish, plan approval) it must not do
   if (mode === "fix") return `${LEAD_FIX_SYSTEM}\n\n${LEAD_FIX_TOOLS_RULE}\n\n${MODE_RULE.fix}`;
   if (mode === "chat") return `${LEAD_CHAT_SYSTEM}\n\n${MODE_RULE.chat}`;
-  return `${LEAD_SYSTEM}\n\n${toolsRule}\n\n${MODE_RULE[mode]}`;
+  // 3.2: the token rules (only when settings.efficiency switches them on)
+  return `${LEAD_SYSTEM}\n\n${toolsRule}\n\n${MODE_RULE[mode]}${extra ? `\n\n${extra}` : ""}`;
 }
 
 /** The fix session's role: one job on code already in a pull request. */
@@ -183,15 +211,45 @@ async function hasFigmaFrames(lead: Task): Promise<boolean> {
  * The helpers this turn may use (Navex "only the steps the ticket needs"): chat turns get the read-only ones; the
  * design-checker only when the ticket has Figma frames. Every helper carries the authorship rule word for word.
  */
-export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean): Record<string, any> {
+export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean,
+  opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number } = {}): Record<string, any> {
   const readOnly = ["Read", "Grep", "Glob", "Skill"];
   const agents: Record<string, any> = {};
+  // 3.2 (Step 4): routine building on sonnet for S/M tickets (one or more repositories – the user's choice, 1 Dec); L keeps
+  // the lead's model; the "-strong" twin keeps the lead's model for a task that failed the same way twice
+  const cheapBuilders = opts.eff?.builderModel === "auto" && /^(S|M)$/.test(String(opts.size ?? ""));
   for (const [name, a] of Object.entries(subagents)) {
     if (mode === "chat" && !(a.tools && a.tools.every((t) => readOnly.includes(t)))) continue;
     if (name === "design-checker" && !figma) continue;
-    agents[name] = { description: a.description, prompt: `${a.prompt}\n\n${NO_ATTRIBUTION_RULE}`, ...(a.tools ? { tools: a.tools } : {}), ...(a.model ? { model: a.model } : {}) };
+    // 3.2 (Step 2): helpers with a fixed tool list also get the graph and section reads (the others inherit every tool)
+    const tools = a.tools && opts.eff?.readGuard ? [...a.tools, ...HELPER_READ_TOOLS] : a.tools;
+    const builder = name === "backend-dev" || name === "frontend-dev";
+    const model = builder && cheapBuilders ? "sonnet" : a.model;
+    agents[name] = { description: a.description, prompt: `${a.prompt}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
+    if (builder && cheapBuilders && mode !== "chat") {
+      const { model: _m, ...strong } = agents[name];
+      agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
+    }
   }
   return agents;
+}
+
+/** 3.2 (Step 2): the graph and section tools helpers read code and documents with (lookup + lead tools servers). */
+export const HELPER_READ_TOOLS = ["mcp__lookup__code_query", "mcp__lookup__code_affected", "mcp__lookup__code_path", "mcp__lookup__code_read",
+  "mcp__aiw_lead__design_doc_outline", "mcp__aiw_lead__design_doc_section"];
+
+/**
+ * 3.2: the token rules for the lead, appended to its system prompt only when switched on (settings.efficiency). Each line
+ * matches a rule the hooks enforce, so the lead knows before a call is refused.
+ */
+export function efficiencyRules(eff: Required<EfficiencySettings>, provider: string, repos: number): string {
+  const lines: string[] = [];
+  if (eff.freshHelpers) lines.push(`- A FRESH helper for every new task (build, review fixes, failing tests, commit): a new Agent call with a short task note – the task, the design-document sections to read, the files and commits so far (from the last helper's STATE block), the failing tests with file:line, what not to redo. SendMessage only answers a helper's question on its current task; a helper over ${Math.round(eff.helperCap / 1000)}k tokens of context gets no new messages.`);
+  if (eff.readGuard) lines.push("- Read code with code_query / code_affected and Read with offset/limit; whole big files, a second whole read and cat / sed -n / grep -r are refused. Brief your helpers the same way.");
+  if (eff.testBatch) lines.push("- Tests run through run_tests with every changed test file in one call (no pytest / vitest / jest in the shell).");
+  if (eff.builderModel === "auto") lines.push("- backend-dev / frontend-dev may run on a smaller model; when one fails the same task the same way twice, give that task to backend-dev-strong / frontend-dev-strong.");
+  if (eff.parallelBuilders === "auto" && provider === "claude-login" && repos > 1) lines.push("- Build one repository at a time on this plan: backend first, then start the frontend helper once the backend is committed (two large builders at once use up the 5-hour limit).");
+  return lines.length ? `# Token rules (enforced)\n${lines.join("\n")}` : "";
 }
 
 /** The lead's helper agents (agents/leadAgents.ts). */
@@ -205,33 +263,6 @@ function leadKitPlugins(): { type: "local"; path: string }[] {
     const dir = process.env.AIW_LEAD_KIT ?? path.join(serviceRoot(), "..", "lead-kit");
     return fs.existsSync(path.join(dir, ".claude-plugin", "plugin.json")) ? [{ type: "local", path: dir }] : [];
   } catch { return []; }
-}
-
-/**
- * When a usage limit resets, from the message ("resets 9pm (Asia/Kolkata)", "resets at 21:30", "try again in 2 hours");
- * an hour from now when the message does not say. Never earlier than 5 minutes from now.
- */
-export function usageResetAt(text: string, now = new Date()): string {
-  const t = String(text ?? "");
-  const floor = now.getTime() + 5 * 60_000;
-  const inMatch = /in\s+(\d+)\s*(minute|min|hour|hr|h)\w*/i.exec(t);
-  if (inMatch) {
-    const n = Number(inMatch[1]);
-    const ms = /^h/i.test(inMatch[2]) ? n * 3_600_000 : n * 60_000;
-    return new Date(Math.max(floor, now.getTime() + ms + 60_000)).toISOString();
-  }
-  const at = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(t);
-  if (at) {
-    let h = Number(at[1]) % 12;
-    if (!at[3]) h = Number(at[1]);
-    else if (/pm/i.test(at[3])) h += 12;
-    const m = Number(at[2] ?? 0);
-    // the hour is in the user's local time (the CLI prints it that way)
-    const d = new Date(now); d.setHours(h, m, 0, 0);
-    if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
-    return new Date(Math.max(floor, d.getTime() + 2 * 60_000)).toISOString();
-  }
-  return new Date(Math.max(floor, now.getTime() + 60 * 60_000)).toISOString();
 }
 
 /** File paths named in the design document's "Files to change and why" (backticked, or the first path-like word of a bullet). */
@@ -616,7 +647,31 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
 
 // ------------------------------------------------------------------ the session
 
-interface LeadRun { sessionId?: string; tokensIn: number; tokensOut: number; freshIn?: number; cacheRead?: number; cacheWrite?: number; costUsd: number; error?: string; text?: string }
+interface LeadRun { sessionId?: string; tokensIn: number; tokensOut: number; freshIn?: number; cacheRead?: number; cacheWrite?: number; costUsd: number; error?: string; text?: string;
+  /** 3.2: per-agent usage of this run, read from the transcripts (lead + helpers) */
+  usage?: import("../../agents/sessionUsage.js").SessionUsage }
+
+/**
+ * 3.2 (Step 0): add one run's transcript usage to the ticket's running breakdown (data.lead.usage) – per agent: tokens
+ * read, calls and peak context – for the dashboard drawer, `aiw show` and the bench.
+ */
+export function keepUsage(leadId: string, run: Pick<LeadRun, "usage">, phase: string): void {
+  const u = run.usage;
+  if (!u?.calls) return;
+  const cur = getTask(leadId)?.data?.lead ?? {};
+  const prev: any = cur.usage ?? { tokensIn: 0, calls: 0, peakContext: 0, agents: [] };
+  const agents: any[] = [...(prev.agents ?? [])];
+  for (const a of u.agents) {
+    if (!a.calls) continue;
+    const name = `${phase}:${a.agent}`;
+    const read = a.freshIn + a.cacheRead + a.cacheWrite;
+    const i = agents.findIndex((x) => x.file === a.file);
+    if (i >= 0) agents[i] = { ...agents[i], tokensIn: agents[i].tokensIn + read, calls: agents[i].calls + a.calls, peakContext: Math.max(agents[i].peakContext, a.peakContext) };
+    else agents.push({ name, file: a.file, model: a.model, tokensIn: read, calls: a.calls, peakContext: a.peakContext });
+  }
+  const next = { tokensIn: prev.tokensIn + u.tokensIn, calls: prev.calls + u.calls, peakContext: Math.max(prev.peakContext, u.peakContext), agents: agents.slice(-40) };
+  mergeData(leadId, { lead: { ...(getTask(leadId)?.data?.lead ?? cur), usage: next } });
+}
 
 /** work = the ticket's own build turns; chat = answer the user (read-only + Teams); fix = PR comments / CI failure on the built code. */
 export type LeadMode = "work" | "chat" | "fix";
@@ -676,21 +731,45 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   // 2.6.6: who ran it (the lead or which helper) and how it ended – "Running kan90_env.sh" alone hid that 337 tests passed
   // 2.6.7: test output never goes into a change (local exclude), and whole-suite runs go through ci_checks only
   try { const { excludeTestOutputs } = await import("../steps.js"); for (const d of dirs) excludeTestOutputs(d); } catch { /* best effort */ }
-  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat" }, (tool, input, response, agent) => {
+  // 3.2: the token rules (settings.efficiency) – only when one is switched on; chat turns are read-only and short
+  const eff = efficiency(settings);
+  const effOn = mode !== "chat" && (eff.freshHelpers || eff.readGuard || eff.testBatch);
+  const efficiencyCtx = effOn ? await (async () => {
+    const G = await import("../../brain/graph.js");
+    const hasGraph = parts.some((p) => { try { const pr = getProject(p.project_id); return !!pr && G.graphStatus(pr).built; } catch { return false; } });
+    const hasRunTests = parts.some((p) => !!getProject(p.project_id)?.local?.testCommand);
+    return { eff, hasGraph, hasRunTests, wholeReads: new Map<string, Set<string>>() };
+  })() : undefined;
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
-  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead));
+  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length });
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
   // Skill: the lead-kit checklists load only when used (without it in the list, dontAsk mode refuses them)
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];
   const plugins = leadKitPlugins();
 
   const used = { tokensIn: 0, tokensOut: 0, freshIn: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+  const addResult = (r: any) => {
+    const u = splitUsage(r.usage);
+    used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; used.costUsd = Math.max(used.costUsd, r.total_cost_usd ?? 0);
+  };
+  // 3.2 (Step 6, L17): streaming input keeps the session's input open for the whole step, so the turns Claude Code starts
+  // by itself when a background helper finishes still have their control channel (hooks, permissions). With a plain
+  // string prompt the channel closed after the first result and every call in those turns came back as "The user
+  // doesn't want to take this action right now" (~30 times on KAN-127). Nudges go into the same open session.
+  const stream = !!eff.streamingInput && mode !== "chat";
+  let streamNudges = 0;
   const once = async (text: string, resumeId?: string): Promise<LeadRun> => {
     let sessionId = resumeId; let result: any;
+    const input = stream ? leadInput(text) : undefined;
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let liveTasks = 0;
+    const closeInput = () => { if (quiet) clearTimeout(quiet); quiet = undefined; input?.close(); };
+    if (input) ctrl.signal.addEventListener("abort", closeInput, { once: true });
     try {
       const q = query({
-        prompt: text,
+        prompt: input ? input.iterable : text,
         options: {
           model: modelFor("large"),
           cwd: dirs[0],
@@ -698,7 +777,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           // test results there (writes outside the worktrees stay blocked by the hooks)
           additionalDirectories: [...dirs.slice(1), LEAD_TEMP_DIR],
           // the authorship and untrusted-text rules are R6 and R5 of LEAD_SYSTEM's numbered list – stated once
-          systemPrompt: leadSystemPrompt(LT.LEAD_TOOLS_RULE, mode),
+          systemPrompt: leadSystemPrompt(LT.LEAD_TOOLS_RULE, mode, mode === "work" ? efficiencyRules(eff, settings.models.provider, parts.length) : ""),
           agents,
           mcpServers,
           allowedTools: [...allowed, ...baseTools],
@@ -726,17 +805,50 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           const { lines } = activityFromSdkMessage(m, { root: dirs[0] });
           if (lines.length) recordActivity(lead.id, "lead", "claude_lead", lines[lines.length - 1], null, tokens);
         }
-        if (m?.type === "result") result = m;
+        if (input) {
+          if (quiet) { clearTimeout(quiet); quiet = undefined; }
+          if (m?.type === "system" && m.subtype === "background_tasks_changed") liveTasks = Array.isArray(m.tasks) ? m.tasks.length : 0;
+        }
+        if (m?.type === "result") {
+          result = m;
+          if (input) {
+            addResult(m);
+            // the step can act now (ask / plan / finish), or more turns would only fail the same way: end the session's input
+            if (holder.outcome || USAGE_LIMIT.test(String(m.result ?? "")) || (m.subtype !== "success")) closeInput();
+            // helpers still run in the background: their notifications start the next turn by themselves – just wait
+            else if (liveTasks > 0) { /* wait */ }
+            else quiet = setTimeout(() => {
+              quiet = undefined;
+              if (holder.outcome || streamNudges >= LEAD_CONTINUATIONS) return closeInput();
+              streamNudges++;
+              input.push(CONTINUE_LEAD);
+            }, LEAD_STREAM_QUIET_MS);
+          }
+        }
       }
     } catch (e: any) {
       return { sessionId, ...used, error: watch.reason ? `lead stopped: ${watch.reason}` : String(e?.message ?? e) };
+    } finally {
+      closeInput();
     }
-    if (result) {
-      const u = splitUsage(result.usage);
-      used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; used.costUsd = Math.max(used.costUsd, result.total_cost_usd ?? 0);
-    }
+    if (result && !input) addResult(result);
     const bad = !result || result.subtype !== "success" || result.is_error;
     return { sessionId, ...used, text: result?.result, error: bad ? String(result?.subtype ?? "no result") : undefined };
+  };
+  // 3.2 (Step 0): the real usage of this run – the lead AND its helpers – from the transcripts (result.usage covers the
+  // lead's own turns only: KAN-127 recorded 8.49M while ~155M were read). Read before, subtract after.
+  const SU = await import("../../agents/sessionUsage.js");
+  const { priceUsd } = await import("../../bench/costView.js");
+  const usageBefore = resume ? SU.sessionUsage(resume, dirs[0]) : undefined;
+  const fromTranscripts = (run: LeadRun): LeadRun => {
+    if (!run.sessionId) return run;
+    try {
+      const d = SU.usageDelta(run.sessionId === resume ? usageBefore : undefined, SU.sessionUsage(run.sessionId, dirs[0]));
+      if (!d.calls) return run;
+      const cost = d.agents.reduce((s, a) => s + (priceUsd(a.model || modelFor("large"), { input_tokens: a.freshIn, cache_read_input_tokens: a.cacheRead, cache_creation_input_tokens: a.cacheWrite, output_tokens: a.out }) ?? 0), 0);
+      return { ...run, tokensIn: d.tokensIn, tokensOut: d.out, freshIn: d.freshIn, cacheRead: d.cacheRead, cacheWrite: d.cacheWrite,
+        costUsd: Math.max(run.costUsd, cost), usage: d };
+    } catch { return run; }
   };
   try {
     let run = await once(prompt, resume);
@@ -745,6 +857,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     // works; a usage limit or an error ends the run (the step reports it, "resume" continues the same session)
     let idleRetries = 0;
     for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+      // streaming input: the nudges already went into the open session – only a silent stop is continued here
+      if (stream && !ctrl.signal.aborted) break;
       if (ctrl.signal.aborted) {
         // 2.6.6 (G): stopped for SILENCE (not by you: pause / cancel set no watchdog reason) – usually a helper waiting for
         // a background test run that was killed for lack of memory (26 Nov, KAN-90). Continue the same session once.
@@ -760,7 +874,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       }
       run = await once(CONTINUE_LEAD, run.sessionId);
     }
-    return run;
+    return fromTranscripts(run);
   } finally {
     watch.stop();
     running.delete(lead.id);
@@ -815,6 +929,7 @@ export async function leadTurn(ref: string, message: string, mode: Exclude<LeadM
   // 2.4 (F3): a steps row with the fresh / cache split, so the cost view and the daily budget see these turns too
   const { recordUsage } = await import("../tasks.js");
   recordUsage(`lead:${mode}`, { ...run, model: modelFor("large") }, { taskId: lead.id, agent: "lead" });
+  keepUsage(lead.id, run, mode);
   const now = new Date().toISOString();
   const cur = getTask(lead.id)!.data.lead ?? {};
   const fixSummary = mode === "fix" ? String(holder.outcome?.summary ?? run.text ?? "").replace(/\s+/g, " ").slice(0, 300) : "";
@@ -876,7 +991,7 @@ export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "project_id
  * the ticket's OWN session (it knows the code it wrote), not to a fresh agent. Only for a Claude-led ticket whose
  * workspace is `wt`; otherwise, or when the session is busy or gone, the caller's usual agent does it (handled=false).
  */
-export async function fixWithSession(taskId: string, wt: string | undefined, brief: string): Promise<{ handled: boolean; summary?: string; error?: string }> {
+export async function fixWithSession(taskId: string, wt: string | undefined, brief: string): Promise<{ handled: boolean; summary?: string; error?: string; text?: string }> {
   const lead = leadOf(taskId);
   if (!lead?.data?.lead?.sessionId) return { handled: false };
   if (wt) {
@@ -885,7 +1000,7 @@ export async function fixWithSession(taskId: string, wt: string | undefined, bri
   }
   try {
     const r = await leadTurn(taskId, brief, "fix");
-    if (r.busy || (!r.ok && !r.outcome)) return { handled: false, error: r.error };
+    if (r.busy || (!r.ok && !r.outcome)) return { handled: false, error: r.error, text: r.text };
     return { handled: true, summary: String(r.outcome?.summary ?? r.text ?? "").slice(0, 600) };
   } catch (e: any) { return { handled: false, error: String(e?.message ?? e) }; }
 }
@@ -990,7 +1105,9 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       // the scheduler treats the lead as heavy (tests, builds) only once the plan is approved – bug #10
       // keep what report_progress saved during the turn (livePhase / livePct / liveAt) – the turn's state must not erase it
       const live = (({ livePhase, livePct, liveAt }) => ({ livePhase, livePct, liveAt }))(getTask(lead.id)?.data.lead ?? {});
-      ctx.save({ lead: { ...state, ...live, seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
+      keepUsage(lead.id, run, state.phase === "build" ? "build" : "plan");
+      const keptUsage = getTask(lead.id)?.data.lead?.usage;
+      ctx.save({ lead: { ...state, ...live, ...(keptUsage ? { usage: keptUsage } : {}), seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
       const o = holder.outcome;
       // 2.4 (G4): a usage limit is waited out – the same session resumes by itself at the reset time
       if (!o && USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`)) {

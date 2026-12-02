@@ -124,3 +124,55 @@ export function capTestWorkers(cmd: string, max: number): { command: string; env
 export function killedForMemory(output: string, code: number): boolean {
   return code === 137 || code === 134 || /\bKilled\b|MemoryError|out of memory|heap out of memory|ENOMEM|worker '?gw\d+'? crashed|node down: Not properly terminated|replacing crashed worker|Worker terminated due to reaching memory limit|signal SIGKILL/i.test(output);
 }
+
+/** A Claude usage / rate limit – continuing would only fail again. */
+export const USAGE_LIMIT = /hit your .{0,20}limit|usage limit|rate.?limit|resets \d/i;
+
+/**
+ * When a usage limit resets, from the message ("resets 9pm (Asia/Kolkata)", "resets at 21:30", "try again in 2 hours");
+ * an hour from now when the message does not say. Never earlier than 5 minutes from now.
+ */
+export function usageResetAt(text: string, now = new Date()): string {
+  const t = String(text ?? "");
+  const floor = now.getTime() + 5 * 60_000;
+  const inMatch = /in\s+(\d+)\s*(minute|min|hour|hr|h)\w*/i.exec(t);
+  if (inMatch) {
+    const n = Number(inMatch[1]);
+    const ms = /^h/i.test(inMatch[2]) ? n * 3_600_000 : n * 60_000;
+    return new Date(Math.max(floor, now.getTime() + ms + 60_000)).toISOString();
+  }
+  const at = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(t);
+  if (at) {
+    let h = Number(at[1]) % 12;
+    if (!at[3]) h = Number(at[1]);
+    else if (/pm/i.test(at[3])) h += 12;
+    const m = Number(at[2] ?? 0);
+    // the hour is in the user's local time (the CLI prints it that way)
+    const d = new Date(now); d.setHours(h, m, 0, 0);
+    if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
+    return new Date(Math.max(floor, d.getTime() + 2 * 60_000)).toISOString();
+  }
+  return new Date(Math.max(floor, now.getTime() + 60 * 60_000)).toISOString();
+}
+
+/**
+ * 3.2 (Step 5): a Claude usage limit hit inside ANY step (a fix round of the final check, a review agent …). The step
+ * pauses until the reset and resumes by itself (waitsFor retry_at) – no retries that fail the same way, no "implementer
+ * agent failed: success" (KAN-127, 1 Dec 19:17: the 5-hour limit, read as a crash and retried at once).
+ */
+export class UsageLimit extends Error {
+  readonly resetAt: string;
+  constructor(text: string, now = new Date()) {
+    const resetAt = usageResetAt(text, now);
+    super(`Claude usage limit reached – continuing at ${resetAt.slice(11, 16)} UTC when it resets (${String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 120)})`);
+    this.name = "UsageLimit";
+    this.resetAt = resetAt;
+  }
+}
+
+/** The text of an agent result that is really a usage limit (the SDK reports it as an error result with subtype "success"). */
+export function usageLimitText(...texts: unknown[]): string | undefined {
+  // strict: a test named after a rate limit must never pause a ticket – only the CLI's own limit wording
+  const t = texts.map((x) => String(x ?? "")).find((x) => /hit your .{0,20}limit|usage limit (reached|exceeded)|limit (·|-|–) resets|resets \d{1,2}(:\d{2})?\s*(am|pm)/i.test(x));
+  return t;
+}

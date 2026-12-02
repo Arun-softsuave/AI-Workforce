@@ -145,6 +145,8 @@ export interface Settings {
    *   before the code's fixed text is sent (retry once, a concrete question, or the cause in plain words).
    */
   judgment?: { repoFacts?: boolean; failureReader?: boolean; progressRounds?: boolean; plannerOrder?: boolean; missingInfo?: boolean; situations?: boolean };
+  /** 3.2: token efficiency of Claude-led tickets – see EfficiencySettings. */
+  efficiency?: EfficiencySettings;
   /** Figma: "token" (default) uses the access token; "desktop" uses the Figma desktop app's local MCP server. */
   figma?: { mode?: "token" | "desktop" };
 }
@@ -313,6 +315,42 @@ export function removeProject(id: string): boolean {
   const next = list.filter((x) => x.id !== id);
   saveProjects(next);
   return next.length !== list.length;
+}
+
+/**
+ * 3.2: token efficiency of Claude-led tickets (settings.efficiency). Measured on KAN-127: ~155M tokens read, ~150M of them
+ * the same long helper contexts re-read on every call. Each switch is proven with `aiw bench replay` + `aiw bench gate`
+ * before it is on by default; until then the default keeps today's behaviour.
+ *  freshHelpers – every new task gets a NEW helper; SendMessage to a helper above helperCap is refused, and a helper above
+ *    helperHardCap must wrap up (commit, report its state) – it can always read, commit and report;
+ *  readGuard – read code through the graph or by line range: a whole-file Read over readMaxKb, a second whole read of the
+ *    same file, and cat / sed -n / head / tail / grep -r reading of code are refused with the tool to use;
+ *  testBatch – helpers run tests only through run_tests with every changed test file in one call;
+ *  builderModel – "auto": backend-dev / frontend-dev on sonnet for size S/M, any number of repositories (L or a repeated failure keep
+ *    the lead's model); "large": always the lead's model (today);
+ *  parallelBuilders – "auto": builders one after the other on the claude-login plan (one 5-hour window is not burnt by two
+ *    Opus builders at once), parallel with an API key; "always": parallel (today).
+ */
+export interface EfficiencySettings {
+  freshHelpers?: boolean; helperCap?: number; helperHardCap?: number;
+  readGuard?: boolean; readMaxKb?: number;
+  testBatch?: boolean;
+  builderModel?: "auto" | "large";
+  parallelBuilders?: "auto" | "always";
+  /** L17: keep the lead session's input open for the whole step (turns started by helper notifications keep their channel) */
+  streamingInput?: boolean;
+}
+export const EFFICIENCY_DEFAULTS: Required<EfficiencySettings> = {
+  freshHelpers: false, helperCap: 120_000, helperHardCap: 200_000,
+  readGuard: false, readMaxKb: 24,
+  testBatch: false,
+  builderModel: "large",
+  parallelBuilders: "always",
+  streamingInput: false,
+};
+/** The effective efficiency settings (defaults filled in). */
+export function efficiency(s: Settings = loadSettings()): Required<EfficiencySettings> {
+  return { ...EFFICIENCY_DEFAULTS, ...((s as any).efficiency ?? {}) };
 }
 
 /** 3.0: is this Claude judgment on? (settings.judgment.<key>, true unless set to false – false runs the old code path). */

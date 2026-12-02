@@ -533,7 +533,7 @@ export const COMPACT_TOOLS = ["run_tests", "run_lint", "git_diff_stat"] as const
 export const compactToolNames = () => COMPACT_TOOLS.map((n) => `mcp__${COMPACT_SERVER}__${n}`);
 export const COMPACT_RULE =
   "Use run_tests, run_lint and git_diff_stat instead of running test, lint or diff commands in the shell: they return only the counts, " +
-  "each failure with file:line and its first message lines. Pass `files` to run only the tests or checks for the files you changed.";
+  "each failure with file:line and its first message lines. Pass `files` to run only the tests or checks for the files you changed – all of them in ONE call, not one call per file.";
 
 /** What the tools may run: the project's own commands (from its test profile and conventions), never one the agent writes. */
 export interface CompactProfile {

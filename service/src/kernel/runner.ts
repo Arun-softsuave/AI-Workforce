@@ -22,7 +22,7 @@ import {
   buildStepCtx, flushUsage, keepWorkspace, applyTicketChange, pause, waitOf, fail, retryOrFail, finish, askUser, liveStep, noteConnectorError, runWithAskDesk, crashRetryDelayMs,
 } from "../engine/stepRun.js";
 import { notify, markInboxRead } from "../notify/router.js";
-import { LowDisk, lowDiskReason } from "../engine/machine.js";
+import { LowDisk, lowDiskReason, UsageLimit } from "../engine/machine.js";
 import { clearActivity, progressFrom } from "../live/activity.js";
 import { getItem, setItemState } from "./items.js";
 import { pendingEvents, markHandled } from "./events.js";
@@ -422,6 +422,15 @@ async function endFailed(job: Job, item: Item, owned: boolean, reason: string): 
 /** A step threw: budget → pause; otherwise retry with back-off, then pause for a person (v1 rules). */
 async function onStepError(job: Job, item: Item, owned: boolean, step: string, e: any): Promise<Job> {
   const ref = item.source_ref ?? item.id;
+  // 3.2 (Step 5): a Claude usage limit waits for its reset – the same step resumes then (autoResume, retry_at); never
+  // counted as a crash, never retried at once
+  if (e instanceof UsageLimit) {
+    if (owned) {
+      const t = await pause(item, `${e.message}. It continues by itself at the reset, or say \`resume ${ref}\`.`, { waitsFor: "retry_at", until: e.resetAt });
+      return toWaiting(job, `${step}: usage limit until ${e.resetAt.slice(11, 16)} UTC`, { retryAt: t.data.retryAt ?? e.resetAt });
+    }
+    return patchJob(job.id, { state: "queued", error: truncate(`${step}: ${e.message}`, 2000), data: { ...job.data, retryAt: e.resetAt } });
+  }
   if (owned) {
     // 21 Nov (E2): a nearly full disk is not retried (it would fail the same way) – it pauses for you, folder named
     const t = e instanceof BudgetPause

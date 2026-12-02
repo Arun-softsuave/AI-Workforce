@@ -541,6 +541,7 @@ export async function main(argv: string[]): Promise<number> {
         d.ticketUrl ? `Ticket: ${d.ticketUrl}` : "", d.pr ? `PR: ${d.pr}` : "", d.error ? `Error: ${d.error}` : "",
         d.questions ? `Questions: ${d.questions.join(" / ")}` : "",
         d.approval ? `Approval: ${d.approval.action} ${d.approval.state}${d.approval.head ? ` (commit ${d.approval.head})` : ""}` : "",
+        d.usage ? `Tokens read (lead + helpers): ${d.usage.total}` : "", ...(d.usage?.agents ?? []).map((l: string) => `  · ${l}`),
         "Steps:", ...d.steps.map((s) => `  - ${s.name}: ${s.status}${s.note ? ` – ${s.note}` : ""}${s.error ? ` – ${s.error}` : ""}`),
         d.report ? `\n${d.report}` : ""].filter(Boolean).join("\n"), json);
       return 0;

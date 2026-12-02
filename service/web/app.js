@@ -411,6 +411,7 @@
       '<div><div class="lbl">What happened</div><ol class="tl">' + (t.timeline || []).map(function (e) {
         return '<li class="' + esc(e.mark) + '"><span class="m">' + (e.mark === 'done' ? '✓' : e.mark === 'ask' ? '?' : e.mark === 'bad' ? '!' : '') + '</span><div><div class="st">' + esc(e.title) + '</div>' + (e.who ? '<div class="who">' + esc(e.who) + '</div>' : '') + '</div><time>' + esc(hhmm(e.at)) + '</time></li>';
       }).join('') + '</ol></div>' +
+      (t.usage ? '<div><div class="lbl">Tokens read (lead + helpers)</div><div class="muted">' + esc(t.usage.total) + '</div><ul class="muted">' + t.usage.agents.map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('') + '</ul></div>' : '') +
       '<div class="kv"><div><span>Tokens</span><b class="num">' + ktok(t.tokens) + '</b></div><div><span>Cost</span><b class="num">$' + Number(t.cost || 0).toFixed(2) + '</b></div><div><span>PR</span><b>' + esc((t.prs || []).map(function (p) { return p.label; }).join(', ') || '–') + '</b></div></div>' +
       '</div>' + (acts ? '<div class="dacts">' + acts + '</div>' : '');
   }
