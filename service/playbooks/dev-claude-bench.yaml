@@ -1,0 +1,10 @@
+id: dev-claude-bench
+title: Bench run – the same ticket built again with the settings under test (aiw bench replay); never pushed, never messages anyone
+roles: [backend-developer, frontend-developer, fullstack-developer]
+trigger: manual
+steps:
+  - claude_setup          # one part per repository: worktree from the bench's frozen base commit, branch bench/<run>/<label>/<KEY>
+  - claude_lead           # the Ticket Lead session; questions answered from the recorded answers, plan approved by policy "bench"
+  - claude_handback       # every changed repository runs the final checks (the base stays frozen)
+  - integration_check     # do the repositories fit together
+  - bench_collect         # tokens read + quality into `benchmarks`; worktrees and branches removed

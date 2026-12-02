@@ -805,6 +805,8 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
  * is left as it was).
  */
 export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok: true; baseBranch: string; moved: boolean } | { ok: false; baseBranch: string; why: string }> {
+  // 3.2 (bench): the base stays frozen so every run of a bench builds on the same code
+  if (ctx.task.data.bench) return { ok: true, baseBranch: ctx.project.github?.baseBranch ?? "main", moved: false };
   const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
   const latest = G.resolveBase(ctx.project.local.path, baseBranch);
   if (latest.sha === ctx.task.data.baseSha) return { ok: true, baseBranch, moved: false };
@@ -2153,14 +2155,18 @@ export const STEPS: Record<string, StepFn> = {
     await ensureProfile(ctx.project, ctx.agent);
     const free = G.freeDiskBytes(paths.worktrees());
     if (free !== undefined && free < 1024 ** 3) return { status: "pause", reason: "Less than 1 GB of free disk space for task workspaces" };
-    const stacked = await stackBaseOf(ctx.task);
+    const bench = ctx.task.data.bench as { runId: string; label: string; base?: Record<string, string> } | undefined;
+    const stacked = bench ? undefined : await stackBaseOf(ctx.task);
     const baseBranch = stacked ?? ctx.project.github?.baseBranch ?? "main";
-    const base = G.resolveBase(repo, baseBranch);
+    // 3.2 (bench): every run of a bench starts from the same frozen commit of the base branch
+    const frozen = bench?.base?.[ctx.project.id];
+    const base = frozen ? { sha: frozen, ref: frozen } : G.resolveBase(repo, baseBranch);
     if (stacked) ctx.save({ stackBase: { ...(ctx.task.data.stackBase ?? {}), branch: stacked } });
     if (ctx.task.worktree && fs.existsSync(ctx.task.worktree) && ctx.task.data.baseSha) return { status: "ok", note: "workspace reused" };
     const key = jiraKey(ctx.task) || ctx.task.id;                    // branch names use the plain ticket key (no "@repo" suffix)
     // Branch name follows the team's detected convention (e.g. feat/KAN-42/input-guard).
-    const branch = G.uniqueBranch(repo, branchNameFor(ctx.project.conventions, key, ctx.task.data.triage?.type, ctx.task.title ?? "change"));
+    const branch = bench ? G.uniqueBranch(repo, `bench/${bench.runId}/${bench.label}/${key}`)
+      : G.uniqueBranch(repo, branchNameFor(ctx.project.conventions, key, ctx.task.data.triage?.type, ctx.task.title ?? "change"));
     // 21 Nov (B7): the JS packages come from the lockfile's shared environment, installed asynchronously (the service is
     // not blocked for minutes by a synchronous install)
     const wt = G.createWorktree(repo, ctx.project.id, ctx.task.id, branch, base.ref, ctx.project.conventions?.env?.linkedDirs ?? [], { installPackages: false });
@@ -2292,6 +2298,12 @@ export const STEPS: Record<string, StepFn> = {
         return { status: "ok", note: "re-planned with the change you approved" };
       }
       ctx.save({ replanPending: false });
+    }
+    // 3.2 (bench): a bench run never waits for you – its plan is approved by policy "bench" (it is never pushed)
+    if (ctx.task.data.bench) {
+      const ap = requestApproval(ctx.task.id, "implement_plan", {});
+      approveByPolicy(ap.id, "bench");
+      return { status: "ok", note: "plan approved for the bench run" };
     }
     // D5: a directive ("no need to ask for approval") or your settings decide whether the plan waits for you
     const need = needsApproval("plan", ctx.task, { settings: ctx.settings, project: ctx.project });

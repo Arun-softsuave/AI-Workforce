@@ -132,6 +132,19 @@ const MIGRATIONS: string[] = [
   CREATE INDEX notifications_merge ON notifications(merge_key, channel, status);
   CREATE INDEX notifications_details ON notifications(details_ref, created_at);
   `,
+  // 3.2 (Step 7): a bench run records what the model really read (transcripts) and the quality of the result, so a
+  // cheaper setting is kept only when no quality number got worse.
+  `
+  ALTER TABLE benchmarks ADD COLUMN tokens_read INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN calls INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN peak_context INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN criteria_total INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN criteria_proven INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN final_green INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN fix_rounds INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN gaps INTEGER;
+  ALTER TABLE benchmarks ADD COLUMN settings TEXT;
+  `,
 ];
 
 /** The schema version a fully migrated database has (one per MIGRATIONS entry). */

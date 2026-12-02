@@ -64,6 +64,8 @@ Daily use
   aiw adopt <branch|PR> --ticket KEY [--project id]   Finish your own branch: your commits stay, mine go on top (engine v2)
   aiw learned [<project>] | add|skip|remove <project> R1   Rule ideas from repeated review comments (rules card)
   aiw bench gate <runA> <runB> | overrides   Keep a cheaper model / effort only when accuracy holds
+  aiw bench replay <KEY> --label A [--same-as <runId>] [--with freshHelpers=true,…]   Build a ticket again in isolation
+                                    (frozen base, same answers, never pushed, no messages) to measure a setting
   aiw rules                         Standing rules in force ("no plan approval for KAN-45", "only backend"…)
   aiw rules add <rule> <value> [--ref KAN-45 | --scope global|item|batch|epic|sprint] [--until ISO]
                                     rules: plan_approval|pr_approval|start_approval|create_issues|create_tickets (skip|ask),

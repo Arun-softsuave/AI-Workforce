@@ -199,6 +199,8 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
     const CL = await import("./steps/claudeLead.js");
     if (CL.claudeOrchestrator(settings) && CL.CLAUDE_REPLACES.has(pb)) pb = CL.CLAUDE_PLAYBOOK;
   } catch { /* the fixed playbook stays */ }
+  // 3.2 (Step 7): a bench run is Claude-led and stops before anything leaves this computer
+  if (t.data.bench) pb = "dev-claude-bench";
   updateTask(t.id, { size, playbook: pb });
   t = transition(t.id, "TRIAGED", `size ${size}, playbook ${pb}`);
   const ref = t.source_ref ?? t.id;

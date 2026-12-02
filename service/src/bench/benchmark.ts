@@ -133,6 +133,18 @@ export interface BenchRow {
   reviewRounds?: number | null;
   ciFirstGreen?: boolean | number | null;
   prAcceptedUnchanged?: boolean | number | null;
+  /** 3.2: what the model really read (lead + helpers, from the transcripts), its calls and the biggest context */
+  tokensRead?: number | null;
+  calls?: number | null;
+  peakContext?: number | null;
+  /** 3.2 quality: acceptance criteria, how many have evidence from a test that ran, all final checks green, fix rounds, gaps */
+  criteriaTotal?: number | null;
+  criteriaProven?: number | null;
+  finalGreen?: boolean | number | null;
+  fixRounds?: number | null;
+  gaps?: number | null;
+  /** the settings under test (JSON) */
+  settings?: string | null;
   notes?: string | null;
   createdAt?: string;
 }
@@ -142,9 +154,12 @@ const b2i = (v: boolean | number | null | undefined): number | null => (v === nu
 /** Insert or replace one ticket result of a benchmark run. */
 export function recordBenchmark(row: BenchRow, d: DatabaseSync = db()): void {
   d.prepare(`INSERT OR REPLACE INTO benchmarks (run_id, ticket, version, fresh_in, cache_read, tokens_out, cost_usd, questions, review_rounds,
-      ci_first_green, pr_accepted_unchanged, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      ci_first_green, pr_accepted_unchanged, notes, created_at, tokens_read, calls, peak_context, criteria_total, criteria_proven, final_green,
+      fix_rounds, gaps, settings) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(row.runId, row.ticket, row.version, row.freshIn ?? null, row.cacheRead ?? null, row.tokensOut ?? null, row.costUsd ?? null,
-      row.questions ?? null, row.reviewRounds ?? null, b2i(row.ciFirstGreen), b2i(row.prAcceptedUnchanged), row.notes ?? null, row.createdAt ?? nowIso());
+      row.questions ?? null, row.reviewRounds ?? null, b2i(row.ciFirstGreen), b2i(row.prAcceptedUnchanged), row.notes ?? null, row.createdAt ?? nowIso(),
+      row.tokensRead ?? null, row.calls ?? null, row.peakContext ?? null, row.criteriaTotal ?? null, row.criteriaProven ?? null, b2i(row.finalGreen),
+      row.fixRounds ?? null, row.gaps ?? null, row.settings ?? null);
 }
 
 /** Your once-per-ticket mark: would the PR be accepted unchanged. */
@@ -153,12 +168,16 @@ export function markAccepted(runId: string, ticket: string, accepted: boolean, d
 }
 
 interface DbBench { run_id: string; ticket: string; version: string; fresh_in: number | null; cache_read: number | null; tokens_out: number | null; cost_usd: number | null;
-  questions: number | null; review_rounds: number | null; ci_first_green: number | null; pr_accepted_unchanged: number | null; notes: string | null; created_at: string }
+  questions: number | null; review_rounds: number | null; ci_first_green: number | null; pr_accepted_unchanged: number | null; notes: string | null; created_at: string;
+  tokens_read?: number | null; calls?: number | null; peak_context?: number | null; criteria_total?: number | null; criteria_proven?: number | null;
+  final_green?: number | null; fix_rounds?: number | null; gaps?: number | null; settings?: string | null }
 
 export function benchmarkRows(runId: string, d: DatabaseSync = db()): BenchRow[] {
   return (d.prepare("SELECT * FROM benchmarks WHERE run_id=? ORDER BY ticket").all(runId) as unknown as DbBench[]).map((r) => ({
     runId: r.run_id, ticket: r.ticket, version: r.version, freshIn: r.fresh_in, cacheRead: r.cache_read, tokensOut: r.tokens_out, costUsd: r.cost_usd,
     questions: r.questions, reviewRounds: r.review_rounds, ciFirstGreen: r.ci_first_green, prAcceptedUnchanged: r.pr_accepted_unchanged, notes: r.notes, createdAt: r.created_at,
+    tokensRead: r.tokens_read ?? null, calls: r.calls ?? null, peakContext: r.peak_context ?? null, criteriaTotal: r.criteria_total ?? null,
+    criteriaProven: r.criteria_proven ?? null, finalGreen: r.final_green ?? null, fixRounds: r.fix_rounds ?? null, gaps: r.gaps ?? null, settings: r.settings ?? null,
   }));
 }
 
@@ -171,10 +190,12 @@ export function listBenchmarkRuns(d: DatabaseSync = db()): { runId: string; vers
 
 // ------------------------------------------------------------------ compare two runs
 
-export const METRICS = ["costUsd", "freshIn", "cacheRead", "tokensOut", "questions", "reviewRounds", "ciFirstGreen", "prAcceptedUnchanged"] as const;
+export const METRICS = ["costUsd", "freshIn", "cacheRead", "tokensOut", "questions", "reviewRounds", "ciFirstGreen", "prAcceptedUnchanged",
+  "tokensRead", "calls", "peakContext", "criteriaProven", "finalGreen", "fixRounds", "gaps"] as const;
 export type Metric = typeof METRICS[number];
 /** Lower is better for these; higher is better for the rest. */
-const LOWER_BETTER: ReadonlySet<Metric> = new Set<Metric>(["costUsd", "freshIn", "cacheRead", "tokensOut", "questions", "reviewRounds"]);
+const LOWER_BETTER: ReadonlySet<Metric> = new Set<Metric>(["costUsd", "freshIn", "cacheRead", "tokensOut", "questions", "reviewRounds",
+  "tokensRead", "calls", "peakContext", "fixRounds", "gaps"]);
 
 export type Deltas = Record<Metric, number | null>;
 export interface TicketDelta { ticket: string; a?: BenchRow; b?: BenchRow; delta: Deltas; worse: Metric[] }
@@ -215,7 +236,9 @@ export function compareRuns(runA: string, runB: string, d: DatabaseSync = db()):
 }
 
 const LABEL: Record<Metric, string> = { costUsd: "Cost", freshIn: "Fresh input", cacheRead: "Cache read", tokensOut: "Output", questions: "Questions",
-  reviewRounds: "Review rounds", ciFirstGreen: "Checks green first time", prAcceptedUnchanged: "PR accepted unchanged" };
+  reviewRounds: "Review rounds", ciFirstGreen: "Checks green first time", prAcceptedUnchanged: "PR accepted unchanged",
+  tokensRead: "Tokens read", calls: "Calls", peakContext: "Peak context", criteriaProven: "Criteria proven", finalGreen: "Final checks green",
+  fixRounds: "Fix rounds", gaps: "Gaps" };
 
 function fmtDelta(m: Metric, v: number | null): string {
   if (v === null) return "-";
@@ -226,8 +249,12 @@ function fmtDelta(m: Metric, v: number | null): string {
 }
 
 export function renderComparison(c: RunComparison): string {
-  const head = ["Ticket", "Cost", "Fresh in", "Out", "Questions", "Reviews", "Green 1st", "Accepted"];
-  const cols: Metric[] = ["costUsd", "freshIn", "tokensOut", "questions", "reviewRounds", "ciFirstGreen", "prAcceptedUnchanged"];
+  // 3.2: tokens read (lead + helpers) and the quality of the result come first when a run has them
+  const rich = c.tickets.some((t) => t.a?.tokensRead != null || t.b?.tokensRead != null);
+  const head = rich ? ["Ticket", "Tokens read", "Calls", "Peak ctx", "Cost", "Criteria", "Final green", "Fix rounds", "Gaps", "Questions"]
+    : ["Ticket", "Cost", "Fresh in", "Out", "Questions", "Reviews", "Green 1st", "Accepted"];
+  const cols: Metric[] = rich ? ["tokensRead", "calls", "peakContext", "costUsd", "criteriaProven", "finalGreen", "fixRounds", "gaps", "questions"]
+    : ["costUsd", "freshIn", "tokensOut", "questions", "reviewRounds", "ciFirstGreen", "prAcceptedUnchanged"];
   const rows = c.tickets.map((t) => [t.ticket + (!t.a ? " (new)" : !t.b ? " (missing)" : ""), ...cols.map((m) => fmtDelta(m, t.delta[m]))]);
   rows.push(["Total", ...cols.map((m) => fmtDelta(m, c.total[m]))]);
   const verdict = c.worse.length ? `Worse than ${c.runA} on: ${c.worse.map((m) => LABEL[m].toLowerCase()).join(", ")}.` : `At least as good as ${c.runA}.`;
@@ -256,13 +283,24 @@ export interface AccuracySummary {
   reviewPassRate?: number;
   /** replay or eval accuracy for a classifier / single-call agent (§9.1.8) */
   evalAccuracy?: number;
+  /** 3.2: share of acceptance criteria proven by a test or check that ran (higher is better) */
+  criteriaProven?: number;
+  /** 3.2: share of runs whose final checks all passed (higher is better) */
+  finalGreen?: number;
+  /** 3.2: average fix rounds of the final checks (lower is better) */
+  fixRounds?: number;
+  /** 3.2: average gaps the result admits (lower is better) */
+  gaps?: number;
+  /** 3.2: total tokens read (lead + helpers) – with costUsd it decides "cheaper" */
+  tokensRead?: number;
 }
 
-const ACC_LOWER_BETTER = ["questions", "reviewRounds"] as const;
-const ACC_HIGHER_BETTER = ["ciFirstGreen", "prAcceptedUnchanged", "reviewPassRate", "evalAccuracy"] as const;
+const ACC_LOWER_BETTER = ["questions", "reviewRounds", "fixRounds", "gaps"] as const;
+const ACC_HIGHER_BETTER = ["ciFirstGreen", "prAcceptedUnchanged", "reviewPassRate", "evalAccuracy", "criteriaProven", "finalGreen"] as const;
 type AccField = typeof ACC_LOWER_BETTER[number] | typeof ACC_HIGHER_BETTER[number];
 const ACC_LABEL: Record<AccField, string> = { questions: "questions", reviewRounds: "review rounds", ciFirstGreen: "checks green first time",
-  prAcceptedUnchanged: "PRs accepted unchanged", reviewPassRate: "review pass rate", evalAccuracy: "eval accuracy" };
+  prAcceptedUnchanged: "PRs accepted unchanged", reviewPassRate: "review pass rate", evalAccuracy: "eval accuracy",
+  criteriaProven: "criteria proven", finalGreen: "final checks green", fixRounds: "fix rounds", gaps: "gaps" };
 
 /** The accuracy summary of benchmark rows (averages and rates over the rows that have each value). */
 export function accuracyOf(rows: BenchRow[]): AccuracySummary {
@@ -278,7 +316,23 @@ export function accuracyOf(rows: BenchRow[]): AccuracySummary {
     reviewRounds: avg("reviewRounds"),
     ciFirstGreen: avg("ciFirstGreen"),
     prAcceptedUnchanged: avg("prAcceptedUnchanged"),
+    // 3.2: proven share over all criteria of the sample; final green, fix rounds and gaps as averages (left out when unknown)
+    ...defined({
+    criteriaProven: (() => {
+      const r = rows.filter((x) => typeof x.criteriaTotal === "number" && x.criteriaTotal! > 0 && typeof x.criteriaProven === "number");
+      return r.length ? r.reduce((a, x) => a + x.criteriaProven!, 0) / r.reduce((a, x) => a + x.criteriaTotal!, 0) : undefined;
+    })(),
+    finalGreen: avg("finalGreen"),
+    fixRounds: avg("fixRounds"),
+    gaps: avg("gaps"),
+    tokensRead: (() => { const v = rows.map((x) => x.tokensRead).filter((x): x is number => typeof x === "number"); return v.length ? v.reduce((a, b) => a + b, 0) : undefined; })(),
+    }),
   };
+}
+
+/** The fields of an object that have a value (3.2 quality fields are left out of older summaries). */
+function defined<T extends Record<string, unknown>>(o: T): Partial<T> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
 export interface SavingVerdict {

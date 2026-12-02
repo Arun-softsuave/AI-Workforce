@@ -208,7 +208,23 @@ export async function main(argv: string[]): Promise<number> {
         const O = await import("../bench/overrides.js");
         out(json ? O.listOverrides() : O.renderOverrides(), json); return 0;
       }
-      out("Usage: aiw bench [report|runs|plan <tickets…>|compare <runA> <runB>|gate <runA> <runB>|overrides|mark <runId> <ticket> yes|no]", json); return 1;
+      // 3.2 (Step 7): aiw bench replay KAN-200 --label A [--same-as <runId>] [--with freshHelpers=true,readGuard=true,…]
+      // – the same ticket built again in isolation (frozen base, same answers, never pushed, no messages)
+      if (sub === "replay") {
+        if (!third || !a.label) { out("Usage: aiw bench replay <KEY> --label A [--same-as <runId of the first run>] [--with freshHelpers=true,readGuard=true,testBatch=true,builderModel=auto,parallelBuilders=auto,streamingInput=true]", json); return 1; }
+        const R = await import("../bench/replay.js");
+        const eff: Record<string, unknown> = {};
+        for (const kv of String(a.with ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+          const [k, v] = kv.split("=");
+          eff[k.trim()] = v === "true" ? true : v === "false" ? false : /^\d+$/.test(v ?? "") ? Number(v) : v;
+        }
+        try {
+          const r = R.startBench(third.toUpperCase(), { label: String(a.label), sameAs: str(a["same-as"]), efficiency: eff as any });
+          out(json ? { runId: r.runId, task: r.task.id, ref: r.task.source_ref } : `Bench run ${r.runId} started: ${r.task.source_ref} (${r.task.id}). It runs like a ticket but is never pushed and sends no messages. When it ends: aiw bench compare <runA> <runB> and aiw bench gate <runA> <runB>.`, json);
+          return 0;
+        } catch (e: any) { out(e.message, json); return 1; }
+      }
+      out("Usage: aiw bench [report|runs|plan <tickets…>|compare <runA> <runB>|gate <runA> <runB>|overrides|mark <runId> <ticket> yes|no|replay <KEY> --label A]", json); return 1;
     }
     case "service": {
       if (sub === "install") {

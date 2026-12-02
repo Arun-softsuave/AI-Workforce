@@ -147,6 +147,8 @@ export interface Settings {
   judgment?: { repoFacts?: boolean; failureReader?: boolean; progressRounds?: boolean; plannerOrder?: boolean; missingInfo?: boolean; situations?: boolean };
   /** 3.2: token efficiency of Claude-led tickets – see EfficiencySettings. */
   efficiency?: EfficiencySettings;
+  /** 3.2: bench runs (aiw bench replay) – keepWorktrees leaves a finished run's folders for inspection */
+  bench?: { keepWorktrees?: boolean };
   /** Figma: "token" (default) uses the access token; "desktop" uses the Figma desktop app's local MCP server. */
   figma?: { mode?: "token" | "desktop" };
 }

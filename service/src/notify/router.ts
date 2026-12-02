@@ -53,6 +53,9 @@ export async function notify(n: Notice, now = new Date()): Promise<{ delivered: 
     if (action) publish("needs", { taskId: n.taskId });
   } catch { /* live view only */ }
 
+  // 3.2 (bench): a bench run never messages you (Teams, desktop …) – its notices stay in the inbox as a record
+  if (isBenchItem(n.taskId)) return { delivered, held };
+
   // 2. External channels.
   const quiet = inTimeWindow(s.notifications.quietHours, now, s.profile.timezone) && !n.urgent;
   const wanted = channelsFor(n.kind, s);
@@ -195,4 +198,15 @@ export function settleInbox(): void {
 export function markInboxRead(taskId?: string, kind?: string): void {
   if (taskId) db().prepare(`UPDATE notifications SET status='read', read_at=? WHERE channel='inbox' AND task_id=? ${kind ? "AND kind=?" : ""}`).run(nowIso(), taskId, ...(kind ? [kind] : []));
   else db().prepare("UPDATE notifications SET status='read', read_at=? WHERE channel='inbox' AND status='unread'").run(nowIso());
+}
+
+/** 3.2: is this item (or its lead) a bench run? Bench runs never reach an outside channel. */
+export function isBenchItem(taskId: string | undefined): boolean {
+  if (!taskId) return false;
+  try {
+    const row = db().prepare("SELECT json_extract(data,'$.bench.runId') AS b, json_extract(data,'$.leadId') AS l FROM tasks WHERE id=?").get(taskId) as any;
+    if (row?.b) return true;
+    if (row?.l) return !!(db().prepare("SELECT json_extract(data,'$.bench.runId') AS b FROM tasks WHERE id=?").get(row.l) as any)?.b;
+  } catch { /* unknown: not a bench */ }
+  return false;
 }

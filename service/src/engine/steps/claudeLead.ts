@@ -377,7 +377,8 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
     const { findDesignFrames } = await import("../figmaMatch.js");
     const projects = targets.map((id) => getProject(id)).filter(Boolean) as ProjectConfig[];
     const ask = await findDesignFrames({ ...ctx, task: getTask(lead.id)! }, projects, { lead: true });
-    if (ask) return ask;
+    // 3.2 (bench): a bench run never waits for a person – an unsure frame match goes on without a frame (in every run alike)
+    if (ask && !getTask(lead.id)!.data.bench) return ask;
   } catch (e: any) { logger.warn("lead inputs: Figma frames not found", { error: e?.message }); }
   // 3.1 (A2): where the code graph points for this ticket – run by the code once, so every session starts from it
   try { const cs = await codeStartFor(getTask(lead.id)!, targets); if (cs.length) mergeData(lead.id, { codeStart: cs }); }
@@ -732,7 +733,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   // 2.6.7: test output never goes into a change (local exclude), and whole-suite runs go through ci_checks only
   try { const { excludeTestOutputs } = await import("../steps.js"); for (const d of dirs) excludeTestOutputs(d); } catch { /* best effort */ }
   // 3.2: the token rules (settings.efficiency) – only when one is switched on; chat turns are read-only and short
-  const eff = efficiency(settings);
+  // 3.2 (bench): a bench run tests the settings it was started with
+  const eff = { ...efficiency(settings), ...(lead.data.bench?.efficiency ?? {}) };
   const effOn = mode !== "chat" && (eff.freshHelpers || eff.readGuard || eff.testBatch);
   const efficiencyCtx = effOn ? await (async () => {
     const G = await import("../../brain/graph.js");
@@ -1008,6 +1010,13 @@ export async function fixWithSession(taskId: string, wt: string | undefined, bri
 // ------------------------------------------------------------------ steps
 
 export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
+  /** 3.2 (Step 7): the end of a bench run – record tokens and quality in `benchmarks`, remove its worktrees and branches. */
+  async bench_collect(ctx) {
+    const R = await import("../../bench/replay.js");
+    const row = R.collectBench(getTask(ctx.task.id)!);
+    return { status: "ok", note: `bench ${row.runId}: ${Math.round((row.tokensRead ?? 0) / 1e6 * 10) / 10}M tokens read, criteria ${row.criteriaProven}/${row.criteriaTotal}, final checks ${row.finalGreen ? "green" : "not green"}` };
+  },
+
   /** One part per repository of the group, each with its own worktree + branch (existing prepare_workspace). */
   async claude_setup(ctx) {
     const S = await import("../steps.js");
@@ -1030,9 +1039,10 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       if (existing.some((p) => p.project_id === repo)) continue;
       if (!getProject(repo)) return { status: "fail", reason: `Repository ${repo} is no longer configured` };
       const part = createTask({
-        projectId: repo, source: lead.source, sourceId: `${lead.source_id ?? lead.id}#${repo}`, sourceRef: `${key}@${repo}`, title: lead.title ?? undefined,
+        projectId: repo, source: lead.source, sourceId: `${lead.source_id ?? lead.id}#${repo}`, sourceRef: lead.data.bench ? `${lead.source_ref}@${repo}` : `${key}@${repo}`, title: lead.title ?? undefined,
         kind: "part", role: lead.role ?? undefined, priority: lead.priority, state: "TRIAGED",
-        data: { leadId: lead.id, ticket: lead.data.ticket, triage: lead.data.triage, targets, group: lead.data.group, plan: { summary: lead.title, steps: [], files: [], tests: [], risks: [] } },
+        data: { leadId: lead.id, ticket: lead.data.ticket, triage: lead.data.triage, targets, group: lead.data.group, plan: { summary: lead.title, steps: [], files: [], tests: [], risks: [] },
+          ...(lead.data.bench ? { bench: lead.data.bench } : {}) },
       });
       if (part.state === "TRIAGED") {
         updateTask(part.id, { size: lead.size, playbook: CLAUDE_PART_WS });
@@ -1088,7 +1098,9 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       prompt = `${briefOf(lead, parts, await ticketContext(lead))}\n\n${await projectKnowledge(parts, lead.id)}`;
       nextSeen = { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length }; }
 
-    for (let round = 0; round < 3; round++) {
+    // 3.2 (bench): a bench run answers its own questions (recorded answers first, else the recommended option) – a few more rounds
+    const maxRounds = lead.data.bench ? 6 : 3;
+    for (let round = 0; round < maxRounds; round++) {
       const holder: { outcome?: any } = {};
       const before = state.sessionId;
       const run = await runLead(lead, parts, prompt, state.sessionId, holder);
@@ -1115,7 +1127,18 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         return { status: "later", reason: `Claude usage limit reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC (same session, nothing is lost)`, retryAt };
       }
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
-      if (o.kind === "ask") return { status: "need_info", questions: (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) };
+      const asked = o.kind === "ask" ? (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) : [];
+      if (o.kind === "ask" && lead.data.bench) {
+        const { benchAnswers } = await import("../../bench/replay.js");
+        const answers = benchAnswers(asked, lead.data.bench.answers ?? []);
+        mergeData(lead.id, { clarifications: [...(getTask(lead.id)!.data.clarifications ?? []), ...answers.map((a) => ({ questions: [a.question], answer: a.answer, reply: a.answer, by: "bench", at: new Date().toISOString() }))],
+          bench: { ...getTask(lead.id)!.data.bench, asked: (getTask(lead.id)!.data.bench?.asked ?? 0) + asked.length } });
+        lead = getTask(lead.id)!;
+        const r = resumePrompt(lead, nextSeen);
+        prompt = r.text; nextSeen = r.seen;
+        continue;
+      }
+      if (o.kind === "ask") return { status: "need_info", questions: asked };
       if (o.kind === "finish") {
         // 3.1: what could not be fetched and what was flagged as a gap go to the PR text and the report with the session's gaps
         const fresh = getTask(lead.id)!.data;
@@ -1144,7 +1167,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         prompt = `${r.text}\n\nYour plan needs no approval – build it now.`;
       }
     }
-    return { status: "fail", reason: "The lead kept re-planning without finishing" };
+    return { status: "fail", reason: lead.data.bench ? "The bench run kept asking or re-planning without finishing" : "The lead kept re-planning without finishing" };
   },
 
   /** Hand the built repositories back to the pipeline's checks: prepublish (rebase, scans, lint, full tests) + PR text. */
