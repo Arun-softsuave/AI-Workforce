@@ -669,7 +669,9 @@ function ssoHint(dotenv: Record<string, string>, saved: Record<string, string>):
   return p ? { AWS_PROFILE: p } : {};
 }
 
-export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean; /** the folder the backend runs from (its code at the commit under test) */ dir?: string }
+export interface Stack { api: string; origin: string; port: number; db: string; stop: () => Promise<void>; /** the backend's own output so far (errors behind a 500) */ log: () => string; /** a temporary database of its own (the branch's migrations applied) */ ownDb?: boolean; /** the folder the backend runs from (its code at the commit under test) */ dir?: string;
+  /** 3.3 (C2): the settings it runs with (database URLs, keys) – the local session command runs with the same */ env?: Record<string, string>;
+  /** 3.3 (C2): its database is a temporary one the plugin made (never the .env / shared database) */ tempDb?: boolean }
 
 /**
  * Start a backend (at a commit) on a free port, the way its profile says. Database: the .env one first (shared or
@@ -697,6 +699,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
   if (prof.language === "python") env.PYTHONPATH = wt;
   let dbWhere = "no database";
   let ownDb = false;
+  let tempDb = false;
   if (prof.database.engine !== "none") {
     const envDb = parseDbUrl(firstOf(dotenv, [...prof.database.syncUrlVars, ...prof.database.urlVars]));
     // 20 Nov: KAN-54 adds a table (a migration); the .env database (shared) has not got it, so every edit answered 500.
@@ -714,6 +717,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
     } else {
       const db = await tempDatabase(project, tag);
       if ("error" in db) { cleanups.forEach((c) => c()); return { error: db.error }; }
+      tempDb = true;
       cleanups.push(db.cleanup);
       for (const k of prof.database.urlVars) env[k] = db.asyncUrl;
       for (const k of prof.database.syncUrlVars) env[k] = db.syncUrl;
@@ -739,7 +743,7 @@ export async function startBackend(project: ProjectConfig, sha: string, tag: str
     const r = await startOnPort(cmd, wt, env, p, prof.health);
     if ("api" in r) {
       const stop = async () => { await r.kill(); cleanAll(); };
-      return { api: r.api, origin: r.api, port: p, db: dbWhere, stop, log: r.log, ownDb, dir: wt };
+      return { api: r.api, origin: r.api, port: p, db: dbWhere, stop, log: r.log, ownDb, dir: wt, env, tempDb };
     }
     lastTail = r.tail;
     if (!r.portBusy) break;                                               // a real failure: another port would not help
@@ -806,7 +810,7 @@ export function backendOf(frontend: ProjectConfig): ProjectConfig | undefined {
 
 // ------------------------------------------------------------------ a frontend with its real local backend
 
-export interface Live { env: Record<string, string>; note: string; /** 2.2 (D5, bug #6): which database and backend port the run used */ db?: string; backendPort?: number; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void>;
+export interface Live { env: Record<string, string>; note: string; /** 3.3 (C2): signed in with a local session (no real sign-in) */ localSession?: boolean; /** 2.2 (D5, bug #6): which database and backend port the run used */ db?: string; backendPort?: number; stop: () => Promise<void>; /** the live backend's output so far */ log?: () => string; /** sign in anew and put the new session in env (before each browser run) */ renew?: () => Promise<void>;
   /** the last renew's failure (21 Nov: it was only logged) – the screenshots name it */ lastProblem?: LiveFailure }
 /** Why the live local app could not be used: the reason, and for a sign-in failure its classified cause with the backend's own log line. */
 export interface LiveFailure { reason: string; cause?: SignInCause; evidence?: string; /** no backend is paired with this frontend – fake answers are the only way */ noBackend?: boolean }
@@ -1010,9 +1014,59 @@ export async function credentialsReady(frontend: ProjectConfig, backend: Project
   return { reason: p.reason, cause: "keys_expired" };
 }
 
-export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true): Promise<Live | LiveFailure> {
+/**
+ * 3.3 (C2): the live app signed in with local sessions (engine/localSession.ts): the same env the browser run uses with the
+ * real sign-in (E2E_ACCESS_TOKEN, the frontend's own cookies…), the first role's session as the default, and every role's
+ * session in AIW_SESSIONS (JSON: [{role, email, access, refresh, cookies}]) for a spec that needs several users.
+ */
+async function localLive(frontend: ProjectConfig, backend: ProjectConfig, stack: Stack, api: string, sha: string,
+  sessions: import("./localSession.js").LocalSession[], again: () => Promise<{ sessions: import("./localSession.js").LocalSession[] } | { error: string }>): Promise<Live> {
+  const fe = profileOf(frontend);
+  const be = profileOf(backend);
+  const env: Record<string, string> = { E2E_API: api, AIW_API: api, AIW_LIVE: "1", AIW_LOCAL_SESSION: "1", AIW_ACCESS_COOKIE: be.login.accessCookie || "", AIW_REFRESH_COOKIE: be.login.refreshCookie || "" };
+  for (const v of [fe.frontend.backendUrlVar || "BACKEND_ORIGIN"]) env[v] = stack.origin;
+  Object.assign(env, localApiOverrides(frontend.local.path, stack.origin));
+  const fill = async (list: import("./localSession.js").LocalSession[]) => {
+    const all: any[] = [];
+    for (const s of list) {
+      let cookies = s.cookies ?? [];
+      try { const fc = await frontendSessionCookies(frontend, api, s); cookies = [...fc, ...cookies.filter((c) => !fc.some((x) => x.name === c.name))]; } catch { /* the backend's own cookies only */ }
+      all.push({ role: s.role, email: s.email, access: s.access, refresh: s.refresh ?? "", cookies });
+    }
+    env.AIW_SESSIONS = JSON.stringify(all);
+    env.E2E_ACCESS_TOKEN = all[0]?.access ?? ""; env.E2E_REFRESH_TOKEN = all[0]?.refresh ?? "";
+    env.AIW_SESSION_COOKIES = JSON.stringify(all[0]?.cookies ?? []);
+  };
+  await fill(sessions);
+  const live: Live = {
+    env, stop: stack.stop, log: stack.log, db: stack.db, backendPort: stack.port, localSession: true,
+    note: `real local backend (${backend.id} @ ${sha.slice(0, 7)}, ${stack.db}), signed in with a local session as ${sessions.map((s) => s.role).join(", ")} – the sign-in screen is not part of this change`,
+    // fresh sessions before each browser run, from the same script (no sign-in, nothing to expire mid-run)
+    renew: async () => { const r = await again(); if ("error" in r) { live.lastProblem = { reason: `renewing the local session failed: ${r.error}` }; return; } live.lastProblem = undefined; await fill(r.sessions); },
+  };
+  logger.info("live sign-in", { project: frontend.id, path: "local session", roles: sessions.map((s) => s.role) });
+  return live;
+}
+
+export interface LiveOpts {
+  /** 3.3 (C2): sign in with a local session first (the change isn't about signing in) – no cloud keys, no MFA, no question */
+  localFirst?: boolean;
+  /** 3.3 (C1): the changed screens call a cloud service themselves – the cloud sign-in must work whatever the session */
+  cloudNeeded?: boolean;
+  /** the roles the screenshots need (one local session each), e.g. ["finance_reviewer", "owner"] */
+  roles?: string[];
+}
+
+export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true, opts: LiveOpts = {}): Promise<Live | LiveFailure> {
   const backend = backendOf(frontend);
-  { const blocked = await credentialsReady(frontend, backend, ticketKey, true); if (blocked) return blocked; }   // told once an hour at most (dedupe)
+  const local = !!opts.localFirst && !opts.cloudNeeded;
+  if (!local) { const blocked = await credentialsReady(frontend, backend, ticketKey, true); if (blocked) return blocked; }   // told once an hour at most (dedupe)
+  else {
+    // 3.3 (C2): no cloud sign-in is needed – an expired one is not asked about; only the project's own switches count
+    const mode = frontend.screenshots?.auth ?? "real";
+    if (mode === "skip") return { reason: `live runs are switched off for ${frontend.id} (aiw project set ${frontend.id} --screens-auth real to turn them on)` };
+    if (mode === "stub") return { reason: `${frontend.id} uses a stubbed sign-in (test data)`, noBackend: true };
+  }
   if (!backend) return { reason: "no backend repository is paired with this frontend", noBackend: true };
   let account = demoAccount(frontend);
   let sha = partSha;
@@ -1031,6 +1085,21 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   const be = profileOf(backend);
   const apiPath = fe.frontend.apiPath || be.frontend.apiPath || "/api";
   const api = `${stack.origin}${apiPath}`;
+  // 3.3 (C2): the change isn't about signing in – the plugin's own backend copy issues the sessions itself (its own
+  // temporary database, the backend's own code); the real sign-in only when that is impossible and the cloud keys work
+  if (local) {
+    const L = await import("./localSession.js");
+    if (stack.tempDb) {
+      const got = await L.localSessions(backend, stack, api, opts.roles?.length ? opts.roles : [], lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path));
+      if (!("error" in got)) return localLive(frontend, backend, stack, api, sha, got.sessions, () => L.localSessions(backend, stack, api, got.sessions.map((s) => s.role), lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path)));
+      logger.warn("local session unavailable – trying the real sign-in", { project: frontend.id, error: got.error });
+      const blocked = await credentialsReady(frontend, backend, ticketKey, false);
+      if (blocked) { await stack.stop(); return { reason: `no local session (${got.error}); the real sign-in needs the cloud sign-in, which is not available (${blocked.reason})`, cause: "unknown" }; }
+    } else {
+      const blocked = await credentialsReady(frontend, backend, ticketKey, false);
+      if (blocked) { await stack.stop(); return { reason: `no local session (the backend runs on the .env database, not a temporary one of the plugin's); the real sign-in needs the cloud sign-in (${blocked.reason})`, cause: "unknown" }; }
+    }
+  }
   // a signed-in session: saved → renewed → demo login (+ authenticator code); otherwise ask once and go on without
   const { getSession, createDemoAccount } = await import("./qaSession.js");
   // a FRESH sign-in – never a saved refresh token (20 Nov: two runs reused one, the backend's reuse protection revoked

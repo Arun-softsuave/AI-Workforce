@@ -193,7 +193,12 @@ export function reportHtml(lead: Task, w: any, parts: Task[]): string {
     const ai = (w.changes ?? []).find((c: any) => c.repo === p.project_id) ?? (repos.length === 1 ? (w.changes ?? [])[0] : undefined);
     const files: { file: string; why: string }[] = ai?.files?.length ? ai.files : (p.data.changedFiles ?? []).map((f: string) => ({ file: f, why: "" }));
     const reviews = Object.entries(p.data.reviews ?? {}).map(([k, v]: any) => `${k}: ${v.pass ? "passed" : "issues"}`).join(" · ") || "–";
-    const shots = p.data.screenshots?.taken ? (p.data.screenshots.pages ?? []).map((s: any) => `<figure><div class="shots">${s.desktop ? `<img src="${imgData(s.desktop)}" class="desk">` : ""}${s.mobile ? `<img src="${imgData(s.mobile)}" class="mob">` : ""}</div><figcaption>${esc(s.name)}${s.state ? ` – ${esc(s.state)}` : ""}${s.route ? ` <code>${esc(s.route)}</code>` : ""}${p.data.screenshots.stubbed ? " – test data, not the live app" : ""}</figcaption></figure>`).join("") : "";
+    // 3.3 (C5): only the pictures that prove a criterion (at most 6, desktop unless the change is for small screens) –
+    // each captioned with the criterion it proves; how the app was signed in is said once
+    const ss = p.data.screenshots;
+    const shots = ss?.taken ? (ss.pages ?? []).slice(0, 6).map((s: any) => `<figure><div class="shots">${s.desktop ? `<img src="${imgData(s.desktop)}" class="${s.mobile ? "desk" : "only"}">` : ""}${s.mobile ? `<img src="${imgData(s.mobile)}" class="mob">` : ""}</div><figcaption>${s.criterion ? `<b>${esc(s.criterion)}</b> – ` : ""}${esc(s.state || s.name)}${s.route ? ` <code>${esc(s.route)}</code>` : ""}${ss.stubbed ? " – test data, not the live app" : ""}</figcaption></figure>`).join("")
+      + (ss.signedIn === "local-session" ? `<p class="muted">Signed in with a local session on this computer's copy of the app – the sign-in screen is not part of this change.</p>` : "")
+      + ((ss.problems ?? []).filter((x: string) => /^No picture for /.test(x)).map((x: string) => `<p class="muted">${esc(x)}</p>`).join("")) : "";
     return `<section class="repo"><h3>${esc(p.project_id)}</h3>
 <p>${md(ai?.what ?? p.data.implementation?.summary ?? p.data.plan?.summary ?? "")}</p>
 <table><thead><tr><th>File</th><th>Why</th></tr></thead><tbody>${files.slice(0, 40).map((f) => `<tr><td><code>${esc(f.file)}</code></td><td>${esc(f.why)}</td></tr>`).join("") || `<tr><td colspan="2">–</td></tr>`}</tbody></table>
@@ -232,7 +237,7 @@ table { width: 100%; border-collapse: collapse; font-size: 9.5pt; margin: 6px 0;
 code { font: 9pt Consolas, "Cascadia Mono", monospace; background: #f3f4f7; padding: 0 3px; border-radius: 3px; word-break: break-all; }
 dl.facts { display: grid; grid-template-columns: 90px 1fr; gap: 2px 10px; margin: 8px 0; font-size: 9.5pt; } dl.facts dt { color: #5b6472; } dl.facts dd { margin: 0; }
 section.repo { break-inside: avoid-page; } figure { margin: 8px 0 12px; break-inside: avoid; } figcaption { font-size: 9pt; color: #5b6472; }
-.shots { display: flex; gap: 10px; align-items: flex-start; } .shots img { border: 1px solid #d5dbe6; border-radius: 4px; } .shots .desk { width: 72%; } .shots .mob { width: 22%; }
+.shots { display: flex; gap: 10px; align-items: flex-start; } .shots img { border: 1px solid #d5dbe6; border-radius: 4px; } .shots .desk { width: 72%; } .shots .mob { width: 22%; } .shots .only { max-width: 100%; }
 .diagram { break-inside: avoid; margin: 8px 0; }
 svg text { font-family: "Segoe UI", Arial, sans-serif; } .col { font-size: 11px; font-weight: 700; fill: #18315f; text-anchor: middle; }
 .node { fill: #f6f8fb; stroke: #9aa6b8; stroke-width: 1.2; } .node.changed { fill: #e7f0ff; stroke: #2f6fdf; stroke-width: 2; }

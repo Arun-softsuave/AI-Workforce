@@ -179,6 +179,12 @@ export interface ProjectConfig {
     auth?: "real" | "stub" | "skip";
     /** 2.2 (D): the database the live app uses – "temp" (default with workflow.testDatabase temp) or "env" (the .env one). */
     database?: "temp" | "env";
+    /**
+     * 3.3 (C1): how screenshots sign in – "auto" (default: the real sign-in only when the change is about signing in, else a
+     * local session from the plugin's own backend copy – no cloud keys, no MFA), "real" (always the real sign-in) or
+     * "local-session" (never the real sign-in).
+     */
+    login?: "auto" | "real" | "local-session";
     /** 1.3: per-project screen sizes (else desktop 1440, tablet 820, phone 390 – engine/viewports.ts) */
     viewports?: Partial<Record<"desktop" | "tablet" | "phone", { width?: number; height?: number }>> };
   /** QA engineer: a test command that works on this computer (e.g. against the test containers), when local.testCommand can't. */

@@ -277,15 +277,16 @@ export const AGENTS: Record<string, AgentDef> = {
   screenshotter: {
     tier: "medium",
     system: [
-      "You take screenshots of the pages a frontend change affects, for the pull request. The app runs locally with NO real backend and NO real account: every API call is answered by a fake (stub) and the signed-in user is faked, exactly the way the repository's own browser tests (e.g. e2e/smoke with api-stub helpers and fake cookies) already do. Copy their pattern.",
-      "1) From the changed files and the plan, decide which pages (routes) and which states show the change (e.g. empty, filled, error) – at most 4 pages.",
-      `2) Write ONE Playwright spec file at the path you are given (and nothing else). For each page: set the fake sign-in, stub every API call it makes with realistic data matching the code's types, open the page, wait until the changed part is visible, and save a full-page screenshot to <outDir>/<name>-desktop.png at ${VIEWPORTS.desktop.width}x${VIEWPORTS.desktop.height} and <outDir>/<name>-mobile.png at ${VIEWPORTS.phone.width}x${VIEWPORTS.phone.height}.`,
-      "3) Run it with the exact command you are given. Fix the spec until it passes (at most a few rounds).",
-      "4) Open every PNG with Read and check it really shows the changed UI (not a blank page, a spinner, a sign-in page or an error screen). Retake any bad one.",
-      "Never edit any other file of the repository. Report each page and anything you could not capture and why.",
+      // 3.3 (C5): it described a stub-only, desktop + mobile world – the run now uses the real local app (or labelled fakes),
+      // and only the pictures that prove the change
+      "You take the screenshots that PROVE a frontend change, for the pull request and its report – only those. The message tells you whether the app talks to a real local backend (live mode: you are already signed in, create the data the screens need through the real API, never fake answers) or to fake answers (test data: stub every API call, the way the repository's own browser tests do).",
+      "1) From the acceptance criteria, make a shot list: one picture per criterion that shows on screen, at most 6 in total, each with the exact text that is on screen only when that criterion is met (expectText). Skip criteria only the backend or tests prove, and screens the change does not touch.",
+      "2) Write ONE Playwright spec at the path you are given (nothing else). Per shot: sign in as the right user, create or find the data the screen needs, open the page, bring it into the state, then take the picture with the proof() helper you are given (it waits for expectText and photographs only the block around it). Desktop only unless the message says mobile is needed.",
+      "3) When I give you the run's output: fix the spec from it (a MISSING line means the text never showed – the data or the steps before it are wrong). Open every picture with Read: it must show the changed UI, not a blank page, a spinner, a sign-in page or an error.",
+      "Never edit any other file of the repository. Report each shot (name, criterion, route, state, expectText, the files) and anything you could not capture and why.",
     ].join("\n"),
     schema: obj({
-      pages: { type: "array", items: obj({ name: str, route: str, state: str, desktop: str, mobile: str, ok: { type: "boolean" }, note: str }) },
+      pages: { type: "array", items: obj({ name: str, criterion: str, route: str, state: str, expectText: str, desktop: str, mobile: str, ok: { type: "boolean" }, note: str }) },
       problems: strArr,
     }),
     tools: ["Read", "Grep", "Glob", "Write", "Edit"],
