@@ -6,9 +6,39 @@ import { effective, chainOf, scopeLabel } from "../policy/directives.js";
 /** Budget Guard: token limits per task (by size) and per project per day. */
 export interface BudgetCheck { ok: boolean; warn: boolean; reason?: string; used: number; limit: number }
 
+/**
+ * 3.3 (E3): budgets for the 3.2 counting. Since 3.2 a ticket's tokens include every helper of the lead (read from the
+ * session files), not only the lead's own turns – KAN-127's rerun was at 10.5M billable when the old L budget (1.5M) said
+ * "80 % used". Budgets equal to the OLD defaults were never chosen by anyone (they were written into projects.yaml at
+ * set-up), so they mean "the default" and get the new one; a budget someone set stays as it is.
+ */
+export const OLD_DEFAULT_PER_TASK: Record<Size, number> = { S: 150_000, M: 600_000, L: 1_500_000 };
+export const OLD_DEFAULT_DAILY = 4_000_000;
+export const DEFAULT_PER_TASK: Record<Size, number> = { S: 2_000_000, M: 6_000_000, L: 15_000_000 };
+export const DEFAULT_DAILY = 40_000_000;
+const isOldDefault = (p: Partial<Record<Size, number>> | undefined) => !!p && (["S", "M", "L"] as Size[]).every((k) => p[k] === OLD_DEFAULT_PER_TASK[k]);
+
 export function taskBudget(project: ProjectConfig, size: string | null): number {
   const s = (size ?? "M") as Size;
-  return project.budget.perTaskTokens[s] ?? project.budget.perTaskTokens.M;
+  const per = isOldDefault(project.budget.perTaskTokens) ? DEFAULT_PER_TASK : project.budget.perTaskTokens;
+  return per[s] ?? per.M;
+}
+
+export function dailyBudget(project: ProjectConfig): number {
+  return project.budget.dailyTokens === OLD_DEFAULT_DAILY ? DEFAULT_DAILY : project.budget.dailyTokens;
+}
+
+/**
+ * 3.3 (E3): the budget note from the real numbers – never "80 %" when the numbers say otherwise (KAN-127: "80 % used –
+ * 10,491,158 of 1,500,000").
+ */
+export function budgetNote(ref: string, used: number, limit: number, stops = loadSettings().workflow.stopForBudget): { title: string; body: string } {
+  const pct = limit > 0 ? Math.floor((used / limit) * 100) : 0;
+  if (used >= limit) return {
+    title: `💰 ${ref}: over its token budget`,
+    body: `${fmtTokens(used)} of ${fmtTokens(limit)} tokens (${pct}%). ${stops ? "Paused – say resume to allow more." : "I keep going (budget stops are off)."}`,
+  };
+  return { title: `💰 ${ref}: ${pct}% of its token budget used`, body: `${fmtTokens(used)} of ${fmtTokens(limit)} tokens. ${stops ? "At 100% I pause and ask you." : "I keep going."}` };
 }
 
 /**
@@ -45,7 +75,7 @@ export function checkBudget(project: ProjectConfig, task: Task): BudgetCheck {
   // E12: without budget stops (the default) the work never stops – but you are still told once at 80 %
   if (!loadSettings().workflow.stopForBudget) return { ok: true, warn: used >= 0.8 * limit && !task.data.budgetWarned, used, limit };
   const day = tokensToday(project.id);
-  if (day >= project.budget.dailyTokens) return { ok: false, warn: false, used: day, limit: project.budget.dailyTokens, reason: `daily token budget for ${project.id} reached` };
+  if (day >= dailyBudget(project)) return { ok: false, warn: false, used: day, limit: dailyBudget(project), reason: `daily token budget for ${project.id} reached` };
   if (used >= limit) return { ok: false, warn: false, used, limit, reason: "task token budget exhausted" };
   const warn = used >= 0.8 * limit && !task.data.budgetWarned;
   return { ok: true, warn, used, limit };
@@ -159,7 +189,7 @@ export function budgetLines(project: ProjectConfig, task: Pick<Task, "id" | "siz
   }
   const day = tokensToday(project.id);
   const dayLabel = `${project.id} today`;
-  out.push({ scope: "day", id: project.id, label: dayLabel, used: day, limit: project.budget.dailyTokens, state: budgetState(day, project.budget.dailyTokens), text: budgetText(dayLabel, day, project.budget.dailyTokens, stops) });
+  out.push({ scope: "day", id: project.id, label: dayLabel, used: day, limit: dailyBudget(project), state: budgetState(day, dailyBudget(project)), text: budgetText(dayLabel, day, dailyBudget(project), stops) });
   return out;
 }
 

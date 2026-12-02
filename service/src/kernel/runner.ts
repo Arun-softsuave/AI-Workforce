@@ -661,7 +661,7 @@ function budgetWarnings(itemId: string): void {
       if (!c.warnings.length) return;
       markBudgetWarned(item.id, c.warnings);
       await notify({ kind: "info", taskId: item.id, taskRef: item.source_ref ?? undefined, dedupeKey: `budget:${c.warnings.map((w) => w.id + w.scope).join(",")}`,
-        title: `${item.source_ref ?? item.id}: budget at 80%`, body: c.warnings.map((w) => w.text).join("\n") });
+        title: `${item.source_ref ?? item.id}: token budget warning`, body: c.warnings.map((w) => w.text).join("\n") });
     } catch (e: any) { logger.warn("budget warning failed", { error: e.message }); }
   })();
 }

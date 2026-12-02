@@ -13,7 +13,7 @@ import { getRecipe } from "../kernel/recipes.js";
 import { isPaused, buildsTogether } from "../engine/engine.js";
 import { latestApproval } from "../approvals/approvals.js";
 import { AGENTS } from "../agents/catalog.js";
-import { taskNow, etaText, workspaceOnly, workspaceLead, usageView } from "./ops.js";
+import { taskNow, etaText, workspaceOnly, workspaceLead, usageView, liveUsage } from "./ops.js";
 import { listTimers } from "../core/timers.js";
 import { listActivity, progressFrom, type ActivityRow } from "../live/activity.js";
 import { snapshot } from "../live/bus.js";
@@ -508,7 +508,7 @@ export function itemTimeline(id: string) {
     branch: t.branch, error: t.error ?? undefined, kind: t.kind,
     timeline: entries, actions, deps: dependencyView(t.id),
     // 3.2 (Step 0): tokens the lead and each helper really read, with calls and peak context
-    usage: usageView(t.data.lead?.usage),
+    usage: usageView(liveUsage(t) ?? t.data.lead?.usage),
     conflict: t.data.conflict?.state ? { state: t.data.conflict.state, files: t.data.conflict.files ?? [], why: t.data.conflict.why, base: t.data.conflict.base, at: t.data.conflict.at } : undefined,
   };
 }

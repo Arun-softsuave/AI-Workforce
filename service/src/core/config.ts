@@ -206,9 +206,10 @@ export const DEFAULT_SETTINGS: Settings = {
   operator: { enabled: true },
 };
 
+// 3.3 (E3): scaled to the 3.2 counting (every helper of the lead, billable: cache reads at 0.1) – see engine/budget.ts
 export const DEFAULT_BUDGET: ProjectConfig["budget"] = {
-  perTaskTokens: { S: 150_000, M: 600_000, L: 1_500_000 },
-  dailyTokens: 4_000_000,
+  perTaskTokens: { S: 2_000_000, M: 6_000_000, L: 15_000_000 },
+  dailyTokens: 40_000_000,
 };
 
 function deepMerge<T>(base: T, over: any): T {

@@ -237,6 +237,11 @@ export class ClaudeSdkRunner implements Runner {
  */
 export function agentEnv(provider: string): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
+  // 3.3 (A1): never the connectors of the user's claude.ai ACCOUNT (Adobe, Notion, Figma…). The plugin's agents use only
+  // the plugin's own MCP servers. Without this, Claude Code added ~290 account tools to every session – in full, ~360k
+  // tokens, to agents without tool search – re-read on every call (KAN-127, 2 Dec: 28.8M of 42.4M in the step agents;
+  // none was ever called). Verified live: with the switch the transcript has no claude.ai tool at all.
+  env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
   if (provider === "claude-login") {
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
@@ -266,6 +271,7 @@ export interface ChatReply { ok: boolean; text: string; sessionId?: string; toke
  */
 export async function runChatTurn(t: ChatTurn): Promise<ChatReply> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
+  const { spawnAgentProcess } = await import("./spawn.js");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5 * 60_000);
   try {
@@ -287,6 +293,8 @@ export async function runChatTurn(t: ChatTurn): Promise<ChatReply> {
         settingSources: [],
         abortController: ctrl,
         env: agentEnv(loadSettings().models.provider),
+        // 3.3: like every other agent – stopping it ends its whole process tree
+        spawnClaudeCodeProcess: spawnAgentProcess,
       } as any,
     });
     let result: any, sessionId: string | undefined;

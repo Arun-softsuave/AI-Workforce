@@ -849,7 +849,7 @@ export async function readSignInFailure(why: string, evidence?: string): Promise
 
 export async function askForLogin(frontend: ProjectConfig, why: string, waiting?: string, signIn?: { cause?: SignInCause; evidence?: string }): Promise<LoginDecision> {
   const backend = backendOf(frontend);
-  const { classifySignIn, checkCloudKeys, CAUSE_TEXT } = await import("./cloudKeys.js");
+  const { classifySignIn, checkCloudKeys, CAUSE_TEXT, retryAfterFor } = await import("./cloudKeys.js");
   const c = signIn?.cause ? { cause: signIn.cause, evidence: signIn.evidence } : classifySignIn({ text: why });
   let check: KeyCheck | undefined;
   if (backend) { try { check = await checkCloudKeys(backend); } catch (e: any) { logger.warn("cloud key check failed", { backend: backend.id, error: e.message }); } }
@@ -863,14 +863,19 @@ export async function askForLogin(frontend: ProjectConfig, why: string, waiting?
     if (recently(`qa.login.noted:${frontend.id}`, 3_600_000)) return decision;
     // 3.0: no known pattern matched – Claude reads the failure and says the cause in plain words (keys are still asked
     // for only when the identity check proves them bad, above)
+    const willRetry = !!retryAfterFor(c.cause, 0);
     let plain = "";
     if (c.cause === "unknown") plain = await readSignInFailure(why, c.evidence).catch(() => "");
     await notify({ kind: "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login-note:${frontend.id}:${Date.now()}`,
-      title: `ℹ️ ${waiting ?? frontend.id}: the live sign-in failed – not a key problem, nothing needed from you`,
+      // 3.3 (E2): "tries again by itself" only when a retry really is scheduled for this cause (throttling, a service that
+      // did not answer) – KAN-127 was told so for a sign-up that would fail the same way every time
+      title: `ℹ️ ${waiting ?? frontend.id}: the live sign-in failed – not a key problem${willRetry ? ", nothing needed from you" : ""}`,
       body: [
         `Cause: ${plain || CAUSE_TEXT[c.cause]}.${c.evidence ? ` Evidence: \`${c.evidence}\`` : ""}`,
         check ? `Cloud keys: ${check.state} (${check.evidence}).` : "",
-        waiting ? `${waiting} waits for its screenshots and tries again by itself.` : "The work goes on; those checks are marked not tested in the live local app.",
+        !waiting ? "The work goes on; those checks are marked not tested in the live local app."
+          : willRetry ? `${waiting} waits for its screenshots and tries again by itself.`
+          : `${waiting} waits for its screenshots. Trying again would fail the same way – say "use test data for the screenshots of ${waiting}" (labelled pictures) or "skip screenshots ${waiting}"${c.cause === "signup_outdated" ? "" : ", or fix the cause and say \"resume " + waiting + "\""}.`,
       ].filter(Boolean).join("\n") }).catch(() => {});
     return decision;
   }
@@ -882,11 +887,14 @@ export async function askForLogin(frontend: ProjectConfig, why: string, waiting?
     if (profile) {
       decision.sso = profile;
       if (recently(`qa.login.sso:${frontend.id}`, waiting ? 3_600_000 : 7 * 86_400_000)) return decision;
+      // 3.3 (F1): the sign-in link and code come with the message – no terminal needed
+      const { startSsoDeviceLogin, deviceLoginText } = await import("./ssoLogin.js");
+      const link = await startSsoDeviceLogin(profile).catch(() => undefined);
       await notify({ kind: waiting ? "needs_info" : "info", taskRef: waiting ?? frontend.id, dedupeKey: `qa-login-sso:${frontend.id}:${Date.now()}`,
         title: waiting ? `🔑 ${waiting}: the AWS sign-in (SSO) has expired – the screenshots wait for it` : `🔑 The AWS sign-in (SSO) for ${frontend.id} has expired`,
         body: [
           `To run the real app on this computer, ${backend?.id ?? "the backend"} takes its AWS keys from the SSO profile **${profile}**, and that sign-in has expired.`,
-          `- Run: \`aws sso login --profile ${profile}\` – I notice it within a few minutes and continue by myself (no "resume" needed).`,
+          link ? deviceLoginText(profile, link, waiting) : `- Run: \`aws sso login --profile ${profile}\` – I notice it within a few minutes and continue by myself (no "resume" needed).`,
           `- Or reply with fresh keys (\`SET AWS_ACCESS_KEY_ID=…\` lines), or say "use test data for the screenshots${waiting ? ` of ${waiting}` : ""}" to take them on fake API answers (labelled as test data).`,
         ].join("\n") }).catch(() => {});
       return decision;
@@ -965,7 +973,7 @@ export async function signInByCause<T extends object>(f: () => Promise<T | { rea
 
 /** A sign-in failure in words: what failed, the cause and the backend's own line. */
 export function signInReason(f: LiveFailure): string {
-  const words: Record<string, string> = { throttled: "throttled by the sign-in service", keys_expired: "the cloud keys have expired", keys_invalid: "the cloud keys are missing or not valid", totp_reused: "an authenticator code was used twice", account: "the test account was refused", service_down: "the sign-in service did not answer", unknown: "cause unclear" };
+  const words: Record<string, string> = { signup_outdated: "the app refused the test account's sign-up as invalid", throttled: "throttled by the sign-in service", keys_expired: "the cloud keys have expired", keys_invalid: "the cloud keys are missing or not valid", totp_reused: "an authenticator code was used twice", account: "the test account was refused", service_down: "the sign-in service did not answer", unknown: "cause unclear" };
   return `${f.reason}${f.cause ? ` – cause: ${words[f.cause]}` : ""}${f.evidence ? ` (evidence: "${f.evidence}")` : ""}`;
 }
 
@@ -991,8 +999,11 @@ export async function credentialsReady(frontend: ProjectConfig, backend: Project
     try {
       const { notify } = await import("../notify/router.js");
       const hour = new Date().toISOString().slice(0, 13);
+      // 3.3 (F1): the sign-in link and code in the message (the CLI waits for the approval in the background)
+      const { startSsoDeviceLogin, deviceLoginText } = await import("./ssoLogin.js");
+      const link = await startSsoDeviceLogin(profile).catch(() => undefined);
       await notify({ kind: "info", taskRef: ticketKey, title: `🔑 Cloud sign-in expired${ticketKey ? ` – ${ticketKey}` : ""}`,
-        body: `The live app needs AWS keys from the SSO profile **${profile}**, and its sign-in has expired.\n\n- Run: \`aws sso login --profile ${profile}\`\n- I notice the new sign-in within a few minutes and continue by myself – or say "use test data for the screenshots${ticketKey ? ` of ${ticketKey}` : ""}", or "skip screenshots${ticketKey ? ` ${ticketKey}` : ""}".`,
+        body: `The live app needs AWS keys from the SSO profile **${profile}**, and its sign-in has expired.\n\n${link ? deviceLoginText(profile, link, ticketKey) : `- Run: \`aws sso login --profile ${profile}\`\n- I notice the new sign-in within a few minutes and continue by myself.`}\n\nOr say "use test data for the screenshots${ticketKey ? ` of ${ticketKey}` : ""}", or "skip screenshots${ticketKey ? ` ${ticketKey}` : ""}".`,
         dedupeKey: `sso-expired:${profile}:${hour}` } as any);
     } catch { /* the reason is still returned */ }
   }

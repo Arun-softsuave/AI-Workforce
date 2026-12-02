@@ -547,7 +547,25 @@ export interface CompactProfile {
   /** Extra environment for the test command (e.g. a temporary database). */
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** 3.3 (D1): the ticket the tools run for – test files that already timed out in it are not run again */
+  taskId?: string;
 }
+
+/** 3.3 (D1): test files that timed out earlier in this ticket (kept on the task, so every helper sees them). */
+async function timedOutFiles(taskId?: string): Promise<string[]> {
+  if (!taskId) return [];
+  try { const { getTask } = await import("../../engine/tasks.js"); return (getTask(taskId)?.data?.testTimeouts ?? []) as string[]; } catch { return []; }
+}
+async function rememberTimeout(taskId: string | undefined, files: string[]): Promise<void> {
+  if (!taskId || !files.length) return;
+  try {
+    const { getTask, mergeData } = await import("../../engine/tasks.js");
+    const had = (getTask(taskId)?.data?.testTimeouts ?? []) as string[];
+    mergeData(taskId, { testTimeouts: [...new Set([...had, ...files])] });
+  } catch { /* a convenience */ }
+}
+/** A test file (a pytest node id counts as its file). */
+const testFileOf = (f: string) => f.split("::")[0];
 
 const SAFE_FILE = /^(?!.*\.\.)[\w@+.\-/\\:]+$/;
 /** Relative paths (pytest node ids like tests/a.py::test_x allowed); no options, no absolute paths, no "..", no shell characters. */
@@ -643,6 +661,13 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       const cmd = await fillPython(profile.testCommand, cwd);
       if (!cmd) return { text: "The tests cannot run here: no working Python was found for this project.", isError: true };
       const mode = profile.testFiles ?? "append";
+      // 3.3 (D1): a file that already ran out of time in this ticket is not run again (KAN-127: 3 × 15 min on one file).
+      // The final check runs the whole suite – it runs that file there.
+      const slow = new Set(await timedOutFiles(profile.taskId));
+      const skipped = files.filter((f) => slow.has(testFileOf(f)));
+      if (skipped.length) files.splice(0, files.length, ...files.filter((f) => !slow.has(testFileOf(f))));
+      const slowNote = skipped.length ? `\n(not run again – timed out earlier in this ticket; the final check runs the whole suite, including: ${[...new Set(skipped.map(testFileOf))].join(", ")})` : "";
+      if (skipped.length && !files.length) return { text: `Not run: ${slowNote.trim().replace(/^\(|\)$/g, "")}. Check your change by reading it, or run the tests of the other files you changed.`, isError: false };
       const targeted = files.length > 0 && mode !== "none";
       const cov = targeted ? targetedCoverageOff(cmd, cwd, mode) : { cmd, flags: [] as string[] };
       const full = !targeted ? cmd : `${cov.cmd} ${mode === "after-dashdash" ? "-- " : ""}${[...cov.flags, ...files].join(" ")}`;
@@ -651,7 +676,14 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       // 2.5 (B3): a whole-suite pass on a clean tree is remembered – the final check does not run the same suite again on
       // the same code (anything that changes the tree – a rebase onto a moved base, a fix – runs it again)
       if (!targeted && r.ok && !r.timedOut) await rememberWholeSuite(cwd, [cmd, profile.testCommand]);
-      return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note, isError: false };
+      // 3.3 (D1): ONE test file that ran out of time on its own is not run again in this ticket (a batch that timed out
+      // doesn't say which file was slow – the helper is told to run the files separately instead)
+      const ran = [...new Set(files.map(testFileOf))];
+      if (targeted && r.timedOut && ran.length === 1) await rememberTimeout(profile.taskId, ran);
+      const timeoutNote = !(targeted && r.timedOut) ? "" : ran.length === 1
+        ? `\n(${ran[0]} will not be run again in this ticket – the final check's whole suite runs it)`
+        : "\n(the batch ran out of time: run the files in smaller groups to find the slow one – a file that times out on its own is left to the final check)";
+      return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note + slowNote + timeoutNote, isError: false };
     }
     if (name === "run_lint") {
       const checks = profile.lintCommands ?? [];

@@ -14,6 +14,7 @@ import { normaliseQuestions, questionTexts } from "../core/questions.js";
 import { costView, renderCostView } from "../bench/costView.js";
 import { listOverrides, renderOverrides } from "../bench/overrides.js";
 import { scopeLineFor } from "../engine/steps/scope.js";
+import { sessionUsage } from "../agents/sessionUsage.js";
 
 /** Read-side operations shared by the CLI, the MCP server, the hooks and the local API. */
 export function statusSnapshot() {
@@ -195,9 +196,28 @@ export function taskDetail(ref: string) {
     approval: a ? { id: a.id, action: a.action, state: a.state, head: a.head_sha?.slice(0, 7), expires: a.expires_at, approver: a.approver, channel: a.channel } : undefined,
     steps: stepsFor(t.id).map((s) => ({ name: s.name, status: s.status, agent: s.agent, model: s.model, tokens: s.tokens_in + s.tokens_out, error: s.error, note: safeJson<any>(s.output, {})?.note })),
     // 3.2 (Step 0): what the lead and each helper really read (from the transcripts) – calls and peak context per agent
-    usage: usageView(t.data.lead?.usage),
+    usage: usageView(liveUsage(t) ?? t.data.lead?.usage),
     report,
   };
+}
+
+/**
+ * 3.3 (F2): a RUNNING lead's usage so far, read from its session files (the lead and every helper), cached for a minute.
+ * Undefined when the item isn't running or its session isn't known yet – the saved usage is shown then.
+ */
+const liveCache = new Map<string, { at: number; u: any }>();
+export function liveUsage(t: Pick<Task, "id" | "state" | "data">): any | undefined {
+  const live = t.data?.leadLive;
+  if (!live?.sessionId || !["RUNNING", "WAITING_PARTS", "QUEUED"].includes(t.state)) return undefined;
+  const hit = liveCache.get(t.id);
+  if (hit && Date.now() - hit.at < 60_000) return hit.u;
+  try {
+    const s = sessionUsage(live.sessionId, live.cwd);
+    const u = { tokensIn: s.tokensIn, calls: s.calls, peakContext: s.peakContext, live: true,
+      agents: s.agents.map((a: any) => ({ name: a.agent, model: a.model, tokensIn: a.freshIn + a.cacheRead + a.cacheWrite, calls: a.calls, peakContext: a.peakContext })) };
+    liveCache.set(t.id, { at: Date.now(), u });
+    return u;
+  } catch { return undefined; }
 }
 
 /** The lead's transcript usage as lines: the total, then the biggest agents first. */
@@ -206,7 +226,7 @@ export function usageView(u: any): { total: string; agents: string[] } | undefin
   const m = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
   const agents = [...(u.agents ?? [])].sort((a: any, b: any) => b.tokensIn - a.tokensIn).slice(0, 12)
     .map((a: any) => `${a.name}${a.model ? ` (${String(a.model).replace(/^claude-/, "")})` : ""}: ${m(a.tokensIn)} read, ${a.calls} calls, peak context ${m(a.peakContext)}`);
-  return { total: `${m(u.tokensIn)} read in ${u.calls} calls (peak context ${m(u.peakContext)})`, agents };
+  return { total: `${m(u.tokensIn)} read in ${u.calls} calls (peak context ${m(u.peakContext)})${u.live ? " – this session so far, live" : ""}`, agents };
 }
 
 export function tasksList(states?: string[], limit = 50) {

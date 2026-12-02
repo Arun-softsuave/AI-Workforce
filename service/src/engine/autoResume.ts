@@ -60,6 +60,13 @@ export function ssoSignedInAgain(t: Pick<Task, "data">, now = Date.now()): strin
   }
   return c.ok ? `the AWS sign-in (${profile}) works again` : undefined;
 }
+/** 3.3: does the profile's SSO sign-in work right now (checked now, not from the cache)? */
+export function ssoSignedInNow(profile: string): boolean {
+  let ok = false;
+  try { ok = ssoProbe(profile); } catch { ok = false; }
+  ssoChecked.set(profile, { at: Date.now(), ok });
+  return ok;
+}
 /** Tests: forget the cached SSO checks. */
 export function _resetSsoChecks(): void { ssoChecked.clear(); }
 

@@ -212,7 +212,7 @@ async function hasFigmaFrames(lead: Task): Promise<boolean> {
  * design-checker only when the ticket has Figma frames. Every helper carries the authorship rule word for word.
  */
 export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean,
-  opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number } = {}): Record<string, any> {
+  opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number; /** 3.3 (B1): each repository's rules card */ rulesCards?: { repo: string; card: string }[] } = {}): Record<string, any> {
   const readOnly = ["Read", "Grep", "Glob", "Skill"];
   const agents: Record<string, any> = {};
   // 3.2 (Step 4): routine building on sonnet for S/M tickets (one or more repositories – the user's choice, 1 Dec); L keeps
@@ -225,13 +225,28 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     const tools = a.tools && opts.eff?.readGuard ? [...a.tools, ...HELPER_READ_TOOLS] : a.tools;
     const builder = name === "backend-dev" || name === "frontend-dev";
     const model = builder && cheapBuilders ? "sonnet" : a.model;
-    agents[name] = { description: a.description, prompt: `${a.prompt}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
+    agents[name] = { description: a.description, prompt: `${a.prompt}${builder ? builderCheatSheet(opts.rulesCards) : ""}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
     }
   }
   return agents;
+}
+
+/**
+ * 3.3 (B1): the builders get each repository's rules card (brain/rulesCard.ts – the team's instruction files condensed to
+ * ~1,500 tokens) in their own prompt, so they don't start by reading CLAUDE.md and the skill files: KAN-127's first
+ * backend helper filled its 200k cap in 6 minutes, mostly with those files. Added at run time (outside the prompt-size test).
+ */
+export function builderCheatSheet(cards?: { repo: string; card: string }[]): string {
+  const have = (cards ?? []).filter((c) => c.card?.trim());
+  if (!have.length) return "";
+  return [
+    "\n\n## The repositories' rules (cheat sheet – read this instead of the instruction and skill files it condenses; open one of them only for a detail it leaves out)",
+    ...have.map((c) => `### ${c.repo}\n${c.card.trim().slice(0, 7000)}`),
+    "Read related files in ONE call (several Read calls in one message), and make all edits to one file before moving on – every extra call re-reads your whole conversation.",
+  ].join("\n");
 }
 
 /** 3.2 (Step 2): the graph and section tools helpers read code and documents with (lookup + lead tools servers). */
@@ -722,7 +737,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     if (!pr || !p.worktree) continue;
     const key = `${C.COMPACT_SERVER}_${i + 1}`;
     try {
-      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha } as any;
+      // 3.3 (D1): the part's id – a test file that timed out on its own is not run again for this repository
+      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha, taskId: p.id } as any;
       mcpServers[key] = await C.createCompactToolsServer(p.worktree, profile);
       allowed.push(...C.compactToolNames().map((n) => n.replace(`mcp__${C.COMPACT_SERVER}__`, `mcp__${key}__`)));
     } catch (e: any) { logger.warn("lead: compact tools unavailable", { repo: p.project_id, error: e.message }); }
@@ -745,7 +761,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
-  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length });
+  const { readRulesCard } = await import("../../brain/rulesCard.js");
+  const rulesCards = parts.map((p) => ({ repo: p.project_id, card: readRulesCard(p.project_id) ?? "" }));
+  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards });
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
   // Skill: the lead-kit checklists load only when used (without it in the list, dontAsk mode refuses them)
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];
@@ -797,9 +815,13 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         } as any,
       });
       let tokens = 0;
+      let liveSaved = false;
       for await (const m of q as AsyncIterable<any>) {
         watch.alive();
         if (m?.session_id) sessionId = m.session_id;
+        // 3.3 (F2): the running session is known at once, so the dashboard can show what it and its helpers read so far
+        // (the totals were only saved when the run ended – the drawer showed 3.5M while ~43M had been read)
+        if (sessionId && !liveSaved && mode !== "chat") { liveSaved = true; try { mergeData(lead.id, { leadLive: { sessionId, cwd: dirs[0], at: new Date().toISOString() } }); } catch { /* display only */ } }
         if (m?.type === "assistant") {
           // L2 / L18: every token of this run (fresh, cached and written input + output), shown live – not only when the turn ends
           const u = m.message?.usage ?? {};

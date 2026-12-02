@@ -17,7 +17,7 @@ import { backendEnv } from "./localStack.js";
  * Keys are asked for only when one of these proves they are expired or invalid. No secret value is ever logged or quoted.
  */
 
-export type SignInCause = "throttled" | "keys_expired" | "keys_invalid" | "totp_reused" | "account" | "service_down" | "unknown";
+export type SignInCause = "throttled" | "keys_expired" | "keys_invalid" | "totp_reused" | "account" | "service_down" | "signup_outdated" | "unknown";
 export interface SignInClass { cause: SignInCause; evidence?: string }
 export interface SignInInput { status?: number; code?: string; text?: string; backendLog?: string; /** the authenticator code was refused right after a code of the same secret was accepted */ sameWindowAsLastCode?: boolean }
 
@@ -29,6 +29,7 @@ export const CAUSE_TEXT: Record<SignInCause, string> = {
   totp_reused: "an authenticator code was used twice in one 30-second window",
   account: "the test account was refused (wrong or unknown account)",
   service_down: "the backend's sign-in service did not answer",
+  signup_outdated: "the app refused the plugin's test-account sign-up as invalid (the app's sign-up form changed – a plugin problem, not yours)",
   unknown: "the reason is not clear from the backend's answer or log",
 };
 

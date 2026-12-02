@@ -48,6 +48,28 @@ export function ssoProfileOf(env: Record<string, string>): string | undefined {
   return p && isSsoProfile(p) ? p : undefined;
 }
 
+/** 3.3 (C3): keys handed to a backend must live at least this long (a screenshot run with its retries fits in it). */
+export const MIN_LEFT_MS = 45 * 60_000;
+
+/**
+ * Drop the AWS CLI's cached role keys with this key id (~/.aws/cli/cache/*.json – the CLI makes them again from the SSO
+ * sign-in on the next export). Only that one file; nothing else is touched. True when one was dropped.
+ */
+export function dropCachedRoleKeys(cacheDir: string, accessKeyId: string | undefined): boolean {
+  if (!accessKeyId) return false;
+  try {
+    for (const f of fs.readdirSync(cacheDir)) {
+      if (!f.endsWith(".json")) continue;
+      const p = path.join(cacheDir, f);
+      try {
+        const j = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (j?.Credentials?.AccessKeyId === accessKeyId) { fs.unlinkSync(p); return true; }
+      } catch { /* not a credentials file */ }
+    }
+  } catch { /* no cache folder */ }
+  return false;
+}
+
 /** What went wrong with the SSO keys last time (for the Teams message), if anything. */
 export function ssoProblem(): { profile: string; reason: string } | undefined {
   return problem && Date.now() - problem.at < 30 * 60_000 ? problem : undefined;
@@ -57,12 +79,17 @@ export function ssoProblem(): { profile: string; reason: string } | undefined {
  * The profile's temporary keys (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN), or undefined when the
  * CLI is missing or the SSO sign-in has expired (then ssoProblem() explains it). Cached for 5 minutes.
  */
-export function ssoKeys(profile: string, run: (cli: string, args: string[]) => string = (cli, args) => execFileSync(cli, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, windowsHide: true })): Record<string, string> | undefined {
-  if (cache && cache.profile === profile && Date.now() - cache.at < CACHE_MS && (!cache.expires || Date.parse(cache.expires) - Date.now() > 10 * 60_000)) return cache.keys;
+export function ssoKeys(profile: string, run: (cli: string, args: string[]) => string = (cli, args) => execFileSync(cli, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, windowsHide: true }), cacheDir = path.join(os.homedir(), ".aws", "cli", "cache")): Record<string, string> | undefined {
+  if (cache && cache.profile === profile && Date.now() - cache.at < CACHE_MS && (!cache.expires || Date.parse(cache.expires) - Date.now() > MIN_LEFT_MS)) return cache.keys;
   const cli = awsCli();
   if (!cli) { problem = { profile, reason: "the AWS CLI is not installed (winget install -e --id Amazon.AWSCLI)", at: Date.now() }; return undefined; }
   try {
-    const c = JSON.parse(run(cli, ["configure", "export-credentials", "--profile", profile, "--format", "process"]));
+    const exportKeys = () => JSON.parse(run(cli, ["configure", "export-credentials", "--profile", profile, "--format", "process"]));
+    let c = exportKeys();
+    // 3.3 (C3): the CLI hands out its CACHED role keys even with minutes left – KAN-127's backend got keys with ~20 min of
+    // life and its sign-in died mid-capture. With less than MIN_LEFT_MS left, that one cached entry (matched by its key id)
+    // is dropped and the keys are exported again: new role keys from the SSO sign-in, which lives for hours.
+    if (c?.Expiration && Date.parse(c.Expiration) - Date.now() < MIN_LEFT_MS && dropCachedRoleKeys(cacheDir, c.AccessKeyId)) c = exportKeys();
     if (!c.AccessKeyId || !c.SecretAccessKey) throw new Error("no keys in the answer");
     const keys: Record<string, string> = { AWS_ACCESS_KEY_ID: c.AccessKeyId, AWS_SECRET_ACCESS_KEY: c.SecretAccessKey };
     if (c.SessionToken) keys.AWS_SESSION_TOKEN = c.SessionToken;

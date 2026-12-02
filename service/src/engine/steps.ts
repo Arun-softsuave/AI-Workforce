@@ -30,7 +30,7 @@ import { recordAutoDecision } from "../policy/autoMode.js";
 import { prEvidenceBlockers } from "../policy/evidenceGate.js";
 import { notify, markInboxRead } from "../notify/router.js";
 import { reportDigest } from "./personCheck.js";
-import { checkBudget } from "./budget.js";
+import { checkBudget, budgetNote } from "./budget.js";
 import { mergeData, getTask, jiraKey, partsOf, createTask, transition, updateTask, addStepUsage, type Task } from "./tasks.js";
 import { groupMembers, describeMembers, heuristicTargets } from "./routing.js";
 import { getPlaybook, stepIndex } from "./playbooks.js";
@@ -125,8 +125,9 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
     // E12: at 80 % you are WARNED once and the work goes on; only the full budget stops it (when you chose budget stops)
     if (b.warn) {
       ctx.save({ budgetWarned: true });
+      // 3.3 (E3): the note says what the numbers say
       notify({ kind: "info", taskId: ctx.task.id, taskRef: ctx.task.source_ref ?? undefined, dedupeKey: `budget80:${ctx.task.id}:${ctx.task.data.budgetExtensions ?? 1}`,
-        title: `💰 ${ctx.task.source_ref ?? ctx.task.id}: 80% of its token budget used`, body: `${b.used.toLocaleString()} of ${b.limit.toLocaleString()} tokens. I keep going; at 100% I pause and ask you.` }).catch(() => {});
+        ...budgetNote(ctx.task.source_ref ?? ctx.task.id, b.used, b.limit) }).catch(() => {});
     }
     const base = name.split(":")[0];
     const def = AGENTS[base];
@@ -2405,7 +2406,7 @@ export const STEPS: Record<string, StepFn> = {
       const safeOnly = !agentDb.ok;
       const compactProfile: CompactProfile = {
         testCommand: safeOnly ? undefined : testCmd, testFiles: profileOf(ctx.project).testFiles,
-        lintCommands: ctx.project.conventions?.checks ?? [], base: ctx.task.data.baseSha, env: agentDb.env,
+        lintCommands: ctx.project.conventions?.checks ?? [], base: ctx.task.data.baseSha, env: agentDb.env, taskId: ctx.task.id,
       };
       const unavailable = ctx.task.data.testsUnavailable;
       const prompt = [
@@ -2707,6 +2708,21 @@ export const STEPS: Record<string, StepFn> = {
     // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
     const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
     for (const h of handVerified) warnings.push(`CI check "${h.job}" was not imitated locally – ${h.why} (run by hand by ${h.by}, ${h.at.slice(0, 16).replace("T", " ")}); GitHub's CI runs it on the PR.`);
+    // 3.3 (D3): the latest base brought a migration with the same parent as this work's – two heads, `upgrade head` fails.
+    // Re-chained here (our migration builds on the base's newest), before the tests run – not found by a failing CI job
+    // and a fix round afterwards (KAN-127: ~12 minutes). Anything less simple goes to the fix rounds below as before.
+    try {
+      const M = await import("./migrationHeads.js");
+      const clash = M.migrationClash(wt, G.changedFiles(wt, ctx.task.data.baseSha));
+      if (clash) {
+        const file = M.rechainMigration(wt, clash);
+        audit("service", "prepublish.migration_heads", ctx.task.id, { ours: clash.ours.map((m) => m.file), theirs: clash.theirs.map((m) => m.file), rechained: file ?? null });
+        if (file) {
+          commitWithConvention(ctx, wt, `build the migration on the latest base (${clash.theirs[0].rev})`, "fix");
+          warnings.push(`Migration ${file} now builds on ${clash.theirs[0].file} (it arrived on the base while this work was built) – one migration line again`);
+        }
+      }
+    } catch (e: any) { logger.warn("migration heads check failed", { error: e?.message }); }
     let g = await greenOrFix(ctx, wt, finalCheck, fixRoundsFor(ctx.settings), true, handVerified.map((h) => h.job));
     // a recorded-results check (eval / replay) that the PLAN named, whose new results only ADD to the old ones (no
     // pass/fail change) and that the repository accepts with one command of its own: it does not stop the work – the PR
