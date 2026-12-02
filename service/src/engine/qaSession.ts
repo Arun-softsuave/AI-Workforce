@@ -253,10 +253,16 @@ export async function createDemoAccount(frontend: ProjectConfig, backend: Projec
   try {
     let body = flow.body(email, password, proof.token);
     let reg = await post(flow.register, body);
-    // the backend says which fields are missing or wrong (422): fill those once and try again
+    // the backend says which fields are missing or wrong (422): fill those once and try again. 3.2.1: a field whose
+    // allowed values only the backend's code lists (a validator over a constant) gets the first of them
     const asked = reg.status === 422 ? missingFields(reg.json) : [];
     if (asked.length) {
-      for (const f of asked) if (body[f] === undefined || body[f] === null) body = { ...body, [f]: guessValue(f, {}, { email, password, proof: proof.token }) };
+      const files = profileOf(backend).language === "python" ? pythonFiles(backend.local.path) : [];
+      for (const f of asked) {
+        const choices = files.length ? choicesInCode(backend.local.path, f, files) : [];
+        if (choices.length) body = { ...body, [f]: choices[0] };
+        else if (body[f] === undefined || body[f] === null) body = { ...body, [f]: guessValue(f, {}, { email, password, proof: proof.token }) };
+      }
       reg = await post(flow.register, body);
     }
     // 21 Nov: the answer's status and code go back with the reason, so the caller classifies the cause (throttled, keys…)
@@ -404,11 +410,8 @@ function cloudHint(r: { status: number; json: any }): string {
 /** Folders never searched for the proof function (installed packages, tests, build output, migrations). */
 const SKIP_DIRS = /^(\.venv[^/]*|venv|env|node_modules|tests?|__pycache__|dist|build|site-packages|migrations|alembic)$/i;
 
-/**
- * The backend's own function that issues "this email was verified" proof, found in its code: a Python function whose
- * name says email/verification + token/proof and that takes the address – e.g. create_email_verified_token(email).
- */
-export function findProofFunction(repo: string): { module: string; fn: string } | undefined {
+/** The backend's own Python files (installed packages, tests, build output and migrations left out). */
+function pythonFiles(repo: string): string[] {
   const files: string[] = [];
   const walk = (dir: string, depth: number) => {
     if (depth > 7 || files.length > 4000) return;
@@ -420,6 +423,50 @@ export function findProofFunction(repo: string): { module: string; fn: string } 
     }
   };
   walk(repo, 0);
+  return files;
+}
+
+/**
+ * 3.2.1 (KAN-127, 2 Dec): the values a sign-up field accepts when only the backend's CODE lists them – a validator that
+ * checks against a constant (e.g. `industry` against `BUYER_INDUSTRIES = ("manufacturing", …)`), which the API
+ * description does not show as an enum. A module-level constant whose name holds the field's words (singular or plural,
+ * any prefix) and whose value is a literal list / tuple / set of strings. Read from the source text – nothing is run.
+ */
+export function choicesInCode(repo: string, field: string, files: string[] = pythonFiles(repo)): string[] {
+  const words = field.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!words.length) return [];
+  const last = words[words.length - 1];
+  const forms = [last, `${last}s`, `${last}es`, last.replace(/y$/, "ies")];
+  const head = words.slice(0, -1).join("_");
+  // NAME [: type] = ( … ) / [ … ] / { … } / frozenset(( … ))
+  const CONST = /^([A-Z][A-Z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:frozenset|set|tuple|list)?\s*\(?\s*([([{])/gm;
+  const hits: { name: string; values: string[] }[] = [];
+  for (const f of files) {
+    let src = "";
+    try { src = fs.readFileSync(f, "utf8"); } catch { continue; }
+    for (const m of src.matchAll(CONST)) {
+      const name = m[1].toLowerCase();
+      if (!forms.some((x) => name === (head ? `${head}_${x}` : x) || name.endsWith(`_${head ? `${head}_` : ""}${x}`))) continue;
+      const open = m.index! + m[0].length - 1;
+      const close = { "(": ")", "[": "]", "{": "}" }[m[2] as "(" | "[" | "{"];
+      const end = src.indexOf(close, open);
+      if (end < 0) continue;
+      const body = src.slice(open + 1, end);
+      const values = [...body.matchAll(/(["'])((?:(?!\1)[^\\\n])*)\1/g)].map((v) => v[2]);
+      // only a plain list of strings (anything else in it – names, calls – means it is not a list of choices)
+      if (values.length && !body.replace(/(["'])(?:(?!\1)[^\\\n])*\1/g, "").replace(/#.*$/gm, "").replace(/[\s,]/g, "")) hits.push({ name, values });
+    }
+  }
+  // the shortest name is the closest match (INDUSTRIES before BUYER_INDUSTRIES_LEGACY)
+  return hits.sort((a, b) => a.name.length - b.name.length)[0]?.values ?? [];
+}
+
+/**
+ * The backend's own function that issues "this email was verified" proof, found in its code: a Python function whose
+ * name says email/verification + token/proof and that takes the address – e.g. create_email_verified_token(email).
+ */
+export function findProofFunction(repo: string): { module: string; fn: string } | undefined {
+  const files = pythonFiles(repo);
   const DEF = /^def\s+((?:create|issue|make|generate|mint|sign)_\w*(?:email|verif)\w*(?:token|proof)\w*|(?:create|issue|make|generate|mint)_\w*(?:token|proof)\w*(?:email|verif)\w*)\s*\(\s*(\w+)\s*(?::\s*str)?\s*\)/gm;
   const hits: { module: string; fn: string; score: number }[] = [];
   for (const f of files) {
