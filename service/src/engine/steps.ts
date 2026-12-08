@@ -937,8 +937,13 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string)
     allOk &&= ok;
     mergeData(p.id, { leadCi: { ok, head: G.headSha(wt), at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000) } });
     audit("service", "lead.ci_checks", p.id, { ok, ran: r.ran.length, notRun: r.notRun?.length ?? 0 });
+    // 3.3.1 (8 Dec, KAN-141): "passes" only for what RAN – when no test ran here at all, the header says so, so a run of
+    // set-up steps alone is never read as green tests
+    const testsRan = r.ran.some((x) => /\b(tests?|pytest|unittest|jest|vitest|mocha|playwright|cypress|go test)\b/i.test(x));
+    const noTests = r.ok && !testsRan && (r.notRun ?? []).some((x) => /\btest\b/i.test(x));
+    if (noTests) allOk = false;
     out.push([
-      `## ${p.project_id}: ${r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
+      `## ${p.project_id}: ${noTests ? "the jobs that ran here pass, but NO TEST JOB RAN on this computer (see Not run) – the tests are unproven" : r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
       r.ok || r.needsPerson ? "" : `${r.output}\n\nFix only this, re-run those tests (the files / -k), commit, then ci_checks again – the jobs that passed are reused.`,
       r.ran.length ? `Ran:\n${r.ran.map((x) => `- ${x}`).join("\n")}` : "",
       r.notRun?.length ? `Not run on this computer (GitHub CI runs them; named in the PR):\n${r.notRun.map((x) => `- ${x}`).join("\n")}` : "",
@@ -1013,7 +1018,10 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   // (20 Nov: a branch without workflows ran the saved project's "Regression replay" here – a job its PR never runs)
   const ci = fs.existsSync(path.join(wt, ".git")) && !fs.existsSync(path.join(wt, ".github", "workflows")) ? undefined : detectCiPipeline(wt) ?? ctx.project.conventions?.ci;
   await ensureLockedEnv(wt);
-  const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt) });
+  // 3.3.1: a job whose real work (its tests, lint…) can't run here is named as not run – never counted as passed
+  const skippedJobs: import("../brain/ciPipeline.js").SkippedCiJob[] = [];
+  const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt), skipped: skippedJobs });
+  for (const s of skippedJobs) notRun.push(`${s.job} (its ${s.kinds.filter((k) => k !== "other").join("/") || "work"} step can't run on this computer – ${s.reason}: \`${truncate(s.command, 120)}\` – GitHub CI runs it)`);
   // CI's JS commands (build, E2E) need the folder's OWN packages – a folder made before 19 Nov still links them
   // 21 Nov (B7): from the lockfile's shared environment (installed once, asynchronously; relinked when a rebase changed it)
   if (jobs.some((j) => j.steps.some((s) => !/^"?[A-Za-z]:|python/i.test(s.command)))) await ensureNodePackages(wt, ctx.project.local.path);

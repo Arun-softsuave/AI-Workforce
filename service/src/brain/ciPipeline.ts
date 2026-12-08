@@ -67,6 +67,56 @@ function asList(x: unknown): string[] {
   return [];
 }
 
+/** Most matrix combinations of one job reproduced here (GitHub allows 256; a bigger matrix is left to GitHub CI). */
+export const MAX_MATRIX = 16;
+
+/**
+ * 3.3.1: the combinations of a job's `strategy.matrix`, as GitHub builds them – every axis crossed, `exclude` removed,
+ * `include` entries extending the combinations they match (or added as new ones). [] when there is no matrix; undefined
+ * when the matrix cannot be read here (an expression such as fromJSON(...), or more than MAX_MATRIX combinations).
+ * 8 Dec (KAN-141): the backend's tests ran as `pytest ${{ matrix.args }}` over 6 combinations; without expanding them the
+ * pytest step was dropped and the job "passed" having run only its set-up.
+ */
+export function matrixCombos(strategy: any): Record<string, string>[] | undefined {
+  const m = strategy?.matrix;
+  if (m === undefined || m === null) return [];
+  if (typeof m !== "object" || Array.isArray(m)) return undefined;
+  const scalar = (v: unknown) => v !== null && typeof v !== "object";
+  const axes = Object.entries<any>(m).filter(([k]) => k !== "include" && k !== "exclude");
+  if (axes.some(([, v]) => !Array.isArray(v))) return undefined;            // an axis given as an expression
+  let combos: Record<string, string>[] = axes.length ? [{}] : [];
+  for (const [k, vals] of axes) combos = combos.flatMap((c) => (vals as unknown[]).filter(scalar).map((v) => ({ ...c, [k]: String(v) })));
+  const entries = (x: unknown): Record<string, string>[] | undefined => {
+    if (x === undefined) return [];
+    if (!Array.isArray(x)) return undefined;
+    return x.filter((e) => e && typeof e === "object").map((e) => Object.fromEntries(Object.entries<any>(e).filter(([, v]) => scalar(v)).map(([k, v]) => [k, String(v)])));
+  };
+  const exclude = entries(m.exclude);
+  const include = entries(m.include);
+  if (!exclude || !include) return undefined;
+  combos = combos.filter((c) => !exclude.some((e) => Object.entries(e).every(([k, v]) => c[k] === v)));
+  const axisNames = new Set(axes.map(([k]) => k));
+  const base = combos.map((c) => ({ ...c }));
+  for (const inc of include) {
+    // GitHub: an include extends every original combination whose axis values it does not overwrite; else it is added
+    const axisPart = Object.entries(inc).filter(([k]) => axisNames.has(k));
+    const hits = axes.length ? base.map((c, i) => ({ c, i })).filter(({ c }) => axisPart.every(([k, v]) => c[k] === v)) : [];
+    if (hits.length && axisPart.length) for (const { i } of hits) combos[i] = { ...combos[i], ...inc };
+    else combos.push({ ...inc });
+  }
+  return combos.length > MAX_MATRIX ? undefined : combos;
+}
+
+/** A job (any YAML value) with `${{ matrix.X }}` and `${{ strategy.job-index / job-total }}` filled in for one combination. */
+export function withMatrix<T>(value: T, combo: Record<string, string>, index: number, total: number): T {
+  const sub = (s: string) => s
+    .replace(/\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g, (all, k) => (k in combo ? combo[k] : all))
+    .replace(/\$\{\{\s*strategy\.job-index\s*\}\}/g, String(index))
+    .replace(/\$\{\{\s*strategy\.job-total\s*\}\}/g, String(total));
+  const walk = (v: any): any => typeof v === "string" ? sub(v) : Array.isArray(v) ? v.map(walk) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v;
+  return walk(value);
+}
+
 export function parseWorkflow(file: string, text: string): CiJob[] {
   let doc: any;
   try { doc = YAML.parse(text); } catch { return []; }
@@ -76,7 +126,15 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
   const onPullRequest = triggers.some((t) => /pull_request/.test(t));
   const wfName = String(doc.name ?? path.basename(file));
   const jobs: CiJob[] = [];
-  for (const [id, j] of Object.entries<any>(doc.jobs ?? {})) {
+  // 3.3.1: a matrix job is one job per combination (GitHub shows each as its own check: "Tests (shard 1/4)")
+  const expanded: [string, any][] = [];
+  for (const [id, j0] of Object.entries<any>(doc.jobs ?? {})) {
+    if (!j0 || typeof j0 !== "object") continue;
+    const combos = matrixCombos(j0.strategy);
+    if (!combos?.length) { expanded.push([id, j0]); continue; }      // no matrix, or one this computer cannot read (left as is)
+    combos.forEach((c, i) => expanded.push([id, withMatrix(j0, c, i, combos.length)]));
+  }
+  for (const [id, j] of expanded) {
     if (!j || typeof j !== "object") continue;
     const steps: any[] = Array.isArray(j.steps) ? j.steps : [];
     const commands = steps.filter((s) => typeof s?.run === "string").map((s) => String(s.run).trim().split("\n")[0].trim()).filter(Boolean);
@@ -207,7 +265,13 @@ export function joinContinuations(lines: string[]): string[] {
   return out;
 }
 
-export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: { withServices?: boolean; changedFiles?: string[] } = {}): LocalCiJob[] {
+/** A CI job that is not reproduced here because a step doing its real work cannot run on this computer. */
+export interface SkippedCiJob { job: string; kinds: CiKind[]; command: string; reason: string }
+
+/** The kinds of real work a CI step does (the set-up and "other" steps are not counted). */
+const WORK: CiKind[] = ["lint", "format", "types", "build", "test", "eval", "baseline"];
+
+export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: { withServices?: boolean; changedFiles?: string[]; /** 3.3.1: jobs left out because a work step can't run here */ skipped?: SkippedCiJob[] } = {}): LocalCiJob[] {
   const out: LocalCiJob[] = [];
   for (const j of ci?.jobs ?? []) {
     // a dependency scan runs here only when the change touches the dependencies – otherwise its answer is the base
@@ -220,16 +284,37 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
     if (j.paths?.length && opts.changedFiles && !opts.changedFiles.some((f) => j.paths!.some((p) => globToRegExp(p).test(f)))) continue;
     const steps: LocalCiStep[] = [];
     const seen = new Set<string>();
+    // 3.3.1 (8 Dec, KAN-141): a step that does the job's REAL work (its tests, lint, types, build) and cannot run here must
+    // not be dropped quietly – the job would "pass" having run only its set-up. The whole job is then left to GitHub CI
+    // and named (opts.skipped), never counted as passed.
+    let blocked: { command: string; reason: string } | undefined;
+    const work = (c: string) => kindsOf(c).some((k) => WORK.includes(k) && j.kinds.includes(k));
     for (const raw of joinContinuations(j.runs ?? j.commands)) {
       const c = raw.trim().replace(/\s*\\$/, "");
-      if (!c || SETUP.test(c) || /\$\{\{|\|\||&&|>\s*\S|\s\|\s/.test(c)) continue;          // set-up, CI-only expressions, pipes / redirects
+      if (!c || SETUP.test(c)) continue;                                                        // set-up
+      if (/\$\{\{|\|\||&&|>\s*\S|\s\|\s/.test(c)) {                                             // CI-only expressions, pipes / redirects
+        if (work(c)) { blocked = { command: c, reason: /\$\{\{/.test(c) ? `it needs the CI expression ${/\$\{\{[^}]*\}\}/.exec(c)![0]}` : "it needs the CI shell (pipes, redirects or chained commands)" }; break; }
+        continue;
+      }
       const { env, rest } = envPrefix(c, { ...(j.env ?? {}) });
-      if (/\$[A-Za-z_]/.test(rest)) continue;                                                   // still needs the CI shell
+      if (/\$[A-Za-z_]/.test(rest)) {                                                           // still needs the CI shell
+        if (work(c)) { blocked = { command: c, reason: `it needs the CI shell variable ${/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/.exec(rest)![0]}` }; break; }
+        continue;
+      }
       // CI's scratch folder (/tmp/…) is this computer's temp folder
-      const cmd = localCommand(rest, python)?.replace(/(^|[\s="'])\/tmp\//g, `$1${os.tmpdir().replace(/\\/g, "/")}/`);
-      if (!cmd || seen.has(cmd)) continue;
+      const cmd0 = localCommand(rest, python)?.replace(/(^|[\s="'])\/tmp\//g, `$1${os.tmpdir().replace(/\\/g, "/")}/`);
+      const cmd = cmd0 === undefined ? undefined : quotesForShell(cmd0);
+      if (!cmd) {
+        if (work(c)) { blocked = { command: c, reason: "no working Python was found for it on this computer" }; break; }
+        continue;
+      }
+      if (seen.has(cmd)) continue;
       seen.add(cmd);
       steps.push({ command: cmd, env });
+    }
+    if (blocked) {
+      if (!opts.skipped?.some((x) => x.job === j.name)) opts.skipped?.push({ job: j.name, kinds: j.kinds, ...blocked });
+      continue;
     }
     // the same job in two workflows (e.g. ci.yml and deploy.yml) runs once
     const sig = `${j.name}|${steps.map((x) => x.command).join("|")}`;
@@ -255,6 +340,29 @@ export function envPrefix(c: string, jobEnv: Record<string, string>): { env: Rec
     rest = rest.slice(m[0].length);
   }
   return { env, rest };
+}
+
+/**
+ * 3.3.1: a CI line written for a POSIX shell, made safe for cmd.exe (which runs commands on Windows): 'single-quoted'
+ * arguments become "double-quoted" – cmd.exe does not treat ' as a quote, so `-m 'not slow and not db'` reached pytest
+ * as four words. Text inside "double quotes" (e.g. a `python -c "...'x'..."` script) is left exactly as written. A
+ * single-quoted part that holds a double quote stays as is. Other platforms: unchanged.
+ */
+export function quotesForShell(cmd: string, platform: string = process.platform): string {
+  if (platform !== "win32" || !cmd.includes("'")) return cmd;
+  let out = "";
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (ch === '"' && cmd[i - 1] !== "\\") { inDouble = !inDouble; out += ch; continue; }
+    if (ch === "'" && !inDouble) {
+      const end = cmd.indexOf("'", i + 1);
+      const inner = end > i ? cmd.slice(i + 1, end) : undefined;
+      if (inner !== undefined && !inner.includes('"')) { out += `"${inner}"`; i = end; continue; }
+    }
+    out += ch;
+  }
+  return out;
 }
 
 /** A CI command as it runs here: Python tools through the repository's own interpreter; JS commands unchanged. */

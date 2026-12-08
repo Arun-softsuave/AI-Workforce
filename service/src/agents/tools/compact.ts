@@ -571,11 +571,35 @@ const SAFE_FILE = /^(?!.*\.\.)[\w@+.\-/\\:]+$/;
 /** Relative paths (pytest node ids like tests/a.py::test_x allowed); no options, no absolute paths, no "..", no shell characters. */
 const safeFiles = (files?: string[]) => (files ?? []).filter((f) => typeof f === "string" && SAFE_FILE.test(f) && !/^[-\\/]/.test(f) && !/^[A-Za-z]:/.test(f)).slice(0, 50);
 
-async function fillPython(cmd: string, cwd: string): Promise<string | undefined> {
-  if (!cmd.includes("{python}")) return cmd;
-  const { findPython } = await import("../../engine/localStack.js");
-  const py = findPython(cwd);
-  return py ? cmd.split("{python}").join(`"${py}"`) : undefined;
+/**
+ * A project command with the Python of THIS folder's branch: the environment built from its own lockfile (built here when
+ * missing), exactly as the final checks run it. 3.3.1 (8 Dec, KAN-141): the project's test command named the user's own
+ * `.venv-local\Scripts\python.exe`; the branch had moved to a new package (PyJWT) the user's environment never got, so
+ * every run_tests call failed with "No module named 'jwt'" while the lockfile environment had it. A virtualenv python,
+ * a bare `python`, `{python}` and `uv run / poetry run …` forms all go to the lockfile environment when there is one.
+ */
+export async function fillPython(cmd: string, cwd: string): Promise<string | undefined> {
+  const L = await import("../../engine/localStack.js");
+  try { await L.ensureLockedEnv(cwd); } catch { /* no uv / no disk: the folder's own Python below */ }
+  let out = cmd;
+  if (out.includes("{python}")) {
+    const py = L.lockedPython(cwd) ?? L.findPython(cwd);
+    if (!py) return undefined;
+    out = out.split("{python}").join(`"${py}"`);
+  }
+  out = L.useLockedPython(out, cwd);
+  // `uv run pytest …` (a runner the computer may not have) → the lockfile environment's own tool
+  const locked = L.lockedPython(cwd);
+  if (locked && /^(?:uv|poetry|pipenv|hatch|pdm) run\s/i.test(out.trim())) {
+    const { localCommand } = await import("../../brain/ciPipeline.js");
+    out = localCommand(out.trim(), locked) ?? out;
+  }
+  return out;
+}
+
+/** A run's output that says the Python used lacks a package (the environment is out of date, not the change). */
+export function missingModule(output: string): string | undefined {
+  return /ModuleNotFoundError: No module named ['"]([^'"]+)['"]/.exec(output)?.[1];
 }
 
 // ------------------------------------------------------------------ targeted runs and whole-suite coverage gates (bug #15)
@@ -683,7 +707,10 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       const timeoutNote = !(targeted && r.timedOut) ? "" : ran.length === 1
         ? `\n(${ran[0]} will not be run again in this ticket – the final check's whole suite runs it)`
         : "\n(the batch ran out of time: run the files in smaller groups to find the slow one – a file that times out on its own is left to the final check)";
-      return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note + slowNote + timeoutNote, isError: false };
+      // 3.3.1: a missing package is this computer's environment, not the change – say which Python ran and what to do
+      const missing = !r.ok ? missingModule(r.text) : undefined;
+      const envNote = missing ? `\n(the Python that ran – ${cmd.split(/\s(?=-m\s)/)[0]} – has no package for "${missing}". If the branch declares it (pyproject / lockfile), the environment is out of date, not your change: report it (the lead: flag_situation) instead of working around it)` : "";
+      return { text: r.text + (cov.flags.length ? COVERAGE_SKIPPED_NOTE : "") + note + slowNote + timeoutNote + envNote, isError: false };
     }
     if (name === "run_lint") {
       const checks = profile.lintCommands ?? [];
@@ -692,7 +719,9 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
       const out: string[] = [];
       let ran = 0;
       for (const raw of checks) {
-        const cmd = expandCheck(raw, changed);
+        const expanded = expandCheck(raw, changed);
+        // 3.3.1: the same Python as run_tests and the final checks (the branch's lockfile environment)
+        const cmd = expanded ? await fillPython(expanded, cwd) : undefined;
         if (!cmd) continue;
         ran++;
         const r = await runLint(cwd, cmd, profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {});
