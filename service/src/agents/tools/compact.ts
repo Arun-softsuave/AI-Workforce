@@ -587,7 +587,7 @@ export async function fillPython(cmd: string, cwd: string): Promise<string | und
     if (!py) return undefined;
     out = out.split("{python}").join(`"${py}"`);
   }
-  out = L.useLockedPython(out, cwd);
+  out = L.useLockedPythonIfAble(out, cwd);
   // `uv run pytest …` (a runner the computer may not have) → the lockfile environment's own tool
   const locked = L.lockedPython(cwd);
   if (locked && /^(?:uv|poetry|pipenv|hatch|pdm) run\s/i.test(out.trim())) {

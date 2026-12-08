@@ -280,6 +280,34 @@ export function useLockedPython(cmd: string, dir: string | undefined): string {
     .replace(/^(python3?|py)(\.exe)?(?=\s)/i, q);
 }
 
+const hasModuleCache = new Map<string, boolean>();
+let moduleProbe: ((python: string, mod: string) => boolean) | undefined;
+/** Tests: answer "does this Python have this module" without running one (null = the real check). */
+export function setPythonModuleProbeForTests(fn: ((python: string, mod: string) => boolean) | null): void { moduleProbe = fn ?? undefined; hasModuleCache.clear(); }
+/** Whether a Python can import a module (cached per interpreter + module). */
+export function pythonHasModule(python: string, mod: string): boolean {
+  if (moduleProbe) return moduleProbe(python, mod);
+  const key = `${python}|${mod}`;
+  const hit = hasModuleCache.get(key);
+  if (hit !== undefined) return hit;
+  let ok = false;
+  try { execFileSync(python, ["-c", `import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(${JSON.stringify(mod)}) else 1)`], { stdio: "pipe", timeout: 20_000, windowsHide: true }); ok = true; } catch { ok = false; }
+  hasModuleCache.set(key, ok);
+  return ok;
+}
+
+/**
+ * 3.3.1: useLockedPython, but only when the lockfile environment has the tool the command runs (`python -m <tool>`) – a
+ * team check may use a tool its lockfile does not list (installed by hand in the user's venv); then the command is kept.
+ */
+export function useLockedPythonIfAble(cmd: string, dir: string | undefined): string {
+  const next = useLockedPython(cmd, dir);
+  if (next === cmd) return cmd;
+  const py = lockedPython(dir);
+  const mod = /(?:^|\s)-m\s+([A-Za-z_][\w.]*)/.exec(next)?.[1];
+  return py && mod && !pythonHasModule(py, mod) ? cmd : next;
+}
+
 /** The first Python of the project that can actually run (a broken .venv is skipped). */
 export function findPython(dir: string): string | undefined {
   const locked = lockedPython(dir);

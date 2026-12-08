@@ -970,16 +970,37 @@ export function serviceUnreachable(output: string): string {
  * `git add` – written to the repository's LOCAL exclude file (.git/info/exclude: never committed, never pushed, not the
  * team's .gitignore). 26 Nov: a coverage file went into KAN-90's branch three times through `git add -A`.
  */
-export const TEST_OUTPUT_EXCLUDES = [".coverage", ".coverage.*", "*.coverage", "cov-data*", ".cov-data*", "coverage-data*", "htmlcov/", ".pytest_cache/", "coverage.xml", "junit.xml", "lcov.info", ".nyc_output/", "test-results/", "playwright-report/"];
+export const TEST_OUTPUT_EXCLUDES = [".coverage", ".coverage.*", "*.coverage", "cov-data*", ".cov-data*", "coverage-data*", "htmlcov/", ".pytest_cache/", "coverage.xml", "junit.xml", "lcov.info", ".nyc_output/", "test-results/", "playwright-report/",
+  // 3.3.1: per-job JUnit reports of a CI matrix (junit-0.xml …) and other runners' report names
+  "junit*.xml", "*.junit.xml", "TEST-*.xml"];
 const EXCLUDE_MARK = "# AI Workforce: test output (local only)";
-export function excludeTestOutputs(wt: string): void {
+/**
+ * 3.3.1: the files the repository's own CI commands write their results to (`--junitxml=…`, `--junit-xml …`,
+ * `--cov-report=xml:…`, `--outputFile=…`, a job's COVERAGE_FILE) – read from the commands, so any name is kept out of git.
+ * Only plain relative file names; anything with a folder of the source tree is left alone.
+ */
+export function ciOutputFiles(commands: string[], env: Record<string, string>[] = []): string[] {
+  const out = new Set<string>();
+  const add = (f: string | undefined) => {
+    const v = String(f ?? "").replace(/^["']|["']$/g, "").trim();
+    if (v && !/^[\/]|^[A-Za-z]:|\.\.|\$|\{/.test(v) && /^[\w.-]+$/.test(v)) out.add(v);
+  };
+  for (const c of commands) {
+    for (const m of c.matchAll(/--(?:junitxml|junit-xml|junit_xml|outputFile|output-file|reporter-options=output)[= ]("[^"]+"|'[^']+'|\S+)/gi)) add(m[1]);
+    for (const m of c.matchAll(/--cov-report[= ](?:xml|lcov|json):("[^"]+"|'[^']+'|\S+)/gi)) add(m[1]);
+  }
+  for (const e of env) add(e.COVERAGE_FILE);
+  return [...out];
+}
+
+export function excludeTestOutputs(wt: string, extra: string[] = []): void {
   try {
     const rel = G.git(wt, ["rev-parse", "--git-path", "info/exclude"], { allowFail: true }).trim();
     if (!rel) return;
     const file = path.isAbsolute(rel) ? rel : path.join(wt, rel);
     const now = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     const have = new Set(now.split(/\r?\n/).map((l) => l.trim()));
-    const add = TEST_OUTPUT_EXCLUDES.filter((p) => !have.has(p));
+    const add = [...new Set([...TEST_OUTPUT_EXCLUDES, ...extra])].filter((p) => !have.has(p));
     if (!add.length) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${now && !now.endsWith("\n") ? "\n" : ""}${have.has(EXCLUDE_MARK) ? "" : `${EXCLUDE_MARK}\n`}${add.join("\n")}\n`);
@@ -1003,7 +1024,9 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   G.cleanCheckOutputs(wt);
   excludeTestOutputs(wt);
   for (const raw of ctx.project.conventions?.checks ?? []) {
-    const cmd = expandCheck(raw, files);
+    // 3.3.1: the team's checks run with the branch's lockfile Python too (a fixed .venv path in them may be out of date)
+    const expanded = expandCheck(raw, files);
+    const cmd = expanded ? (await import("./localStack.js")).useLockedPythonIfAble(expanded, wt) : expanded;
     if (!cmd) continue;
     ran.push(raw);
     // 21 Nov (B4): a check that passed on exactly this code is not run again
@@ -1021,6 +1044,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   // 3.3.1: a job whose real work (its tests, lint…) can't run here is named as not run – never counted as passed
   const skippedJobs: import("../brain/ciPipeline.js").SkippedCiJob[] = [];
   const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt), skipped: skippedJobs });
+  // 3.3.1: the report files these CI commands write (junit-0.xml of a matrix job…) never reach git
+  excludeTestOutputs(wt, ciOutputFiles(jobs.flatMap((j) => j.steps.map((s) => s.command)), jobs.flatMap((j) => [j.env, ...j.steps.map((s) => s.env)])));
   for (const s of skippedJobs) notRun.push(`${s.job} (its ${s.kinds.filter((k) => k !== "other").join("/") || "work"} step can't run on this computer – ${s.reason}: \`${truncate(s.command, 120)}\` – GitHub CI runs it)`);
   // CI's JS commands (build, E2E) need the folder's OWN packages – a folder made before 19 Nov still links them
   // 21 Nov (B7): from the lockfile's shared environment (installed once, asynchronously; relinked when a rebase changed it)

@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { matrixCombos, withMatrix, parseWorkflow, localCiJobs, ciNotCheckedLocally, quotesForShell, type SkippedCiJob } from "../brain/ciPipeline.js";
-import { lockedEnvFor } from "../engine/localStack.js";
+import { lockedEnvFor, setPythonModuleProbeForTests } from "../engine/localStack.js";
 import { fillPython, missingModule } from "../agents/tools/compact.js";
+import { ciOutputFiles, TEST_OUTPUT_EXCLUDES } from "../engine/steps.js";
 
 // 3.3.1 (8 Dec, KAN-141): (1) a CI job's tests ran as `pytest ${{ matrix.args }}` – the plugin dropped that step and the job
 // "passed" on its set-up alone; (2) run_tests used the project's fixed `.venv-local` Python while the branch needed a
@@ -83,6 +84,16 @@ jobs:
   assert.ok(ciNotCheckedLocally(ci).includes("Tests"), "named in the PR as not checked here");
 });
 
+test("3.3.1: the report files CI commands write are read from the commands and kept out of git", () => {
+  assert.deepEqual(ciOutputFiles([
+    "py -m pytest -n 2 -m fast --junitxml=junit-0.xml",
+    "npx vitest run --outputFile=results.json",
+    "py -m pytest --cov-report=xml:cov.xml --junit-xml ../outside.xml",
+    "py -m pytest --junitxml=reports/x.xml",
+  ], [{ COVERAGE_FILE: "cov-data-3" }, { COVERAGE_FILE: "/tmp/abs" }]), ["junit-0.xml", "results.json", "cov.xml", "cov-data-3"]);
+  assert.ok(TEST_OUTPUT_EXCLUDES.includes("junit*.xml"));
+});
+
 test("3.3.1: POSIX single quotes in a CI line become double quotes for cmd.exe; double-quoted text is untouched", () => {
   assert.equal(quotesForShell("py -m pytest -m 'not slow and not db' -q", "win32"), 'py -m pytest -m "not slow and not db" -q');
   const script = `py -c "skip = ['a/*', 'b']; d('x')" -k 'fast'`;
@@ -100,11 +111,15 @@ test("3.3.1: run_tests / run_lint use the branch's lockfile environment, not a f
   fs.writeFileSync(e.python, "");
   fs.writeFileSync(path.join(e.envDir, ".aiw-lock"), e.key);
   const q = `"${e.python}"`;
+  setPythonModuleProbeForTests((_py, mod) => mod !== "only_in_user_venv");
+  // a tool the lockfile environment lacks: the configured command is kept
+  assert.equal(await fillPython(`"C:\\repo\\.venv\\Scripts\\python.exe" -m only_in_user_venv run`, dir), `"C:\\repo\\.venv\\Scripts\\python.exe" -m only_in_user_venv run`);
   assert.equal(await fillPython(`"D:\\some folder\\repo\\.venv-local\\Scripts\\python.exe" -m pytest -q`, dir), `${q} -m pytest -q`);
   assert.equal(await fillPython("/home/u/repo/.venv/bin/python -m pytest", dir), `${q} -m pytest`);
   assert.equal(await fillPython("{python} -m pytest -q", dir), `${q} -m pytest -q`);
   assert.equal(await fillPython("uv run pytest -q", dir), `${/\s/.test(e.python) ? q : e.python} -m pytest -q`);
   assert.equal(await fillPython("npm test", dir), "npm test", "not a Python command – unchanged");
   assert.equal(missingModule("E   ModuleNotFoundError: No module named 'jwt'"), "jwt");
+  setPythonModuleProbeForTests(null);
   fs.rmSync(dir, { recursive: true, force: true });
 });
