@@ -32,7 +32,11 @@ export interface LeadToolsOpts {
    */
   requireHandoff?: boolean;
   /** 2.6.7: runs the repository's CI jobs (the whole suite included) on the committed code; the text for the lead. */
-  ciChecks?: (repo?: string) => Promise<string>;
+  ciChecks?: (repo?: string, opts?: { failedOnly?: boolean; background?: boolean }) => Promise<string>;
+  /** 3.3.3: the result of a background ci_checks that has not been delivered as a message (and what still runs). */
+  ciChecksResult?: () => string;
+  /** 3.3.3: repositories a ci_checks run is still checking – finish waits for it. */
+  ciRunning?: () => string[];
   /** 3.1: the readers request_info uses (tests inject them; default: the real link reader and lookups). */
   infoDeps?: import("../../knowledge/infoRequest.js").InfoDeps;
 }
@@ -40,7 +44,7 @@ export interface LeadToolsOpts {
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "request_info", "flag_situation"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "request_info", "flag_situation"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
@@ -409,6 +413,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         : [];
       const gaps = cleanList(args?.gaps);
       if (o.requireHandoff) { const h = handoffGate(itemId, "build"); if (h) return reply(h); }
+      { const busy = o.ciRunning?.() ?? []; if (busy.length) return reply(`Not yet: ci_checks is still running on ${busy.join(", ")} – wait for its result, then finish.`); }
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });
       return reply("Recorded. End your turn now." + note);
     },
@@ -432,8 +437,13 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
 
     async ci_checks(args: any) {
       if (!o.ciChecks) return reply("ci_checks is not available in this session.");
-      try { return reply(await o.ciChecks(typeof args?.repo === "string" && args.repo.trim() ? args.repo.trim() : undefined)); }
+      try { return reply(await o.ciChecks(typeof args?.repo === "string" && args.repo.trim() ? args.repo.trim() : undefined, { failedOnly: args?.failed_only === true, background: args?.background === true })); }
       catch (e) { return reply(`ci_checks could not run: ${errMsg(e)}`); }
+    },
+
+    /** 3.3.3: the result of a background ci_checks, when it did not arrive as a message. */
+    async ci_checks_result() {
+      return reply(o.ciChecksResult ? o.ciChecksResult() : "No background ci_checks in this session.");
     },
 
     /** 3.1 (A1): something the work depends on is missing – code fetches it (link, ticket, PR, document, code graph) or asks. */
@@ -532,8 +542,11 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
           why: z.string().optional().describe("The evidence (file:line, output, ticket text)"),
           move: z.enum(["skip_screenshots", "no_tests_possible", "needs_user", "stop_ticket", "note"]),
           options: z.array(z.string()).max(4).optional().describe("For needs_user: 2-4 answers, your recommended one FIRST") }, h.flag_situation)] : []),
-      tool("ci_checks", "Run every CI job of a repository exactly as the pull request runs them (lint, types, the WHOLE test suite, e2e) on the COMMITTED code – the only way to run the whole suite. Passed jobs are reused later (also by the final check). Commit first. Takes minutes; returns what failed with the exact command.",
-        { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)") }, h.ci_checks),
+      tool("ci_checks", "Run every CI job of a repository exactly as the pull request runs them (lint, types, the WHOLE test suite, e2e) on the COMMITTED code – the only way to run the whole suite. Every job runs and EVERY failure is listed (with a file holding the complete list): fix them all in one round. failed_only re-runs only the tests that failed last time (minutes) – use it after the fix round, then one full run. background returns at once and the result arrives as a message (do not edit or commit in that repository meanwhile). Commit first.",
+        { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)"),
+          failed_only: z.boolean().optional().describe("Only the tests that failed in the last ci_checks, each with its job's own command – after the fix round, before the full run"),
+          background: z.boolean().optional().describe("Start it and continue with other work; the result arrives as a message") }, h.ci_checks),
+      ...(o.ciChecksResult ? [tool("ci_checks_result", "The result of a background ci_checks, if it has not arrived as a message yet.", {}, h.ci_checks_result)] : []),
     ],
   });
 }

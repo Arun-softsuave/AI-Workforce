@@ -5,7 +5,7 @@ import { db, audit } from "../core/db.js";
 import { loadSettings } from "../core/config.js";
 import { logger, logToConsole } from "../core/log.js";
 import { randomToken, nowIso } from "../core/util.js";
-import { writeRuntime, clearRuntime, readRuntime, pidAlive, VERSION } from "../core/runtime.js";
+import { writeRuntime, clearRuntime, readRuntime, pidAlive, serviceAlive, VERSION } from "../core/runtime.js";
 import { startApiServer, persistentSessionToken } from "../api/server.js";
 import { setEngineRole, recoverInterrupted, tick, housekeeping, decideAndApply, migrateToLeadTasks } from "../engine/engine.js";
 import { pollAll, isWorkingHours } from "../intake/intake.js";
@@ -205,19 +205,25 @@ async function resumeEnvironmentBlocked(): Promise<number> {
 }
 
 function acquireLock(): void {
-  const rt = readRuntime();
-  if (rt && rt.pid !== process.pid && pidAlive(rt.pid)) {
-    console.error(`aiw-agentd is already running (pid ${rt.pid}).`);
+  // 3.3.3 (OBSERVED-BUGS #17): "already running" only when that pid IS the service (a reboot can give its old pid to
+  // another program – the service then quit silently and stayed off for 4 days); every outcome goes to the service log
+  const alreadyRunning = (pid: number) => {
+    logger.warn("aiw-agentd not started: already running", { pid });
+    console.error(`aiw-agentd is already running (pid ${pid}).`);
     process.exit(0);
-  }
+  };
+  const rt = readRuntime();
+  if (rt && rt.pid !== process.pid && serviceAlive(rt.pid)) alreadyRunning(rt.pid);
+  if (rt && rt.pid !== process.pid && pidAlive(rt.pid)) logger.warn("runtime.json named a pid that is not the service – taking over", { pid: rt.pid });
   try {
     const fd = fs.openSync(paths.lock(), "wx");
     fs.writeSync(fd, String(process.pid));
     fs.closeSync(fd);
   } catch {
     const pid = Number(fs.readFileSync(paths.lock(), "utf8"));
-    if (pid && pid !== process.pid && pidAlive(pid)) { console.error(`aiw-agentd is already running (pid ${pid}).`); process.exit(0); }
-    fs.writeFileSync(paths.lock(), String(process.pid));                // stale lock from a crash
+    if (pid && pid !== process.pid && serviceAlive(pid)) alreadyRunning(pid);
+    logger.warn("took over a stale service lock", { pid, alive: !!pid && pidAlive(pid) });
+    fs.writeFileSync(paths.lock(), String(process.pid));                // stale lock from a crash or a reboot
   }
 }
 

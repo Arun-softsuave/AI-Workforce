@@ -82,7 +82,7 @@ A change that meets every acceptance criterion, follows each repository's standa
 4. If the user must decide something: ask_user ONCE with all questions, each with options, your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
 5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
 6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
-7. Whole suite ONCE: before review fixes are committed only changed files' tests; then ci_checks per repository – fix what it reports, rerun.
+7. Whole suite ONCE: before review fixes are committed only changed files' tests; then ci_checks per repository – fix ALL it lists in one round, then failed_only, then a full run.
 8. Learn: durable project facts and lessons with brain_note (ticket-only details: handoff note).
 9. handoff_note for the pull-request fixes, then finish with a summary, each criterion with its evidence, and any gaps.
 
@@ -126,6 +126,38 @@ export const CONTINUE_LEAD = "Carry on with the ticket. Nobody asked you or your
  * output file ending in "[killed]" and sends no notice – the helper and the lead then wait forever.
  */
 export const CONTINUE_AFTER_IDLE = "You and your helpers were silent for a long time, so the session was stopped and is now continued. Most likely a background command (a test suite, a build) was KILLED because the computer ran low on memory: its output file ends with \"[killed]\" and no notice arrives. Check the output files of the background commands you and your helpers started; re-run a killed run of changed files' tests in the FOREGROUND with fewer parallel workers; the whole suite runs only through ci_checks. Send any helper that is still waiting back to work. Then carry on with the ticket.";
+
+/** 3.3.3: after the time limit stopped a session that was still committing work – it carries on, not a failure. */
+export const CONTINUE_AFTER_MAX = "Your session reached its time limit and was continued – you were still getting work done, so carry on exactly where you stopped (do not start again or repeat work). A tool call that came back as \"The user doesn't want to take this action right now\" was that stop (R9): run it again, and send any helper that stopped for it back to work.";
+/** 3.3.3: how often a session stopped by the time limit continues while it keeps committing work. */
+export const MAX_LIMIT_CONTINUATIONS = 2;
+/** The commit each worktree is on (empty when it can't be read). */
+export function headsOf(dirs: string[]): string[] {
+  return dirs.map((d) => { try { return G.headSha(d); } catch { return ""; } });
+}
+/** 3.3.3: work got done since `before` – some worktree is on a new commit. */
+export function madeProgress(before: string[], now: string[]): boolean {
+  return now.some((h, i) => !!h && h !== (before[i] ?? ""));
+}
+/**
+ * 3.3.3: the ci_checks runs of one lead session – how many run now (the watchdog stays paused), which worktrees they
+ * check (no edit or commit there meanwhile; finish waits) and background results not yet delivered.
+ */
+export class CiRuns {
+  active = 0;
+  results: string[] = [];
+  private runs = new Map<number, string[]>();
+  private next = 1;
+  start(wts: string[]): number { const k = this.next++; this.runs.set(k, wts); return k; }
+  end(k: number): void { this.runs.delete(k); }
+  busy(): string[] { return [...new Set([...this.runs.values()].flat())]; }
+  clash(wts: string[]): string[] { const b = new Set(this.busy()); return wts.filter((w) => b.has(w)); }
+}
+/** The worktrees ci_checks checks for `repo` (every part's when none is named) – the same choice ciChecksForParts makes. */
+export function ciWorktrees(parts: Task[], repo?: string): string[] {
+  const r = repo?.trim().toLowerCase();
+  return parts.filter((p) => p.worktree && (!r || p.project_id.toLowerCase() === r || (getProject(p.project_id)?.github?.repo ?? "").toLowerCase().endsWith(r))).map((p) => p.worktree!);
+}
 
 /** Shell output kept in the conversation (every later turn re-reads it); tests go through the compact tools. */
 export const LEAD_BASH_MAX_OUTPUT = "8000";
@@ -189,7 +221,7 @@ ${rulesText()}`;
 /** The lead tools a turn of each kind may use (I2: a chat turn cannot end the ticket, ask the plan questions or approve). */
 export const LEAD_TOOLS_BY_MODE: Record<LeadMode, string[] | undefined> = {
   work: undefined,
-  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks"],
+  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result"],
   chat: ["design_doc_outline", "design_doc_section", "design_doc_read", "send_teams", "queue_change"],
 };
 
@@ -712,16 +744,41 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const dirs = parts.map((p) => p.worktree!).filter(Boolean);
   // one session per phase: a work turn must leave a handoff note before its plan and its finish
   const requireHandoff = mode === "work" && perPhaseSessions(settings);
+  // 3.2: the token rules (settings.efficiency) – only when one is switched on; chat turns are read-only and short
+  // 3.2 (bench): a bench run tests the settings it was started with
+  const eff = { ...efficiency(settings), ...(lead.data.bench?.efficiency ?? {}) };
+  const stream = !!eff.streamingInput && mode !== "chat";
+  // 3.3.3: CI runs of this session. While one runs, the watchdog is paused (CI time is not the session's – the 3-hour
+  // limit stopped KAN-141 twice inside ci_checks), the repositories it checks take no edit or commit, and finish waits.
+  // A background run's result goes into the open session as a message (streaming input), else to ci_checks_result.
+  const ci = new CiRuns();
+  let liveInput: ReturnType<typeof leadInput> | undefined;
+  const ciRun = async (repo: string | undefined, failedOnly: boolean): Promise<string> => {
+    ci.active++; watch.pause();
+    try { const { ciChecksForParts } = await import("../steps.js"); return await ciChecksForParts(lead, parts, repo, { failedOnly }); }
+    finally { ci.active--; watch.resume(); }
+  };
   const mcpServers: Record<string, any> = {
     [LT.LEAD_SERVER]: await LT.createLeadToolsServer({
       taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff,
-      // 2.6.7: the whole suite and every CI job, run ONCE by the plugin on the committed code (the final check reuses it);
-      // the session stays alive while it runs
-      ciChecks: async (repo?: string) => {
-        const beat = setInterval(() => { try { watch.alive(); } catch { /* ended */ } }, 60_000);
-        try { const { ciChecksForParts } = await import("../steps.js"); return await ciChecksForParts(lead, parts, repo); }
-        finally { clearInterval(beat); }
+      // 2.6.7: the whole suite and every CI job, run ONCE by the plugin on the committed code (the final check reuses it)
+      ciChecks: async (repo?: string, o: { failedOnly?: boolean; background?: boolean } = {}) => {
+        const wts = ciWorktrees(parts, repo);
+        const clash = ci.clash(wts);
+        if (clash.length) return `ci_checks is already running on ${clash.join(", ")} – its result arrives as a message (or call ci_checks_result). Do not start it again.`;
+        const key = ci.start(wts);
+        if (!o.background || !stream) {
+          try { return await ciRun(repo, !!o.failedOnly); } finally { ci.end(key); }
+        }
+        void ciRun(repo, !!o.failedOnly).catch((e) => `ci_checks could not run: ${e?.message ?? e}`).then((text) => {
+          ci.end(key);
+          const msg = `[ci_checks result${repo ? ` – ${repo}` : ""}${o.failedOnly ? " (failed_only)" : ""}, started in the background]\n${text}`;
+          if (liveInput && !liveInput.closed) liveInput.push(msg); else ci.results.push(msg);
+        });
+        return `ci_checks${o.failedOnly ? " (failed_only)" : ""} started in the background on ${wts.join(", ")}. Its result arrives as a message in this session. Meanwhile do NOT edit or commit in ${wts.length === 1 ? "that repository" : "those repositories"}; work on the other repository, the review or the design document, or wait for the result.`;
       },
+      ciChecksResult: () => ci.results.length ? ci.results.splice(0).join("\n\n") : ci.busy().length ? `Still running on ${ci.busy().join(", ")} – the result arrives as a message.` : "No background ci_checks result is waiting.",
+      ciRunning: () => ci.busy(),
     }),
   };
   const only = LEAD_TOOLS_BY_MODE[mode];
@@ -748,9 +805,6 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   // 2.6.6: who ran it (the lead or which helper) and how it ended – "Running kan90_env.sh" alone hid that 337 tests passed
   // 2.6.7: test output never goes into a change (local exclude), and whole-suite runs go through ci_checks only
   try { const { excludeTestOutputs } = await import("../steps.js"); for (const d of dirs) excludeTestOutputs(d); } catch { /* best effort */ }
-  // 3.2: the token rules (settings.efficiency) – only when one is switched on; chat turns are read-only and short
-  // 3.2 (bench): a bench run tests the settings it was started with
-  const eff = { ...efficiency(settings), ...(lead.data.bench?.efficiency ?? {}) };
   const effOn = mode !== "chat" && (eff.freshHelpers || eff.readGuard || eff.testBatch);
   const efficiencyCtx = effOn ? await (async () => {
     const G = await import("../../brain/graph.js");
@@ -758,7 +812,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     const hasRunTests = parts.some((p) => !!getProject(p.project_id)?.local?.testCommand);
     return { eff, hasGraph, hasRunTests, wholeReads: new Map<string, Set<string>>() };
   })() : undefined;
-  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx }, (tool, input, response, agent) => {
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx, ciBusy: () => ci.busy() }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
   const { readRulesCard } = await import("../../brain/rulesCard.js");
@@ -778,11 +832,13 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   // by itself when a background helper finishes still have their control channel (hooks, permissions). With a plain
   // string prompt the channel closed after the first result and every call in those turns came back as "The user
   // doesn't want to take this action right now" (~30 times on KAN-127). Nudges go into the same open session.
-  const stream = !!eff.streamingInput && mode !== "chat";
   let streamNudges = 0;
   const once = async (text: string, resumeId?: string): Promise<LeadRun> => {
     let sessionId = resumeId; let result: any;
-    const input = stream ? leadInput(text) : undefined;
+    // 3.3.3: a background ci_checks result that finished while no session input was open starts this one
+    const pending = ci.results.splice(0);
+    const input = stream ? leadInput(pending.length ? `${text}\n\n${pending.join("\n\n")}` : text) : undefined;
+    liveInput = input;
     let quiet: ReturnType<typeof setTimeout> | undefined;
     let liveTasks = 0;
     const closeInput = () => { if (quiet) clearTimeout(quiet); quiet = undefined; input?.close(); };
@@ -840,7 +896,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
             // the step can act now (ask / plan / finish), or more turns would only fail the same way: end the session's input
             if (holder.outcome || USAGE_LIMIT.test(String(m.result ?? "")) || (m.subtype !== "success")) closeInput();
             // helpers still run in the background: their notifications start the next turn by themselves – just wait
-            else if (liveTasks > 0) { /* wait */ }
+            // 3.3.3: …and a background ci_checks: its result arrives as the next message
+            else if (liveTasks > 0 || ci.busy().length) { /* wait */ }
             else quiet = setTimeout(() => {
               quiet = undefined;
               if (holder.outcome || streamNudges >= LEAD_CONTINUATIONS) return closeInput();
@@ -854,6 +911,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       return { sessionId, ...used, error: watch.reason ? `lead stopped: ${watch.reason}` : String(e?.message ?? e) };
     } finally {
       closeInput();
+      if (liveInput === input) liveInput = undefined;
     }
     if (result && !input) addResult(result);
     const bad = !result || result.subtype !== "success" || result.is_error;
@@ -880,18 +938,37 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     // L1: a lead that sent helpers off ends its turn to wait for them – keep it going (up to LEAD_CONTINUATIONS) while it
     // works; a usage limit or an error ends the run (the step reports it, "resume" continues the same session)
     let idleRetries = 0;
+    let maxRetries = 0;
+    let heads = headsOf(dirs);
+    const fresh = () => {
+      watch.stop();
+      ctrl = new AbortController();
+      running.set(lead.id, ctrl);
+      watch = agentWatchdog(ctrl);
+      // a ci_checks still running (it outlives a stopped session) keeps the new watchdog paused until it ends
+      for (let i = 0; i < ci.active; i++) watch.pause();
+    };
     for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
       // streaming input: the nudges already went into the open session – only a silent stop is continued here
       if (stream && !ctrl.signal.aborted) break;
       if (ctrl.signal.aborted) {
+        // 3.3.3 (8 Dec, KAN-141): the time limit reached by a session that is still getting work done (new commits since it
+        // started) is not a failure – the same session continues (at most twice); one with no new commit stops for the user
+        if (watch.reason === "max") {
+          const now = headsOf(dirs);
+          if (!madeProgress(heads, now) || maxRetries >= MAX_LIMIT_CONTINUATIONS) break;
+          maxRetries++;
+          heads = now;
+          fresh();
+          logger.warn("lead reached its time limit while still committing work – continuing the same session", { lead: lead.id, round: maxRetries });
+          run = await once(CONTINUE_AFTER_MAX, run.sessionId);
+          continue;
+        }
         // 2.6.6 (G): stopped for SILENCE (not by you: pause / cancel set no watchdog reason) – usually a helper waiting for
         // a background test run that was killed for lack of memory (26 Nov, KAN-90). Continue the same session once.
         if (watch.reason !== "idle" || idleRetries >= 1) break;
         idleRetries++;
-        watch.stop();
-        ctrl = new AbortController();
-        running.set(lead.id, ctrl);
-        watch = agentWatchdog(ctrl);
+        fresh();
         logger.warn("lead was silent – continuing the same session once", { lead: lead.id });
         run = await once(CONTINUE_AFTER_IDLE, run.sessionId);
         continue;

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { loadSettings, getProject, engineVersion, judgmentOn, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
@@ -42,6 +43,7 @@ import { classifyFile, docstringLine, NEVER_PUSH } from "../brain/standards.js";
 import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrings } from "./standardsGuard.js";
 import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
 import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
+import { failingTests, ciFailuresText, ciFailuresDoc, failedOnlyCommand, type CiFailure } from "./ciFailures.js";
 import { testWorkers, capTestWorkers, killedForMemory, UsageLimit, usageLimitText } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
@@ -918,7 +920,7 @@ async function createStories(ctx: StepCtx, jira: { createIssue: (p: any) => Prom
  * again. 26 Nov (KAN-90): the helpers and the lead started the whole backend suite 7 times (only 1 finished) with their
  * own commands on uncommitted code – none of it counted, and the final check ran 33 CI jobs again.
  */
-export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string): Promise<string> {
+export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string, opts: { failedOnly?: boolean } = {}): Promise<string> {
   const chosen = parts.filter((p) => p.worktree && fs.existsSync(p.worktree) && (!repo || p.project_id.toLowerCase() === repo.toLowerCase() || (getProject(p.project_id)?.github?.repo ?? "").toLowerCase().endsWith(repo.toLowerCase())));
   if (!chosen.length) return `No repository "${repo}" in this ticket – use one of: ${parts.map((p) => p.project_id).join(", ")}.`;
   const out: string[] = [];
@@ -931,27 +933,66 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string)
     const dirty = G.git(wt, ["status", "--porcelain", "--untracked-files=normal"], { allowFail: true }).trim();
     if (dirty) { out.push(`## ${p.project_id}\nNot run: uncommitted changes – commit first (CI runs the committed code):\n${truncate(dirty, 800)}`); allOk = false; continue; }
     const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); return getTask(p.id)!; } } as unknown as StepCtx;
+    const before = (p.data.leadCi ?? {}) as { failures?: CiFailure[]; failedJobs?: string[] };
+    const fixable = (before.failures ?? []).filter((f) => !f.person);
+    // 3.3.3 (failed_only): only the tests that failed last time, with each job's own command – minutes, not the whole suite
+    if (opts.failedOnly && !fixable.length) { out.push(`## ${p.project_id}\nNothing failed in the last ci_checks here – run ci_checks (without failed_only) for the full run.`); allOk = false; continue; }
+    const targets: CiTargets = {};
+    if (opts.failedOnly) for (const f of fixable) targets[f.job.trim().toLowerCase()] = { step: f.step, command: failedOnlyCommand(f.command, f.tests) ?? f.command };
     const started = Date.now();
-    const r = await runChecks(ctx, wt, { withServices: true, browserSpecsFirst: true });
+    const r = await runChecks(ctx, wt, opts.failedOnly
+      ? { withServices: true, onlyJobs: fixable.map((f) => f.job), targets }
+      : { withServices: true, browserSpecsFirst: true, firstJobs: before.failedJobs });
     const ok = r.ok || !!r.needsPerson;
-    allOk &&= ok;
-    mergeData(p.id, { leadCi: { ok, head: G.headSha(wt), at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000) } });
-    audit("service", "lead.ci_checks", p.id, { ok, ran: r.ran.length, notRun: r.notRun?.length ?? 0 });
+    const head = G.headSha(wt);
+    // the complete list, for the builders to read by section (the inline text is capped)
+    let fullList: string | undefined;
+    if (r.failures?.length) {
+      try {
+        const dir = path.join(os.tmpdir(), "claude", "aiw-ci");
+        fs.mkdirSync(dir, { recursive: true });
+        fullList = path.join(dir, `${slugify(lead.source_ref ?? lead.id)}-${slugify(p.project_id)}.md`);
+        fs.writeFileSync(fullList, ciFailuresDoc(p.project_id, head, r.failures));
+      } catch { fullList = undefined; }
+    }
+    const failedJobs = [...new Set([...(r.failures ?? []).map((f) => f.job), ...(opts.failedOnly ? before.failedJobs ?? [] : [])])];
+    if (opts.failedOnly) {
+      // never a pass of the CI jobs: only the failures are kept up to date (the full run proves the rest)
+      mergeData(p.id, { leadCi: { ...(p.data.leadCi ?? {}), failures: r.failures ?? [], failedJobs, failedOnly: { ok: r.ok, head, at: new Date().toISOString() } } });
+    } else {
+      allOk &&= ok;
+      mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000), failures: r.failures ?? [], failedJobs } });
+    }
+    audit("service", "lead.ci_checks", p.id, { ok, failedOnly: !!opts.failedOnly, ran: r.ran.length, notRun: r.notRun?.length ?? 0, failingJobs: r.failures?.length ?? 0, failingTests: (r.failures ?? []).reduce((n, f) => n + f.tests.length, 0) });
     // 3.3.1 (8 Dec, KAN-141): "passes" only for what RAN – when no test ran here at all, the header says so, so a run of
     // set-up steps alone is never read as green tests
     const testsRan = r.ran.some((x) => /\b(tests?|pytest|unittest|jest|vitest|mocha|playwright|cypress|go test)\b/i.test(x));
-    const noTests = r.ok && !testsRan && (r.notRun ?? []).some((x) => /\btest\b/i.test(x));
+    const noTests = !opts.failedOnly && r.ok && !testsRan && (r.notRun ?? []).some((x) => /\btest\b/i.test(x));
     if (noTests) allOk = false;
+    if (opts.failedOnly) allOk &&= r.ok;
+    const fixText = r.failures?.length ? fixAllText(r.failures, ciFailuresText(r.failures, 6000, fullList), !!opts.failedOnly) : r.output;
     out.push([
-      `## ${p.project_id}: ${noTests ? "the jobs that ran here pass, but NO TEST JOB RAN on this computer (see Not run) – the tests are unproven" : r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
-      r.ok || r.needsPerson ? "" : `${r.output}\n\nFix only this, re-run those tests (the files / -k), commit, then ci_checks again – the jobs that passed are reused.`,
+      `## ${p.project_id}: ${opts.failedOnly
+        ? (r.ok ? "the tests that failed before now PASS – now run ci_checks once (the full run, every job) to confirm" : "still failing (only the tests that failed before were run)")
+        : noTests ? "the jobs that ran here pass, but NO TEST JOB RAN on this computer (see Not run) – the tests are unproven" : r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
+      r.ok || (r.needsPerson && !opts.failedOnly) ? "" : fixText,
       r.ran.length ? `Ran:\n${r.ran.map((x) => `- ${x}`).join("\n")}` : "",
       r.notRun?.length ? `Not run on this computer (GitHub CI runs them; named in the PR):\n${r.notRun.map((x) => `- ${x}`).join("\n")}` : "",
       r.preexisting?.length ? `Already failing on the base branch (not caused by this change):\n${r.preexisting.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n"));
   }
-  void lead;
   return `${allOk ? "ci_checks: PASSED" : "ci_checks: NOT PASSED"}\n\n${out.join("\n\n")}`;
+}
+
+/**
+ * 3.3.3: what to do with a failing ci_checks – the WHOLE list in one fix round, then only the failed tests, then one full
+ * run. Never "fix only this" (that found KAN-141's 124 failures one CI run at a time).
+ */
+export function fixAllText(failures: CiFailure[], listText: string, failedOnly: boolean): string {
+  const fixable = failures.filter((f) => !f.person);
+  return `${listText}\n\n${fixable.length
+    ? `This list is complete${failedOnly ? " for the tests that failed before" : ": every CI job ran"}. Fix ALL of it in ONE round – brief one builder per repository with the whole list (not job by job), and do not look for more failures by running other folders. The builder re-runs only these tests with run_tests (plus the tests of the files it changed) until they pass, then commits. Then call ci_checks with failed_only (only these tests, minutes); when that passes, ci_checks once more without it (the full run). After a code change every test job runs again, so do not call the full run to find out whether a fix worked.`
+    : "Only a person's check fails – it is decided by the user at the final check."}`;
 }
 
 /** 2.6.7: generated files a deleted copy of can never change a result (coverage data, test output, logs, OS files). */
@@ -1008,7 +1049,10 @@ export function excludeTestOutputs(wt: string, extra: string[] = []): void {
 }
 
 /** Run the project's detected lint / format / type checks on the changed files. */
-async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[] } = {}): Promise<{ ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[] }> {
+export interface ChecksResult { ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[]; failures?: CiFailure[] }
+/** 3.3.3: a failed job's step run again on only the tests that failed (ci_checks failed_only) – keyed by job name, lower case. */
+export type CiTargets = Record<string, { step: number; command: string }>;
+async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[]; firstJobs?: string[]; targets?: CiTargets } = {}): Promise<ChecksResult> {
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
   const ran: string[] = [];
   const notRun: string[] = [];
@@ -1059,8 +1103,18 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const skip = new Set((opts.skipJobs ?? []).map((s) => s.trim().toLowerCase()));
   // 2.7: a quick re-check after a fix runs only the job(s) that failed (the full run follows once they pass)
   const only = opts.onlyJobs?.length ? new Set(opts.onlyJobs.map((s) => s.trim().toLowerCase())) : undefined;
-  const ordered = [...jobs.filter(codeOnly), ...jobs.filter((j) => !codeOnly(j))].filter((j) => !skip.has(j.job.trim().toLowerCase()) && (!only || only.has(j.job.trim().toLowerCase())));
+  // 3.3.3: the jobs that failed last time first (within their group), so their result is known early – the rest still run
+  const first = new Set((opts.firstJobs ?? []).map((s) => s.trim().toLowerCase()));
+  const firstOf = (j: (typeof jobs)[number]) => (first.has(j.job.trim().toLowerCase()) ? 0 : 1);
+  const ordered = [...jobs.filter(codeOnly), ...jobs.filter((j) => !codeOnly(j))]
+    .map((j, i) => ({ j, i })).sort((a, b) => (codeOnly(a.j) === codeOnly(b.j) ? firstOf(a.j) - firstOf(b.j) : 0) || a.i - b.i).map((x) => x.j)
+    .filter((j) => !skip.has(j.job.trim().toLowerCase()) && (!only || only.has(j.job.trim().toLowerCase())));
   const done = new Set<string>();
+  // 3.3.3: every CI job runs and every failure is collected (GitHub runs them all) – never only the first failing job's
+  const failures: CiFailure[] = [];
+  const person: { job: string; output: string; report?: string }[] = [];
+  // a step that failed in one job is not run again by a later job: that job is named as blocked by it
+  const failedSteps = new Map<string, string>();
   let buildPhase = false;
   // 21 Nov (B4): the variables that decide a CI step's result – not the folder path or a service's random port
   const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env });
@@ -1087,6 +1141,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
       try {
         for (const [si, s] of job.steps.entries()) {
           const key = `${s.command}|${JSON.stringify(s.env)}`;
+          if (!job.services.length && failedSteps.has(key)) { notRun.push(`${job.job} (needs \`${truncate(s.command, 100)}\`, which failed in "${failedSteps.get(key)}" – runs again once that is fixed)`); break; }
           if (!job.services.length && done.has(key)) { ran.push(`CI ${job.job}: ${s.command} (reused – already ran on this commit)`); continue; }
           done.add(key);
           ran.push(`CI ${job.job}: ${s.command}`);
@@ -1112,7 +1167,12 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             return res;
           };
           let r: { code: number; output: string } = { code: 1, output: "" };
-          if (browser && browserSpecs.length) {
+          // 3.3.3 (failed_only): this job's failing step on only the tests that failed – never recorded as the job's pass
+          const target = opts.targets?.[job.job.trim().toLowerCase()];
+          if (target && target.step === si && target.command !== s.command) {
+            ran.push(`CI ${job.job}: ${target.command} (only the tests that failed before)`);
+            r = await run(target.command, false);
+          } else if (browser && browserSpecs.length) {
             const targeted = `${s.command}${/^(npm|pnpm|yarn|bun)\s/.test(s.command.trim()) ? " --" : ""} ${browserSpecs.join(" ")}`;
             ran.push(`CI ${job.job}: ${targeted} (the change's browser specs first)`);
             const t = await run(targeted, false);
@@ -1159,14 +1219,24 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
               if (v?.verdict === "environment") { notRun.push(`${job.job} (read as this computer's environment: ${truncate(v.evidence, 160)} – GitHub CI runs it)`); break; }
               if (v?.verdict === "preexisting") { preexisting.push(`${job.job}: read as already failing on ${baseLabel(ctx)} – ${truncate(v.evidence, 160)}`); break; }
             }
+            // 3.3.3: collected, and the next job runs – the rest of THIS job is skipped (its later steps need this one)
+            const tests = failingTests(r.output, r.code);
+            const keep = newOnes ? tests.filter((t) => newOnes!.some((n) => n === t.id || n.endsWith(t.id) || t.id.endsWith(n))) : tests;
+            failures.push({ job: job.job, step: si, command: s.command, text: output, tests: keep.length ? keep : tests, ...(job.fixable === "human" ? { person: true } : {}) });
             // evals and recorded baselines are a person's call: a changed expectation is never "fixed" by the agent
-            return { ok: false, output, ran, notRun, preexisting, ...(job.fixable === "human" ? { needsPerson: job.job, personOutput: r.output.split(/\r?\n/).slice(-120).join("\n"), personReport: reportFilesText(wt, r.output) } : {}) };
+            if (job.fixable === "human") person.push({ job: job.job, output: r.output.split(/\r?\n/).slice(-120).join("\n"), report: reportFilesText(wt, r.output) });
+            if (!job.services.length) failedSteps.set(key, job.job);
+            break;
           }
         }
       } finally { if (services && "stop" in services) services.stop(); }
     }
   } finally { G.cleanCheckOutputs(wt); }
-  return { ok: true, output: "", ran, notRun, preexisting };
+  if (!failures.length) return { ok: true, output: "", ran, notRun, preexisting };
+  // a person's check is the outcome only when it is ALL that fails – anything the agent can fix comes first
+  const onlyPerson = failures.every((f) => f.person) ? person[0] : undefined;
+  return { ok: false, output: ciFailuresText(failures), ran, notRun, preexisting, failures,
+    ...(onlyPerson ? { needsPerson: onlyPerson.job, personOutput: onlyPerson.output, personReport: onlyPerson.report } : {}) };
 }
 
 /**
@@ -1451,6 +1521,8 @@ export function revertProtectedConfig(ctx: StepCtx, wt: string): string[] {
  */
 /** 2.7: a quick re-check after a failed project check (not a CI job): runChecks with a job name that matches none runs only the project's checks. */
 const NO_CI_JOB = "~project-checks-only~";
+/** 3.3.3: several failed CI jobs saved in one field (greenState.lastJob) – a character no job name has. */
+const JOB_SEP = "\u001f";
 /** 2.7: the most fix rounds one final check may take – rounds stop earlier when the same failure repeats (greenOrFix). */
 export function fixRoundsFor(s?: { limits?: { fixRounds?: number } }): number {
   const n = Number(s?.limits?.fixRounds);
@@ -1488,9 +1560,9 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     // 2.7 (KAN-90): after a fix round, first only what failed before – when it still fails, the next fix starts at once
     // (no whole suite in between); when it passes, the full run below checks everything once
     if (round > 0 && (lastJob || lastFiles?.length)) {
-      liveLine(ctx, "checks", `re-checking only what failed (${lastJob && lastJob !== NO_CI_JOB ? `CI job "${lastJob}"` : lastFiles?.length ? `${lastFiles.length} test file${lastFiles.length === 1 ? "" : "s"}` : "the project's checks"})`, undefined, true);
+      liveLine(ctx, "checks", `re-checking only what failed (${lastJob && lastJob !== NO_CI_JOB ? `CI job${lastJob.includes(JOB_SEP) ? "s" : ""} "${lastJob.split(JOB_SEP).join('", "')}"` : lastFiles?.length ? `${lastFiles.length} test file${lastFiles.length === 1 ? "" : "s"}` : "the project's checks"})`, undefined, true);
       if (lastJob) {
-        const q = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs, onlyJobs: [lastJob] });
+        const q = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs, onlyJobs: lastJob.split(JOB_SEP) });
         if (!q.ok && !q.needsPerson) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${q.output}`;
       } else if (testCmd && lastFiles?.length) {
         const q = await runTests(ctx, testCmd, wt, lastFiles);
@@ -1515,7 +1587,8 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     if (!checks.ok) {
       failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${checks.output}`;
       // the failed CI job by name; a failed project check (lint command) is re-run by any quick re-check anyway
-      lastJob = /CI check "([^"]+)" fails/.exec(checks.output)?.[1] ?? NO_CI_JOB;
+      // 3.3.3: every failed CI job (JOB_SEP between them) – the quick re-check after the fix runs all of them, not only the first
+      lastJob = checks.failures?.length ? [...new Set(checks.failures.map((f) => f.job))].join(JOB_SEP) : /CI check "([^"]+)" fails/.exec(checks.output)?.[1] ?? NO_CI_JOB;
     }
     else if (testCmd) {
       const t = await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);

@@ -334,12 +334,30 @@ export const CONTINUE_PROMPT = "You ran out of steps before finishing. Continue 
 export const AGENT_IDLE_MS = 45 * 60_000;
 export const AGENT_MAX_MS = 3 * 60 * 60_000;
 export function agentWatchdog(ctrl: AbortController, idleMs = AGENT_IDLE_MS, maxMs = AGENT_MAX_MS) {
-  const w = { reason: undefined as undefined | "idle" | "max", alive() {}, stop() {} };
+  const w = { reason: undefined as undefined | "idle" | "max", alive() {}, stop() {}, pause() {}, resume() {}, get paused() { return depth > 0; } };
   const stopWith = (r: "idle" | "max") => () => { if (!ctrl.signal.aborted) { w.reason = r; ctrl.abort(); } };
-  let idle = setTimeout(stopWith("idle"), idleMs);
-  const hard = setTimeout(stopWith("max"), maxMs);
-  w.alive = () => { clearTimeout(idle); idle = setTimeout(stopWith("idle"), idleMs); };
-  w.stop = () => { clearTimeout(idle); clearTimeout(hard); };
+  let idle: ReturnType<typeof setTimeout> | undefined = setTimeout(stopWith("idle"), idleMs);
+  let hard: ReturnType<typeof setTimeout> | undefined = setTimeout(stopWith("max"), maxMs);
+  // 3.3.3 (8 Dec, KAN-141): the time the plugin's own long tools take (the whole CI run: up to 90 minutes) is not the
+  // agent's – while paused, neither limit runs. The lead was stopped twice at 3 hours while it waited inside ci_checks.
+  let left = maxMs;
+  let since = Date.now();
+  let depth = 0;
+  let stopped = false;
+  w.alive = () => { if (depth > 0 || stopped) return; if (idle) clearTimeout(idle); idle = setTimeout(stopWith("idle"), idleMs); };
+  w.pause = () => {
+    if (stopped || depth++ > 0) return;
+    if (idle) clearTimeout(idle); idle = undefined;
+    if (hard) clearTimeout(hard); hard = undefined;
+    left -= Date.now() - since;
+  };
+  w.resume = () => {
+    if (stopped || depth === 0 || --depth > 0) return;
+    since = Date.now();
+    hard = setTimeout(stopWith("max"), Math.max(0, left));
+    idle = setTimeout(stopWith("idle"), idleMs);
+  };
+  w.stop = () => { stopped = true; if (idle) clearTimeout(idle); if (hard) clearTimeout(hard); };
   return w;
 }
 

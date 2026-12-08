@@ -10,7 +10,8 @@ import { attributionHits } from "../core/attribution.js";
 import { efficiencyGuard, type EfficiencyCtx, type HookMeta } from "./efficiencyGuard.js";
 
 export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[]; /** 2.6.7: whole-suite runs only through ci_checks */ wholeSuiteGuard?: boolean;
-  /** 3.2: the token rules (settings.efficiency) – absent = off */ efficiency?: EfficiencyCtx }
+  /** 3.2: the token rules (settings.efficiency) – absent = off */ efficiency?: EfficiencyCtx;
+  /** 3.3.3: the worktrees a ci_checks run is checking right now – no edit or commit there until it ends */ ciBusy?: () => string[] }
 export type GuardResult = { allow: true } | { allow: false; reason: string };
 
 export const DEFAULT_PROTECTED = ["main", "master", "dev", "develop"];
@@ -221,10 +222,29 @@ export function wholeSuiteRun(words0: string[]): string {
 /** The deny text for a whole-suite run (the lead has ci_checks; a helper hands back to the lead). */
 const WHOLE_SUITE_DENY = (what: string) => `Not allowed: this runs ${what}. The whole suite, coverage and the whole e2e suite run ONCE, through the plugin – the lead's ci_checks tool, after the review fixes are committed (every CI job exactly as the pull request runs it; the final check reuses the result). Run only the tests of the files you changed here (name the files, or -k). A helper: report to the lead that the change is ready for ci_checks.`;
 
+/** 3.3.3: git commands that change the files or the commit a running ci_checks is checking. */
+const CHANGES_CHECKOUT = new Set(["commit", "add", "rm", "mv", "checkout", "switch", "reset", "stash", "merge", "rebase", "restore", "cherry-pick", "revert", "am", "apply", "pull", "clean"]);
+const BUSY_DENY = (wts: string[]) => `ci_checks is running on ${wts.join(", ")} right now: do not edit or commit there until its result arrives (a change now would make the result describe code that no longer exists). Work in the other repository, or on the review or the design document, meanwhile.`;
+const pathForms = (p: string) => { const f = p.replace(/\\/g, "/").toLowerCase(); const m = /^([a-z]):\/(.*)$/.exec(f); return m ? [f, `/${m[1]}/${m[2]}`] : [f]; };
+/** The busy worktrees a shell command may touch: those it names, or – naming no worktree of the ticket – the first (the session's folder). */
+export function busyTouched(command: string, worktrees: string[], busy: string[]): string[] {
+  if (!busy.length) return [];
+  const c = command.replace(/\\/g, "/").toLowerCase();
+  const named = worktrees.filter((w) => pathForms(w).some((f) => c.includes(f)));
+  const touched = named.length ? named : worktrees.slice(0, 1);
+  const b = new Set(busy.map((w) => pathForms(w)[0]));
+  return touched.filter((w) => b.has(pathForms(w)[0]));
+}
+
 function checkBash(command: string, ctx: LeadGuardCtx): GuardResult {
   if (/\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(curl|wget|iwr|invoke-webrequest)\b[^\n]*\|\s*(iex|invoke-expression)\b/i.test(command))
     return deny("Piping a download into a shell is not allowed.");
   const segs = shellSegments(command);
+  const busy = ctx.ciBusy?.() ?? [];
+  if (busy.length && segs.some((s) => { const g = gitSub(stripPrefix(s)); return !!g && CHANGES_CHECKOUT.has(g.sub); })) {
+    const hit = busyTouched(command, ctx.worktrees ?? [], busy);
+    if (hit.length) return deny(BUSY_DENY(hit));
+  }
   for (const s of segs) {
     const r = checkSegment(s, ctx);
     if (!r.allow) return r;
@@ -283,6 +303,11 @@ function safetyGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResu
     const file = String(input?.file_path ?? input?.notebook_path ?? "");
     if (!insideWorktrees(file, ctx.worktrees ?? []))
       return deny(`${file || "That file"} is outside the ticket's worktree${(ctx.worktrees ?? []).length > 1 ? "s" : ""} (${(ctx.worktrees ?? []).join(", ") || "none"}) – only change files there.`);
+    const busy = ctx.ciBusy?.() ?? [];
+    // a relative path is in the first worktree (as insideWorktrees reads it)
+    const abs = path.isAbsolute(file) ? file : path.join((ctx.worktrees ?? [])[0] ?? "", file);
+    const inBusy = busy.filter((w) => insideWorktrees(abs, [w]));
+    if (inBusy.length) return deny(BUSY_DENY(inBusy));
     const hits = attributionHits(writtenText(toolName, input));
     if (hits.length) return deny(`The text mentions AI / tool attribution (${hits.slice(0, 2).join(", ")}): write it without that.`);
   }
