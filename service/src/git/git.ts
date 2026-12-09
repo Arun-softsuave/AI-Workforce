@@ -55,7 +55,14 @@ export function hasRemote(repoDir: string, name = "origin"): boolean {
 /** Latest commit of the base branch: origin/<base> after a fetch when a remote exists, else local <base>. */
 export function resolveBase(repoDir: string, base: string): { ref: string; sha: string } {
   if (hasRemote(repoDir)) {
-    git(repoDir, ["fetch", "--quiet", "origin", base], { allowFail: true });
+    // 3.4.4: two checks of one clone fetching at once – git refuses the second ("cannot lock ref"); wait and fetch again
+    for (let i = 0; i < 3; i++) {
+      try { git(repoDir, ["fetch", "--quiet", "origin", base]); break; }
+      catch (e: any) {
+        if (!/lock|unable to (create|update|write)|index\.lock|another git process/i.test(String(e?.message ?? e))) break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500 * (i + 1));
+      }
+    }
     const sha = git(repoDir, ["rev-parse", `origin/${base}`], { allowFail: true });
     if (sha) return { ref: `origin/${base}`, sha };
   }

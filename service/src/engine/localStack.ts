@@ -498,9 +498,16 @@ export async function startCiServices(services: { name: string; image: string; e
     for (const s of services) {
       const name = `aiw-ci-${tag}-${s.name}`.toLowerCase().replace(/[^a-z0-9_.-]/g, "-").slice(0, 60);
       try { docker(["rm", "-f", name], 30_000); } catch { /* not there */ }
-      const ports: string[] = [];
-      for (const p of s.ports) { const local = await freePort(); map.set(p.host, local); ports.push("-p", `127.0.0.1:${local}:${p.container}`); }
-      docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, ...(s.health ?? []), s.image], 15 * 60_000);
+      // 3.4.4: two checks at once can pick the same free port before either starts – Docker then refuses it; new ports, once more
+      for (let attempt = 0; ; attempt++) {
+        const ports: string[] = [];
+        for (const p of s.ports) { const local = await freePort(); map.set(p.host, local); ports.push("-p", `127.0.0.1:${local}:${p.container}`); }
+        try { docker(["run", "-d", "--name", name, ...Object.entries(s.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]), ...ports, ...(s.health ?? []), s.image], 15 * 60_000); break; }
+        catch (e: any) {
+          if (attempt >= 2 || !/port is already allocated|address already in use|bind: .*(in use|forbidden)/i.test(String(e?.stderr ?? e?.message ?? ""))) throw e;
+          try { docker(["rm", "-f", name], 30_000); } catch { /* not there */ }
+        }
+      }
       names.push(name);
       // 2.6.7: the workflow's own readiness check first – a port that answers is not a service that works (Docker's port
       // proxy on Windows answers at once, before the program inside listens)

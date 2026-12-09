@@ -445,3 +445,70 @@ export async function runBenchmark(tickets: string[], deps: BenchDeps): Promise<
   deps.onProgress?.(`Done: ${res.ok.length} ran, ${res.failed.length} failed.`);
   return res;
 }
+
+// ------------------------------------------------------------------ 3.4.5: how a ticket's CI went (R1, R5, R9)
+
+export interface CiStats {
+  ticket: string;
+  repos: { repo: string; fullRuns: number; failedFullRuns: number; failedOnlyRuns: number; stoppedUnproven: number; ciMinutes: number }[];
+  /** pauses of the ticket or its parts, and those that named failing tests */
+  pauses: number;
+  testPauses: number;
+  /** from the first recorded event to the last step end (or now) */
+  wallClockHours: number;
+  tokensByAgent: { agent: string; tokensIn: number; tokensOut: number }[];
+  tokensIn: number;
+}
+
+/**
+ * 3.4.5: one ticket's CI record from what is already stored (no new runs): the lead's ci_checks per repository (full runs,
+ * failing full runs = fix rounds, failed_only runs, runs stopped unproven, minutes), its pauses, wall-clock and tokens
+ * per agent. Compare two tickets (before and after a release) with `aiw bench ci <KEY> [<KEY2>]`.
+ */
+export function ciStats(ticket: string, d: DatabaseSync = db(), now = Date.now()): CiStats {
+  const tasks = d.prepare("SELECT id, project_id, source_ref FROM tasks WHERE source_ref = ? OR source_ref LIKE ?").all(ticket, `${ticket}@%`) as { id: string; project_id: string; source_ref: string }[];
+  const ids = tasks.map((t) => t.id);
+  const repos: CiStats["repos"] = [];
+  let first = Infinity, last = 0, pauses = 0, testPauses = 0;
+  for (const t of tasks) {
+    const rows = d.prepare("SELECT ts, action, details FROM audit_log WHERE target = ? ORDER BY ts").all(t.id) as { ts: string; action: string; details: string | null }[];
+    let fullRuns = 0, failedFullRuns = 0, failedOnlyRuns = 0, stopped = 0, minutes = 0;
+    for (const r of rows) {
+      const at = Date.parse(r.ts);
+      if (Number.isFinite(at)) { first = Math.min(first, at); last = Math.max(last, at); }
+      let x: any = {};
+      try { x = r.details ? JSON.parse(r.details) : {}; } catch { /* not JSON */ }
+      if (r.action === "lead.ci_checks") {
+        if (x.failedOnly) failedOnlyRuns++;
+        else { fullRuns++; if (!x.ok) failedFullRuns++; }
+        if (Array.isArray(x.timedOut) && x.timedOut.length) stopped++;
+        minutes += Number(x.minutes) || 0;
+      }
+      if (r.action === "task.transition" && x.to === "PAUSED") { pauses++; if (/tests? fail|stuck/i.test(String(x.note ?? ""))) testPauses++; }
+    }
+    if (t.source_ref.includes("@")) repos.push({ repo: t.project_id, fullRuns, failedFullRuns, failedOnlyRuns, stoppedUnproven: stopped, ciMinutes: minutes });
+  }
+  const tokensByAgent: CiStats["tokensByAgent"] = [];
+  let tokensIn = 0;
+  if (ids.length) {
+    const marks = ids.map(() => "?").join(",");
+    const agg = d.prepare(`SELECT COALESCE(agent, '(none)') AS agent, SUM(tokens_in) AS i, SUM(tokens_out) AS o, MIN(started_at) AS s, MAX(ended_at) AS e FROM steps WHERE task_id IN (${marks}) GROUP BY COALESCE(agent, '(none)') ORDER BY i DESC`).all(...ids) as { agent: string; i: number; o: number; s: string; e: string }[];
+    for (const a of agg) {
+      if (a.i || a.o) tokensByAgent.push({ agent: a.agent, tokensIn: a.i ?? 0, tokensOut: a.o ?? 0 });
+      tokensIn += a.i ?? 0;
+      const s = Date.parse(a.s), e = Date.parse(a.e);
+      if (Number.isFinite(s)) first = Math.min(first, s);
+      if (Number.isFinite(e)) last = Math.max(last, e);
+    }
+  }
+  const end = last || now;
+  return { ticket, repos, pauses, testPauses, wallClockHours: Number.isFinite(first) ? Math.round(((end - first) / 3600_000) * 10) / 10 : 0, tokensByAgent, tokensIn };
+}
+
+export function renderCiStats(list: CiStats[]): string {
+  return list.map((s) => [
+    `${s.ticket}: ${s.wallClockHours} h · ${fmtTokens(s.tokensIn)} tokens read · ${s.pauses} pause${s.pauses === 1 ? "" : "s"} (${s.testPauses} on failing tests)`,
+    ...s.repos.map((r) => `  ${r.repo}: ${r.fullRuns} full CI run${r.fullRuns === 1 ? "" : "s"} (${r.failedFullRuns} failing = fix rounds), ${r.failedOnlyRuns} failed-only run${r.failedOnlyRuns === 1 ? "" : "s"}, ${r.stoppedUnproven} stopped unproven, ${r.ciMinutes} CI min`),
+    ...(s.tokensByAgent.length ? [`  tokens by agent: ${s.tokensByAgent.slice(0, 8).map((a) => `${a.agent} ${fmtTokens(a.tokensIn)}`).join(" · ")}`] : []),
+  ].join("\n")).join("\n\n");
+}

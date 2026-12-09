@@ -175,6 +175,13 @@ export async function main(argv: string[]): Promise<number> {
         const r = B.baselineReport(undefined, { since: str(a.since) });
         out(json ? r : B.renderBaseline(r), json); return 0;
       }
+      // 3.4.5: aiw bench ci KAN-141 [KAN-150] – full CI runs, fix rounds, failed-only runs, pauses, hours and tokens per ticket
+      if (sub === "ci") {
+        const keys = a._.slice(2).map(String);
+        if (!keys.length) { out("Usage: aiw bench ci <KEY> [<KEY2> …]", json); return 1; }
+        const list = keys.map((k) => B.ciStats(k));
+        out(json ? list : B.renderCiStats(list), json); return 0;
+      }
       if (sub === "compare") {
         const [x, y] = [third, a._[3]];
         if (!x || !y) { out("Usage: aiw bench compare <runA> <runB>   (aiw bench runs lists them)", json); return 1; }

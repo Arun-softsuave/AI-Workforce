@@ -23,7 +23,7 @@ import { readDoc, writeDoc, type Fact } from "./handbook.js";
  * Every hook is wrapped so a lesson can never break the step that learned it.
  */
 
-export type LessonKind = "integration" | "ci" | "accepted_results" | "conflict" | "screenshots" | "environment" | "flaky_test" | "review" | "self_review";
+export type LessonKind = "integration" | "ci" | "accepted_results" | "conflict" | "screenshots" | "environment" | "flaky_test" | "review" | "self_review" | "guard_test";
 export interface LessonInput {
   kind: LessonKind;
   /** One plain-English sentence, generic ("In this repo, …"); cut to 300 characters, secrets hidden. */

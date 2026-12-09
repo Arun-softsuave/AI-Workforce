@@ -34,6 +34,10 @@ import { activityFromSdkMessage, recordActivity } from "../../live/activity.js";
 import { pendingChanges, markChangesApplied, latestApproval } from "../../approvals/approvals.js";
 import { addUsage, createTask, getTask, jiraKey, mergeData, partsOf, transition, updateTask, type Task } from "../tasks.js";
 import { getPlaybook, stepIndex } from "../playbooks.js";
+import { detectCiPipeline, localCiJobs, type SkippedCiJob } from "../../brain/ciPipeline.js";
+import { guardTests, guardTestLines } from "../../brain/guardTests.js";
+import { ciJobMinutes } from "../ciTimings.js";
+import { lockedPython, findPython } from "../localStack.js";
 import type { StepCtx, StepResult } from "../steps.js";
 
 export const CLAUDE_PLAYBOOK = "dev-claude";
@@ -80,7 +84,7 @@ A change that meets every acceptance criterion, follows each repository's standa
 2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT: a record, not a copy of the code.
 3. goldfish_review: fresh reviewers read only the document. Fix facts in the document; collect real product decisions; note disagreements under Open questions. At most one re-check.
 4. If the user must decide something: ask_user ONCE with all questions, each with options, your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
-5. Build: brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
+5. Build (skill aiw-ci-first): brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
 6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
 7. Whole suite ONCE: before review fixes are committed only changed files' tests; then ci_checks per repository – fix ALL it lists in one round, then failed_only, then a full run.
 8. Learn: durable project facts and lessons with brain_note (ticket-only details: handoff note).
@@ -177,7 +181,7 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
       missing.push(`${p.project_id}: ci_checks FAILS (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} failing tests: ${f.map((x) => x.job).slice(0, 4).join(", ")}) – fix ALL of it (then failed_only, then a full run). A failure that is not this change's must be shown to fail on the base too; if the person must accept it, ask_user`);
       continue;
     }
-    if (!(lc.testJobsPassed?.length) && (lc.testJobsTotal ?? 0) > 0) gaps.push(`${p.project_id}: no CI test job could run on this computer${lc.timedOut?.length ? ` (stopped by the time limit: ${lc.timedOut.join(", ")})` : ""} – the tests are proven only by GitHub CI on the PR`);
+    if (!(lc.testJobsPassed?.length) && (lc.testJobsTotal ?? 0) > 0) gaps.push(`${p.project_id}: no CI test job could run on this computer${lc.timedOut?.length ? ` (stopped before finishing – time limit or memory: ${lc.timedOut.join(", ")})` : ""} – the tests are proven only by GitHub CI on the PR`);
     if ((lc.testJobsTotal ?? 0) === 0) gaps.push(`${p.project_id}: its CI has no test job – only the checks that exist ran`);
   }
   if (!missing.length) return { gaps };
@@ -548,10 +552,86 @@ function briefOf(lead: Task, parts: Task[], context: string): string {
     context,
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     codeStartBlock(lead.data),
+    ciFactsBlock(parts),
     pastNeedsLine(lead.project_id),
     sizeRule(lead.size),
     `## Your first job\nSteps 1–4: understand the ticket (start from the project knowledge below), write the design document, run goldfish_review, then ask_user once if the user must decide something, write the handoff_note, and request_plan_approval.`,
   ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * 3.4.3 (R3): what each repository's CI checks, computed by code from the repository before any coding – the jobs that run
+ * on this computer (with the minutes they took here), the ones GitHub CI alone runs and why, and the GUARD TESTS (tests
+ * that check the whole codebase: inventories, architecture rules, the migration chain), so the builders satisfy them while
+ * building instead of meeting them in CI at the end (KAN-141). Facts only; skill aiw-ci-first says what to do with them.
+ */
+export function ciFactsBlock(parts: Pick<Task, "project_id" | "worktree">[], nearFolders: string[] = [], maxPerRepo = 1600): string {
+  const out: string[] = [];
+  for (const p of parts) {
+    const wt = p.worktree;
+    if (!wt || !fs.existsSync(wt)) continue;
+    try {
+      const lines: string[] = [];
+      const ci = detectCiPipeline(wt);
+      if (!ci?.jobs.length) lines.push("No GitHub CI workflows: the project's own checks and test command run at the pre-PR check.");
+      else {
+        const skipped: SkippedCiJob[] = [];
+        const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(wt), { withServices: true, skipped });
+        const mins = ciJobMinutes(p.project_id);
+        const fmt = (j: { job: string; kinds: string[] }) => `${j.job} (${j.kinds.filter((k) => k !== "other").join("/") || "other"}${mins[j.job] ? `, ~${Math.max(1, Math.round(mins[j.job].minutes))} min here` : ""})`;
+        if (jobs.length) lines.push(`Runs on this computer through ci_checks: ${jobs.map(fmt).join(" · ")}`);
+        if (skipped.length) lines.push(`Only GitHub CI runs: ${skipped.map((x) => `${x.job} (${x.reason})`).join(" · ")}`);
+        const tests = jobs.filter((j) => j.kinds.includes("test"));
+        if (tests.length) lines.push(`Test jobs run as: ${tests.slice(0, 6).map((j) => `${j.job}: \`${j.steps[j.steps.length - 1]?.command ?? ""}\``).join(" · ")}`);
+      }
+      const guards = guardTests(wt, p.project_id, { nearFolders });
+      if (guards.length) lines.push(`Guard tests (they check the WHOLE codebase – a new route, model, migration or setting can break them without touching them; satisfy their rule, run the relevant ones while building):\n${guardTestLines(guards).join("\n")}`);
+      if (lines.length) {
+        const text = `### ${p.project_id}\n${lines.join("\n")}`;
+        out.push(text.length > maxPerRepo ? `${text.slice(0, maxPerRepo - 1)}…` : text);
+      }
+    } catch { /* facts are optional */ }
+  }
+  return out.length ? `## What CI checks (computed from each repository – skill aiw-ci-first)\n${out.join("\n\n")}` : "";
+}
+
+/** The folders the design document's "Files to change" names – guard tests near them rank first. */
+export function designFolders(design: string): string[] {
+  try { return [...new Set(filesFromDesign(design).map((f) => f.split("/").slice(0, -1).join("/")).filter(Boolean))].slice(0, 20); } catch { return []; }
+}
+
+/**
+ * 3.4.3: the ticket's situation right now, said again on every resume and fix turn – facts only, short: per repository
+ * where its CI stands on the current commit and whether its base moved; then the computer's memory and workers.
+ */
+export function situationBlock(parts: Pick<Task, "id" | "project_id" | "worktree" | "data">[]): string {
+  const lines: string[] = [];
+  for (const p0 of parts) {
+    const p = getTask(p0.id) ?? p0;
+    const wt = p.worktree;
+    if (!wt || !fs.existsSync(wt)) continue;
+    try {
+      const head = G.headSha(wt);
+      const lc = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: { job: string; tests: unknown[] }[]; testJobsPassed?: string[]; timedOut?: string[]; failedOnly?: { ok?: boolean; head?: string } };
+      let ci: string;
+      if (!lc.head) ci = "ci_checks not run yet";
+      else if (lc.head !== head) ci = `ci_checks last ran on ${lc.head.slice(0, 8)}, not on the current commit ${head.slice(0, 8)}`;
+      else if (lc.ok) ci = `ci_checks PASSED on the current commit${lc.testJobsPassed?.length ? ` (${lc.testJobsPassed.length} test job${lc.testJobsPassed.length === 1 ? "" : "s"})` : " – no test job ran here"}`;
+      else {
+        const f = lc.failures ?? [];
+        ci = `ci_checks FAILS on the current commit (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} tests)${lc.failedOnly?.head === head ? `; failed_only ${lc.failedOnly.ok ? "passed – now the full run" : "still fails"}` : ""}`;
+      }
+      if (lc.timedOut?.length) ci += `; stopped before finishing – time limit or memory (unproven, not failed): ${lc.timedOut.join(", ")}`;
+      // the base as last fetched (no network here): moved = the branch does not contain it
+      const pr = getProject(p.project_id);
+      const base = pr?.github?.baseBranch ?? "main";
+      const latest = G.git(wt, ["rev-parse", "-q", "--verify", `origin/${base}`], { allowFail: true }).trim();
+      const moved = !!latest && !!p.data.baseSha && latest !== p.data.baseSha && G.git(wt, ["merge-base", latest, "HEAD"], { allowFail: true }).trim() !== latest;
+      lines.push(`- ${p.project_id}: ${ci}${moved ? `; origin/${base} has moved – the next full ci_checks brings it in first` : ""}`);
+    } catch { /* optional */ }
+  }
+  const text = lines.length ? `## Where the ticket stands\n${lines.join("\n")}` : "";
+  return text.length > 1000 ? `${text.slice(0, 999)}…` : text;
 }
 
 /** 3.1 (A2): where the code graph points for this ticket – computed by the code before the session, a starting point to verify. */
@@ -692,6 +772,7 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
     machineRule(),
+    ciFactsBlock(parts, designFolders(design)),
     news,
     handoffBlock(lead.id),
     design ? `## Design document (the parts the build needs; design_doc_section for the rest)\n${design}` : "",
@@ -713,7 +794,7 @@ export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length):
 }
 
 /** What happened while the session slept – the prompt that resumes it. */
-function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }): { text: string; seen: typeof seen } {
+function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }, parts: Task[] = []): { text: string; seen: typeof seen } {
   const lines: string[] = [`${RESUMED_LINE} Start from what you know (the design document: design_doc_outline then the sections you need; the code notes below; \`git status\` in each folder) – do not re-read code that has not changed – then continue.`];
   const clar = (lead.data.clarifications ?? []).slice(seen.clar);
   if (clar.length) lines.push(`## The user's answers\n${clar.map((c: any) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n")}`);
@@ -728,6 +809,7 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
   const a = latestApproval(lead.id, "implement_plan");
   if (a && a.state === "approved" && a.id !== seen.plan) lines.push("## Your plan is APPROVED\nBuild it now (subagents in parallel where it helps), review, verify every criterion, write the handoff_note for the pull-request fixes, then call finish.");
   lines.push(machineRule());   // 2.6.6 (H): free memory changes during the day – say it again on every resume
+  { const sit = situationBlock(parts); if (sit) lines.push(sit); }
   return { text: lines.join("\n\n"), seen: { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length, plan: a?.state === "approved" ? a.id : seen.plan } };
 }
 
@@ -1108,7 +1190,7 @@ export function reusableFixSession(lead: Pick<Task, "data">, now = Date.now()): 
  * The first prompt of a fresh fix session: the job, the whole ticket (2.4), its folders, the handoff, the design sections
  * a fix needs, the team's rules and the code note.
  */
-export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "project_id" | "worktree" | "branch" | "data">[], header: string, notes: string): Promise<string> {
+export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "id" | "project_id" | "worktree" | "branch" | "data">[], header: string, notes: string): Promise<string> {
   const repos = parts.map((p) => `- ${p.project_id}: folder ${p.worktree}, branch ${p.branch}`).join("\n");
   let design = "";
   try { design = sectionsFor(lead.id, "fix"); } catch { design = ""; }
@@ -1124,6 +1206,7 @@ export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "project_id
     handoffBlock(lead.id),
     design ? `## Design document (the parts a fix needs; design_doc_section for the rest)\n${design}` : "",
     rules ? `## The team's rules\n${rules}` : "",
+    situationBlock(parts as Task[]),
     notes,
   ].filter(Boolean).join("\n\n");
 }
@@ -1215,7 +1298,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     let prompt: string; let nextSeen = seen;
     const perPhase = perPhaseSessions(ctx.settings);
     if (state.sessionId) {
-      const r = resumePrompt(lead, seen);
+      const r = resumePrompt(lead, seen, parts);
       const notes = await codeNotesForResume(lead, parts);           // §4: the code note, not a re-read
       prompt = notes ? `${r.text}\n\n${notes}` : r.text;
       nextSeen = r.seen;
@@ -1274,7 +1357,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         mergeData(lead.id, { clarifications: [...(getTask(lead.id)!.data.clarifications ?? []), ...answers.map((a) => ({ questions: [a.question], answer: a.answer, reply: a.answer, by: "bench", at: new Date().toISOString() }))],
           bench: { ...getTask(lead.id)!.data.bench, asked: (getTask(lead.id)!.data.bench?.asked ?? 0) + asked.length } });
         lead = getTask(lead.id)!;
-        const r = resumePrompt(lead, nextSeen);
+        const r = resumePrompt(lead, nextSeen, parts);
         prompt = r.text; nextSeen = r.seen;
         continue;
       }
@@ -1295,7 +1378,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       if (gate.status !== "ok") return gate;
       // no approval needed (your rule / auto mode): build now – in a fresh session (2.3) or the same one ("single")
       { const wait = await afterPlanApproved(ctx, getTask(lead.id)!, parts); if (wait) return wait; }
-      const r = resumePrompt(getTask(lead.id)!, nextSeen);
+      const r = resumePrompt(getTask(lead.id)!, nextSeen, parts);
       state.phase = "build";
       nextSeen = r.seen;
       ctx.save({ lead: { ...(getTask(lead.id)!.data.lead ?? {}), phase: "build", livePhase: "build" } });

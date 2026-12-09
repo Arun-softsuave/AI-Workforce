@@ -176,3 +176,44 @@ export function usageLimitText(...texts: unknown[]): string | undefined {
   const t = texts.map((x) => String(x ?? "")).find((x) => /hit your .{0,20}limit|usage limit (reached|exceeded)|limit (·|-|–) resets|resets \d{1,2}(:\d{2})?\s*(am|pm)/i.test(x));
   return t;
 }
+
+// ------------------------------------------------------------------ 3.4.4: one worker budget for the whole computer
+
+/**
+ * 3.4.4: the parallel test workers are SHARED by every check running on this computer at once (two repositories' CI, two
+ * tickets, a CLI run): each check leases its share – the computer's worker count split between the checks running now –
+ * and gives it back when done. Leases of this service are counted in memory; other processes' leases are files under
+ * the locks folder (a file whose process is gone, or older than 6 hours, no longer counts).
+ */
+const leases = new Map<string, number>();
+const LEASE_MAX_AGE_MS = 6 * 3600_000;
+function leaseDir(): string { return path.join(paths.home(), "locks"); }
+function otherLeases(): number {
+  try {
+    let n = 0;
+    for (const f of fs.readdirSync(leaseDir())) {
+      const m = /^workers-(\d+)-/.exec(f);
+      if (!m || Number(m[1]) === process.pid) continue;
+      const full = path.join(leaseDir(), f);
+      let alive = true;
+      try { process.kill(Number(m[1]), 0); } catch (e: any) { alive = e?.code === "EPERM"; }
+      const old = Date.now() - fs.statSync(full).mtimeMs > LEASE_MAX_AGE_MS;
+      if (alive && !old) n++; else { try { fs.unlinkSync(full); } catch { /* another process tidied it */ } }
+    }
+    return n;
+  } catch { return 0; }
+}
+
+export function leaseTestWorkers(holder: string, total = testWorkers(probe.freeMemBytes())): { workers: number; release(): void } {
+  const id = `${holder.replace(/[^\w.-]+/g, "_").slice(0, 60)}-${Math.random().toString(36).slice(2, 8)}`;
+  leases.set(id, Date.now());
+  const file = path.join(leaseDir(), `workers-${process.pid}-${id}.json`);
+  try { fs.mkdirSync(leaseDir(), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ holder, at: new Date().toISOString() })); } catch { /* counted in memory only */ }
+  const active = leases.size + otherLeases();
+  const workers = Math.max(1, Math.floor(total / Math.max(1, active)));
+  let released = false;
+  return { workers, release() { if (released) return; released = true; leases.delete(id); try { fs.unlinkSync(file); } catch { /* gone */ } } };
+}
+
+/** How many checks hold a worker lease now (this service and other processes). */
+export function activeWorkerLeases(): number { return leases.size + otherLeases(); }

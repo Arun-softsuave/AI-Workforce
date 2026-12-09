@@ -57,6 +57,7 @@ Daily use
   aiw dashboard [--no-open] [--new-token]   Open the live dashboard (one fixed link, this computer only); --new-token
                                     makes a fresh token (old links and saved sign-ins stop working)
   aiw bench [report]                Token and cost baseline: costly steps, agents and tickets
+  aiw bench ci <KEY> [<KEY2>…]       How a ticket's CI went: full runs, fix rounds, pauses, hours, tokens
   aiw bench runs | plan <tickets…> | compare <runA> <runB> | mark <runId> <ticket> yes|no
   aiw items [--all] [<ticket>]      Work items as a tree (epic → ticket → parts), with the job each one runs
   aiw explain <ticket>              Why it is where it is: design document, decisions, merge order, holds, last steps, rules

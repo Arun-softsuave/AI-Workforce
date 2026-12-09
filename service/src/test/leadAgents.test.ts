@@ -66,7 +66,7 @@ test("lead-kit plugin: plugin.json and every skill has name + description frontm
   const kit = path.join(serviceRoot(), "..", "lead-kit");
   const manifest = JSON.parse(fs.readFileSync(path.join(kit, ".claude-plugin", "plugin.json"), "utf8"));
   assert.equal(manifest.name, "aiw-lead-kit");
-  for (const skill of ["aiw-quality-checks", "aiw-criteria-evidence", "aiw-design-check"]) {
+  for (const skill of ["aiw-quality-checks", "aiw-criteria-evidence", "aiw-design-check", "aiw-ci-first"]) {
     const text = fs.readFileSync(path.join(kit, "skills", skill, "SKILL.md"), "utf8");
     const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
     assert.ok(fm, `${skill} has frontmatter`);

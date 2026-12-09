@@ -170,7 +170,7 @@ test("3.4.0: finish passes – with the gap named – when the CI has no test jo
   mergeData(p.id, { leadCi: { ok: true, head, testJobsPassed: [], testJobsTotal: 2, timedOut: ["Tests (a)"] } });
   g = finishGate(lead.id, [getTask(p.id)!]);
   assert.equal(g.refuse, undefined);
-  assert.match(g.gaps.join("\n"), /no CI test job could run on this computer \(stopped by the time limit: Tests \(a\)\)/);
+  assert.match(g.gaps.join("\n"), /no CI test job could run on this computer \(stopped before finishing – time limit or memory: Tests \(a\)\)/);
 });
 
 // ---------------------------------------------------------------- 3.4.1: the order of work, enforced in code

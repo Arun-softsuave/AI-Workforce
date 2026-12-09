@@ -45,7 +45,7 @@ import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPy
 import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
 import { failingTests, ciFailuresText, ciFailuresDoc, failedOnlyCommand, type CiFailure } from "./ciFailures.js";
 import { ciJobMinutes, recordJobMinutes } from "./ciTimings.js";
-import { testWorkers, capTestWorkers, killedForMemory, UsageLimit, usageLimitText } from "./machine.js";
+import { testWorkers, capTestWorkers, killedForMemory, UsageLimit, usageLimitText, machine, leaseTestWorkers } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
 import { ensureProfile, profileOf, decidedRole } from "./testProfile.js";
@@ -989,9 +989,11 @@ async function createStories(ctx: StepCtx, jira: { createIssue: (p: any) => Prom
 export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string, opts: { failedOnly?: boolean } = {}): Promise<string> {
   const chosen = parts.filter((p) => p.worktree && fs.existsSync(p.worktree) && (!repo || p.project_id.toLowerCase() === repo.toLowerCase() || (getProject(p.project_id)?.github?.repo ?? "").toLowerCase().endsWith(repo.toLowerCase())));
   if (!chosen.length) return `No repository "${repo}" in this ticket – use one of: ${parts.map((p) => p.project_id).join(", ")}.`;
+  // 3.4.4: one repository's check – its own text and result (a `continue` inside ends this repository only)
+  const one = async (p0: Task): Promise<{ out: string[]; allOk: boolean }> => {
   const out: string[] = [];
   let allOk = true;
-  for (const p0 of chosen) {
+  do {
     const p = getTask(p0.id) ?? p0;
     const project = getProject(p.project_id);
     const wt = p.worktree!;
@@ -1052,6 +1054,14 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
       mergeData(p.id, { leadCi: { ...(p.data.leadCi ?? {}), failures: r.failures ?? [], failedJobs, failedOnly: { ok: r.ok, head, at: new Date().toISOString() } } });
     } else {
       allOk &&= ok;
+      // 3.4.3: a test failing far from the change is a guard test of this repository – the next ticket gets it before coding
+      if (r.failures?.length) {
+        try {
+          const { noteGuardFailures } = await import("../brain/guardTests.js");
+          const changed = G.changedFiles(wt, getTask(p.id)!.data.baseSha);
+          noteGuardFailures(p.project_id, r.failures.flatMap((f) => (f.person ? [] : f.tests.map((t) => t.file ?? "").filter(Boolean))), changed, testsForChange(wt, changed, 200), jiraKey(lead) || lead.source_ref || lead.id);
+        } catch { /* a lesson never breaks the check */ }
+      }
       mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000), failures: r.failures ?? [], failedJobs,
         testJobsPassed: r.testJobsPassed ?? [], testJobsTotal: r.testJobsTotal ?? 0, ...(r.timedOut?.length ? { timedOut: r.timedOut } : {}), preexisting: r.preexisting ?? [] } });
     }
@@ -1073,7 +1083,18 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
       r.preexisting?.length ? `Already failing on the base branch (not caused by this change):\n${r.preexisting.map((x) => `- ${x}`).join("\n")}` : "",
       ...notes,
     ].filter(Boolean).join("\n"));
-  }
+  } while (false);
+  return { out, allOk };
+  };
+  // 3.4.4: the repositories' CI at the same time when this computer has the memory for each (the browser and the shared
+  // test database still go one at a time through their locks); otherwise one after another, as before
+  const minGb = Number(loadSettings().limits?.minFreeGbForHeavy ?? 2.5) || 0;
+  const together = chosen.length > 1 && machine().freeMemBytes() >= chosen.length * minGb * 2 ** 30;
+  const results: { out: string[]; allOk: boolean }[] = [];
+  if (together) results.push(...await Promise.all(chosen.map(one)));
+  else for (const p0 of chosen) results.push(await one(p0));
+  const out = results.flatMap((r) => r.out);
+  const allOk = results.every((r) => r.allOk);
   return `${allOk ? "ci_checks: PASSED" : "ci_checks: NOT PASSED"}\n\n${out.join("\n\n")}`;
 }
 
@@ -1225,6 +1246,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const timedOut: string[] = [];
   const isTestJob = (j: (typeof jobs)[number]) => j.kinds.includes("test");
   const minutesOf = ciJobMinutes(ctx.project.id);
+  // 3.4.4: this check's share of the computer's test workers (other checks running now get theirs)
+  const lease = leaseTestWorkers(`${ctx.task.id}-${path.basename(wt)}`);
   try {
     for (const [ji, job] of ordered.entries()) {
       liveLine(ctx, "checks", `CI job "${job.job}" (${ji + 1} of ${ordered.length})`, Math.round((ji / Math.max(1, ordered.length)) * 100));
@@ -1261,7 +1284,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           const browser = isBrowserCommand(wt, s.command);
           // 2.6.7: parallel test workers that fit this computer's free memory (the result is the same with fewer workers,
           // so the cache key keeps CI's own command); a run killed for lack of memory runs once more with half
-          let workers = testWorkers();
+          let workers = lease.workers;
           const run = async (cmd: string, cache: boolean) => {
             const once = (w: number) => {
               const capped = capTestWorkers(cmd, w);
@@ -1273,10 +1296,17 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
               workers = Math.max(1, Math.floor(workers / 2));
               ran.push(`CI ${job.job}: killed for lack of memory – once more with ${workers} worker${workers === 1 ? "" : "s"}`);
               res = await once(workers);
+              // 3.4.4: killed again with fewer workers – once more ALONE (one worker); still killed: the computer, not the code
+              if (res.code !== 0 && killedForMemory(res.output, res.code) && workers > 1) {
+                workers = 1;
+                ran.push(`CI ${job.job}: killed for lack of memory again – once more with 1 worker`);
+                res = await once(1);
+              }
+              if (res.code !== 0 && killedForMemory(res.output, res.code)) return { ...res, memoryKilled: true };
             }
             return res;
           };
-          let r: { code: number; output: string; timedOut?: boolean } = { code: 1, output: "" };
+          let r: { code: number; output: string; timedOut?: boolean; memoryKilled?: boolean } = { code: 1, output: "" };
           // 3.3.3 (failed_only): this job's failing step on only the tests that failed – never recorded as the job's pass
           const target = opts.targets?.[job.job.trim().toLowerCase()];
           if (target && target.step === si && target.command !== s.command) {
@@ -1296,6 +1326,11 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             if (r.timedOut) {
               timedOut.push(job.job);
               notRun.push(`${job.job} (stopped by its time limit after ${Math.round(jobLimit / 60_000)} min before it finished – unproven, not a failure of the change; GitHub CI runs it)`);
+              break;
+            }
+            if (r.memoryKilled) {
+              timedOut.push(job.job);
+              notRun.push(`${job.job} (killed – out of memory on this computer, even with 1 worker; unproven, not a failure of the change; GitHub CI runs it)`);
               break;
             }
             const scan = job.kinds.includes("security");
@@ -1354,7 +1389,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
         if (!targeted) recordJobMinutes(ctx.project.id, job.job, (Date.now() - jobStart) / 60_000, isTestJob(job));
       }
     }
-  } finally { G.cleanCheckOutputs(wt); }
+  } finally { G.cleanCheckOutputs(wt); lease.release(); }
   const testJobsTotal = jobs.filter(isTestJob).length + skippedJobs.filter((j) => j.kinds.includes("test")).length;
   const proof = { testJobsPassed, testJobsTotal, ...(timedOut.length ? { timedOut } : {}) };
   if (!failures.length) return { ok: true, output: "", ran, notRun, preexisting, ...proof };
