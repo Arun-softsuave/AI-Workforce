@@ -122,7 +122,13 @@ export function capTestWorkers(cmd: string, max: number): { command: string; env
 
 /** Did a test run die for lack of memory (killed workers, heap out of memory, exit 137)? */
 export function killedForMemory(output: string, code: number): boolean {
-  return code === 137 || code === 134 || /\bKilled\b|MemoryError|out of memory|heap out of memory|ENOMEM|worker '?gw\d+'? crashed|node down: Not properly terminated|replacing crashed worker|Worker terminated due to reaching memory limit|signal SIGKILL/i.test(output);
+  if (code === 137 || code === 134) return true;
+  // the runner or the system says a process died (never words a test's own output could contain)
+  if (/heap out of memory|ENOMEM|worker '?gw\d+'? crashed|node down: Not properly terminated|replacing crashed worker|Worker terminated due to reaching memory limit|signal SIGKILL|^\s*Killed\s*$/im.test(output)) return true;
+  // 3.4.6 (B14): "MemoryError" / "out of memory" count only when the runner reported no ordinary test failures – a test
+  // that checks or raises MemoryError and fails is a failure of the code, not this computer
+  if (/MemoryError|out of memory/i.test(output)) return !/\b\d+ (failed|failing|failures?)\b|^FAILED |^\s*(✕|×|✗) |Tests?:\s+\d+ failed|--- FAIL:|^test result: FAILED|AssertionError/im.test(output);
+  return false;
 }
 
 /** A Claude usage / rate limit – continuing would only fail again. */

@@ -427,6 +427,14 @@ export async function toolDecide(args: ToolArgs, ctx: ToolCtx): Promise<ToolResu
     // D4: approve + a small change, without another round
     const change = (args.text ?? "").trim();
     if (change.length < 3) return asking(`What should I change for ${ref}?`);
+    // 3.4.6 (B2): only a plan (or requirements) approval applies a change itself – for any other approval (the PR above
+    // all) "yes, but change X" is the change made first, then asked again: nothing went out without it
+    const pendingAction = p.approvals.find((x) => x.task.id === t.id)?.approval.action;
+    const { REPLAN_ACTIONS } = await import("../approvals/approvals.js");
+    if (pendingAction && !REPLAN_ACTIONS.has(pendingAction)) {
+      const r = await decideAndApply(ref, "rejected", ctx.who, (ctx.channel ?? "teams-personal") as any, `Make this change first, then ask again: ${change}`);
+      return said(r.ok ? `✏️ Got it – making your change to ${ref} first: "${truncate(change, 120)}". It comes back here before anything goes out.` : r.message, r.ok);
+    }
     mergeData(t.id, { planChanges: [...(t.data.planChanges ?? []), { text: change, by: ctx.who, at: new Date().toISOString() }] });
     try { const { addDecision } = await import("../knowledge/designDoc.js"); addDecision(t.id, "Change asked when approving", change, ctx.who); } catch { /* no design document yet */ }
     // the plan is made again WITH the change (once), then building starts – no second approval round

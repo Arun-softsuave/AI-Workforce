@@ -273,9 +273,14 @@ export async function tick(): Promise<void> {
     try { resumeWhenCleared("tick"); } catch (e: any) { logger.error("auto-resume failed", { error: e.message }); }
     // Paused = no AI work at all: new tickets are only recorded (DETECTED) and triaged after resume.
     if (isPaused()) return;
-    for (const t of listTasks({ states: ["DETECTED"], limit: 10 })) {
+    // 3.4.6 (B9): up to 10 triaged per pass, counted AFTER the ones taken over or waiting a backoff are left out (ten of
+    // those no longer starve every new ticket)
+    let triaged = 0;
+    for (const t of listTasks({ states: ["DETECTED"] })) {
+      if (triaged >= 10) break;
       if (t.data.takenOver && !t.data.handedBack) continue;             // you took it over
       if (t.data.triageRetryAt && Date.parse(t.data.triageRetryAt) > Date.now()) continue;   // 2.4: a failed triage waits its backoff
+      triaged++;
       try { await triageTask(t); } catch (e: any) { logger.error("triage failed", { task: t.id, error: e.message }); }
     }
     wakeLeads();
@@ -826,8 +831,11 @@ export function refreshTask(ref: string): Task | undefined {
   if (t.playbook === "dev-claude") {
     // every changed part re-runs its final checks; the lead asks for one new approval
     for (const p of partsOf(t.id).filter((x) => x.state === "PART_READY")) {
-      updateTask(p.id, { playbook: "claude-part-finish", step_index: 0 });
+      // 3.4.6 (B3): like claude_handback – a new run, and the part's old waiting job (another recipe) is closed, so the
+      // kernel starts a fresh final-checks job (otherwise the part sat QUEUED behind it and the lead waited for ever)
+      updateTask(p.id, { playbook: "claude-part-finish", step_index: 0, run_no: p.run_no + 1 });
       transition(p.id, "QUEUED", "refresh with its lead");
+      try { stopItemJobs(p.id, "replaced by the final checks (refresh)"); } catch { /* engine v1: no jobs */ }
     }
     updateTask(t.id, { step_index: Math.max(0, stepIndex(getPlaybook("dev-claude"), "integration_check")) });
     return transition(t.id, "QUEUED", "refresh after stale approval");

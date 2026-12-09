@@ -25,6 +25,9 @@ export function setSenders(s: Partial<Record<Channel, Sender>>): void { channelI
 
 export function channelsFor(kind: string, s: Settings): Channel[] {
   const primary = s.notifications.primary;
+  // 3.4.6 (B12): a connector that is down may be the primary channel itself (Teams) – this alert always also reaches the
+  // desktop, "exclusive" included, or a dead Teams would be reported only through Teams
+  if (kind === "connector_problem") return dedupe([...(s.notifications.perKind?.[kind] ?? [primary === "inbox" ? "desktop" : primary]), "desktop"]);
   if (s.notifications.exclusive) return dedupe([primary]);            // one channel for everything (e.g. Teams only)
   const custom = s.notifications.perKind?.[kind];
   if (custom?.length) return dedupe(custom);

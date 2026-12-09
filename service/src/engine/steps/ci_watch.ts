@@ -81,6 +81,7 @@ export function endCiWatch(itemId: string, error?: string): void {
 type CiState =
   | { at: "closed"; merged: boolean }
   | { at: "running"; sha: string }
+  | { at: "none"; sha: string; url: string }
   | { at: "green"; sha: string; checks: CiCheck[]; url: string; headRef: string }
   | { at: "red"; sha: string; failed: CiCheck[]; stuck: boolean; url: string; headRef: string };
 
@@ -95,6 +96,8 @@ async function ciState(w: CiWatch): Promise<CiState | undefined> {
   const age = Date.now() - Date.parse(w.since ?? nowIso());
   if (!checks.length && age < NO_RUNS_GRACE_MS) return { at: "running", sha };
   if (checks.some((c) => c.state === "pending") && age < PENDING_LIMIT_MS) return { at: "running", sha };
+  // 3.4.6 (B15): the grace time passed and GitHub shows no check at all – that is not "green"
+  if (!checks.length) return { at: "none", sha, url: pr.url };
   const failed = checks.filter((c) => c.state !== "passed");
   if (!failed.length) return { at: "green", sha, checks, url: pr.url, headRef: pr.headRef };
   return { at: "red", sha, failed, stuck: failed.every((c) => c.state === "pending"), url: pr.url, headRef: pr.headRef };
@@ -117,6 +120,16 @@ export const CI_WATCH_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
     if (st.at === "closed") return { status: "done", note: st.merged ? "PR merged" : "PR closed" };
     if (st.sha !== w.sha) ctx.save({ ciwatch: { ...w, sha: st.sha } });
     if (st.at === "running") return { status: "wait", state: "PART_READY", note: "CI running" };
+    if (st.at === "none") {
+      // a repository whose workflows run on pull requests: CI never started (Actions off, a workflow error, a filter)
+      const expected = !!getProject(w.projectId)?.conventions?.ci?.jobs?.some((j) => j.onPullRequest);
+      if (!expected) return { status: "done", note: "no CI checks on this repository" };
+      await notify({ kind: "failed", taskId: ctx.task.id, taskRef: ref, dedupeKey: `ci-none:${w.repo}#${w.num}:${st.sha}`,
+        title: `⚠️ No CI ran on PR #${w.num}`,
+        body: `${ref}: the repository's workflows run on pull requests, but GitHub shows no checks after ${Math.round(NO_RUNS_GRACE_MS / 60_000)} min – GitHub Actions may be off, or a workflow failed to start. Please take a look.`, url: st.url });
+      audit("service", "fix.ci_none", ctx.task.id, { repo: w.repo, num: w.num, sha: st.sha });
+      return { status: "done", note: "no CI checks ran – handed to you" };
+    }
     if (st.at === "green") {
       await notify({ kind: "info", taskId: ctx.task.id, taskRef: ref, dedupeKey: `ci-green:${w.repo}#${w.num}:${st.sha}`,
         title: `✅ ${ciGreenText(w.num, st.checks.length, w.fixed)}`, body: `${ref} · ${st.headRef} · nothing merged.`, url: st.url });

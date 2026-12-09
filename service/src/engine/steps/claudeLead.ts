@@ -285,7 +285,8 @@ async function hasFigmaFrames(lead: Task): Promise<boolean> {
  * design-checker only when the ticket has Figma frames. Every helper carries the authorship rule word for word.
  */
 export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean,
-  opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number; /** 3.3 (B1): each repository's rules card */ rulesCards?: { repo: string; card: string }[] } = {}): Record<string, any> {
+  opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number; /** 3.3 (B1): each repository's rules card */ rulesCards?: { repo: string; card: string }[];
+    /** 3.4.6 (B5): the repositories' run_tests tools – a helper that must cite a test it ran (criteria, review) can run one */ testTools?: string[] } = {}): Record<string, any> {
   const readOnly = ["Read", "Grep", "Glob", "Skill"];
   const agents: Record<string, any> = {};
   // 3.2 (Step 4): routine building on sonnet for S/M tickets (one or more repositories – the user's choice, 1 Dec); L keeps
@@ -295,7 +296,9 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     if (mode === "chat" && !(a.tools && a.tools.every((t) => readOnly.includes(t)))) continue;
     if (name === "design-checker" && !figma) continue;
     // 3.2 (Step 2): helpers with a fixed tool list also get the graph and section reads (the others inherit every tool)
-    const tools = a.tools && opts.eff?.readGuard ? [...a.tools, ...HELPER_READ_TOOLS] : a.tools;
+    let tools = a.tools && opts.eff?.readGuard ? [...a.tools, ...HELPER_READ_TOOLS] : a.tools;
+    // 3.4.6 (B5): a fixed-list helper with a shell is asked for evidence it ran – the shell test rule sends it to run_tests
+    if (tools && tools.includes("Bash") && opts.testTools?.length) tools = [...tools, ...opts.testTools.filter((t) => !tools!.includes(t))];
     const builder = name === "backend-dev" || name === "frontend-dev";
     const model = builder && cheapBuilders ? "sonnet" : a.model;
     agents[name] = { description: a.description, prompt: `${a.prompt}${builder ? builderCheatSheet(opts.rulesCards) : ""}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
@@ -940,7 +943,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   });
   const { readRulesCard } = await import("../../brain/rulesCard.js");
   const rulesCards = parts.map((p) => ({ repo: p.project_id, card: readRulesCard(p.project_id) ?? "" }));
-  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards });
+  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards, testTools: allowed.filter((n) => /__run_tests$/.test(n)) });
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
   // Skill: the lead-kit checklists load only when used (without it in the list, dontAsk mode refuses them)
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];

@@ -57,7 +57,7 @@ export function ciFailuresDoc(repo: string, head: string, failures: CiFailure[])
   const lines = [`# CI failures – ${repo} at ${head.slice(0, 8)}`, "", ciFailuresHeading(failures), "",
     "Fix ALL of these in one round. This list is complete: every CI job ran. Do not look for more failures by running other folders.", ""];
   for (const f of failures) {
-    lines.push(`## ${f.job}${f.person ? " (a person's check – reported, not fixed by the agent)" : ""}`, "", `Command (runs on the PR): \`${f.command}\``, "");
+    lines.push(`## ${f.job}${f.person ? " (a person's check – reported, not fixed by the agent)" : ""}`, "", f.step < 0 ? `Checked before the CI jobs${/\s/.test(f.command) ? `: \`${f.command}\`` : ""}` : `Command (runs on the PR): \`${f.command}\``, "");
     const byFile = new Map<string, CiFailure["tests"]>();
     for (const t of f.tests) {
       const file = t.file ?? (/^([^:\s]+\.\w+)::/.exec(t.id)?.[1]) ?? "(file not named)";

@@ -157,7 +157,8 @@ test("quiet hours: non-urgent messages wait; one catch-up after, then each quest
   await notify({ kind: "pr_created", taskRef: "KAN-61", dedupeKey: "3", title: "🚀 KAN-61 PR #12 raised", body: "" }, night);
   await notify({ kind: "approval_needed", taskRef: "KAN-62", approvalId: "ap9", dedupeKey: "ap9", title: "KAN-62 ready – raise the PR?", body: "b" }, night);
   const urgent = await notify({ kind: "connector_problem", title: "Jira login expired", body: "reconnect", urgent: true }, night);
-  assert.deepEqual(urgent.delivered, ["teams-personal"]);
+  // 3.4.6 (B12): a connector problem also reaches the desktop (the channel that is down may be the primary one)
+  assert.deepEqual(urgent.delivered, ["teams-personal", "desktop"]);
   assert.equal(sent.length, 1);
   assert.equal(await flushNotifications(new Date(2026, 10, 18, 3, 0)), 0, "still quiet");
   await flushNotifications(new Date(2026, 10, 18, 8, 0));

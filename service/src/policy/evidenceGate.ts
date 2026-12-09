@@ -19,6 +19,17 @@ export interface Gap { id: string; text: string; source: GapSource; criterion?: 
 
 const norm = (s: string) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
+/**
+ * 3.4.6 (B1): does a criterion's evidence (the lead's free text) name something that RAN and passed – a test id, a passing
+ * test or CI run, a live request or click? A file:line read alone, an empty text or "not proven / unverified" does not.
+ */
+export function criterionProven(evidence: unknown): boolean {
+  const e = String(evidence ?? "").trim();
+  if (!e) return false;
+  if (/\b(not|never|un)[ -]?(proven|verified|tested|run)\b|\bunverified\b|\buntested\b|\bno test\b|\bfail(s|ed|ing)?\b|\btimed out\b|\bskipped\b/i.test(e)) return false;
+  return /::|(test|spec)[\w.:/-]*\b[^.]*\b(pass(ed|es)?|green|ok)\b|\b(pass(ed|es)?|green)\b[^.]*\b(test|spec|ci|job)s?\b|\bci_checks\b[^.]*\bpass|\blive\b[^.]*\b(2\d\d|ok|pass|returned|showed)\b|\b(GET|POST|PUT|PATCH|DELETE) \/\S+[^.]*\b2\d\d\b/i.test(e);
+}
+
 /** A stable id for a gap (the same admission found again keeps its id, so an accepted gap stays accepted). */
 export const gapId = (source: GapSource, text: string): string => `g-${sha256(`${source}:${norm(text)}`).slice(0, 8)}`;
 
@@ -68,6 +79,15 @@ export function prEvidenceBlockers(d: Record<string, any> | undefined | null, se
   // a review finding is also a gap (source "review") – it is counted once, in the findings line above
   const gaps = (Array.isArray(d.gaps) ? d.gaps : []).filter((g: Gap) => g && !g.accepted && g.text && g.source !== "review");
   if (gaps.length) out.push(`${gaps.length} admitted gap${gaps.length > 1 ? "s" : ""} not accepted (${gaps.slice(0, 2).map((g: Gap) => `${q(g.text, 70)}${g.ref ? ` at ${g.ref}` : ""}`).join("; ")})`);
+  // 3.4.6 (B1): the Ticket Lead's own finish (no criteria_verify step on that path) – its gaps ("NOT PROVEN – ci_checks
+  // fails" included) and the criteria its evidence does not prove count the same way, until you accept them
+  const lr = d.leadResult;
+  if (lr && !d.criteriaVerify?.at) {
+    const leadGaps = (Array.isArray(lr.gaps) ? lr.gaps : []).map((g: any) => String(g ?? "").trim()).filter(Boolean);
+    if (leadGaps.length) out.push(`${leadGaps.length} gap${leadGaps.length > 1 ? "s" : ""} the lead reported (${leadGaps.slice(0, 2).map((g: string) => q(g, 70)).join("; ")})`);
+    const weak = (Array.isArray(lr.criteria) ? lr.criteria : []).filter((c: any) => c && String(c.criterion ?? "").trim() && !criterionProven(c.evidence));
+    if (weak.length) out.push(`${weak.length} acceptance criteri${weak.length > 1 ? "a" : "on"} without a test or check that ran (${weak.slice(0, 2).map((c: any) => q(c.criterion, 70)).join("; ")})`);
+  }
   // F3 convention: ran:false + ok:true = not applicable; ran:false + ok:false = could not run (cause); ran:true + ok:false = a check failed
   const live = d.liveVerify;
   if (live && live.ok === false && !d.criteriaVerify?.liveAccepted) {

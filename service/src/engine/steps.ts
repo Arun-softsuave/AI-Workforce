@@ -177,6 +177,22 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
  * linked tickets, sub-tasks, attachments, priority / labels; the assignee's ANSWERS come right after the header and are
  * never cut; when the text is over `max`, the description is shortened first (start + end kept), then the comments.
  */
+/**
+ * 3.4.6 (B17): may the change name Claude / Anthropic as a product? Yes when the ticket asks for it or the base code
+ * already uses it (an SDK import, a model id) outside hidden folders and docs – authorship phrases stay blocked anyway.
+ */
+export function productNamesAllowed(ctx: StepCtx, wt: string): boolean {
+  if (/(claude|anthropic)/i.test(ticketText(ctx.task))) return true;
+  const base = ctx.task.data.baseSha as string | undefined;
+  if (!base) return false;
+  const kept = ctx.task.data.productNames as { base?: string; allowed?: boolean } | undefined;
+  if (kept?.base === base) return !!kept.allowed;
+  const found = G.git(wt, ["grep", "-I", "-i", "-l", "-w", "-E", "(anthropic|claude-[a-z0-9.-]+|claude_[a-z_]+)", base, "--", ".",
+    ":(exclude,glob).*/**", ":(exclude,glob)**/.*/**", ":(exclude,glob)**/*.md"], { allowFail: true }).trim();
+  ctx.save({ productNames: { base, allowed: !!found } });
+  return !!found;
+}
+
 export function ticketText(t: Task, max = Infinity): string {
   const k = t.data.ticket ?? {};
   const seen = new Set<string>();
@@ -821,7 +837,10 @@ async function resolveBaseConflict(ctx: StepCtx, wt: string, baseRef: string, ba
   // lock files last: re-locked against the manifest the agent just merged
   const stuckLocks = locks.filter((l) => !regenerateLockfile(wt, l));
   if (stuckLocks.length) return abort(`these conflicted files must be resolved by you: ${stuckLocks.map((l) => `${l} (lock file – its package manager could not re-lock it here)`).join("; ")}`);
-  if (attributionInDiff(G.git(wt, ["diff", "HEAD", "--", ...names], { allowFail: true })).length) return abort("the resolution mentioned AI authorship");
+  { const resolution = G.git(wt, ["diff", "HEAD", "--", ...names], { allowFail: true });
+    if (attributionInDiff(resolution).length) return abort("the resolution mentioned AI authorship");
+    // 3.4.6 (B10): a resolution may run after your PR approval – it never brings in something that looks like a secret
+    if (scanDiff(resolution).length) return abort("the resolution adds something that looks like a secret"); }
   try { G.git(wt, ["add", "-A"]); } catch (e: any) { return abort(`git could not stage the resolution: ${truncate(String(e?.message ?? e), 200)}`); }
   const done = commitMerge(wt, msg, baseRef);
   if (!done.ok) return abort(done.reason);
@@ -865,11 +884,13 @@ export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok:
  * had the same number and everything ran again. A conflict is NEVER resolved here (no coding agent inside a lead tool
  * call): the merge is undone and the lead gets the conflicted files to resolve itself. moved: new base commits came in.
  */
-export async function syncBaseForLead(ctx: StepCtx, wt: string): Promise<{ moved: boolean; baseBranch: string; conflict?: string[]; why?: string }> {
+export async function syncBaseForLead(ctx: StepCtx, wt: string): Promise<{ moved: boolean; baseBranch: string; conflict?: string[]; why?: string; fetchFailed?: string }> {
   const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
   if (ctx.task.data.bench) return { moved: false, baseBranch };
-  let latest: { ref: string; sha: string };
+  let latest: { ref: string; sha: string; fetchFailed?: string };
   try { latest = G.resolveBase(ctx.project.local.path, baseBranch); } catch { return { moved: false, baseBranch }; }
+  // 3.4.6 (B16): the latest base could not be fetched – said, never silently checked against an older copy
+  if (latest.fetchFailed) return { moved: false, baseBranch, fetchFailed: latest.fetchFailed };
   if (!latest.sha || latest.sha === ctx.task.data.baseSha) return { moved: false, baseBranch };
   // already in the branch (a merge by hand): only the record moves
   if (G.git(wt, ["merge-base", latest.sha, "HEAD"], { allowFail: true }).trim() === latest.sha) { ctx.save({ baseSha: latest.sha }); return { moved: false, baseBranch }; }
@@ -1013,6 +1034,7 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
         allOk = false; continue;
       }
       if (sync.moved) notes.push(`Brought in the latest ${sync.baseBranch} first (it had moved) – this run checks the branch with it.`);
+      if (sync.fetchFailed) notes.push(`Could not fetch the latest ${sync.baseBranch} (${truncate(sync.fetchFailed, 120)}) – this run checks against the copy this computer already had.`);
       // 3.4.1: after a failing run, only the tests that failed run first (minutes), then the full run (KAN-141: the lead went
       // straight to two more full runs of 95 and 118 min). Twice in a row on the same commit runs anyway – never a loop.
       const head0 = G.headSha(wt);
@@ -1172,18 +1194,27 @@ export interface ChecksResult { ok: boolean; output: string; ran: string[]; need
   testJobsTotal?: number }
 /** 3.3.3: a failed job's step run again on only the tests that failed (ci_checks failed_only) – keyed by job name, lower case. */
 export type CiTargets = Record<string, { step: number; command: string }>;
+/** 3.4.6 (B4): the names of what is checked before the CI jobs – listed with the CI failures, step -1 */
+export const PRE_CHECK_JOBS = { attribution: "No AI mentions", config: "Team check settings", team: "Team check" } as const;
 async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[]; firstJobs?: string[]; targets?: CiTargets } = {}): Promise<ChecksResult> {
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
   const ran: string[] = [];
   const notRun: string[] = [];
   const preexisting: string[] = [];
-  const marks = attributionInDiff(G.diffAgainst(wt, ctx.task.data.baseSha));
+  // 3.4.6 (B4): what fails before the CI jobs (AI mentions, the team's check settings, the team's own checks) is
+  // collected and the CI jobs still run – ONE complete list, never "fix the lint, then find the tests one run later"
+  const preFailures: CiFailure[] = [];
+  const preTimedOut: string[] = [];
+  const marks = attributionInDiff(G.diffAgainst(wt, ctx.task.data.baseSha), { allowNames: productNamesAllowed(ctx, wt) });
   if (marks.length) {
-    return { ok: false, output: `Remove every mention of Claude / AI / AI Workforce from the code and comments (hard rule):\n${marks.slice(0, 10).map((m) => `${m.file}: ${m.line}`).join("\n")}`, ran: ["no-ai-attribution"] };
+    ran.push("no-ai-attribution");
+    preFailures.push({ job: PRE_CHECK_JOBS.attribution, step: -1, command: "no-ai-attribution", tests: [],
+      text: `Remove every mention of Claude / AI / AI Workforce from the code and comments (hard rule):\n${marks.slice(0, 10).map((m) => `${m.file}: ${m.line}`).join("\n")}` });
   }
   // the team's lint / format / type / test / CI settings are not the agent's to change (19 Nov: a fix edited
   // eslint.config.mjs to get past a failing check) – put back unless the ticket or plan asks for it
-  { const back = revertProtectedConfig(ctx, wt); if (back.length) return { ok: false, output: `You changed the team's check settings, which is not allowed – they were put back: ${back.join(", ")}. Make the code pass the checks as they are (if a check itself is wrong, say so in your summary instead).`, ran: ["protected-config"] }; }
+  { const back = revertProtectedConfig(ctx, wt); if (back.length) { ran.push("protected-config"); preFailures.push({ job: PRE_CHECK_JOBS.config, step: -1, command: "protected-config", tests: [],
+    text: `You changed the team's check settings, which is not allowed – they were put back: ${back.join(", ")}. Make the code pass the checks as they are (if a check itself is wrong, say so in your summary instead).` }); } }
   // like a fresh CI checkout: nothing an earlier check produced (reports, build output) is checked by the next one
   G.cleanCheckOutputs(wt);
   excludeTestOutputs(wt);
@@ -1195,8 +1226,10 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
     ran.push(raw);
     // 21 Nov (B4): a check that passed on exactly this code is not run again
     const r = await G.runCommand(cmd, wt, 10 * 60_000, {}, { cacheKey: "check" });
-    // only the errors with file:line (compact), not the whole log
-    if (r.code !== 0) return { ok: false, output: `$ ${raw}\n${compactOutput(r.output, r.code).text}`, ran };
+    // a check stopped by its time limit is unproven (this computer was slow), never broken code
+    if (r.timedOut) { preTimedOut.push(`${PRE_CHECK_JOBS.team}: ${raw}`); continue; }
+    // only the errors with file:line (compact), not the whole log – collected, the CI jobs still run (3.4.6, B4)
+    if (r.code !== 0) preFailures.push({ job: `${PRE_CHECK_JOBS.team}: ${truncate(raw, 80)}`, step: -1, command: raw, tests: [], text: `$ ${raw}\n${compactOutput(r.output, r.code).text}` });
   }
   // the repository's own CI jobs, exactly as CI runs them – read from THIS branch's workflows – so a PR goes out only
   // when they already pass here (19 Nov: CI ran `mypy app/`, an E2E suite and a regression eval the plugin had not)
@@ -1231,7 +1264,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
     .filter((j) => !skip.has(j.job.trim().toLowerCase()) && (!only || only.has(j.job.trim().toLowerCase())));
   const done = new Set<string>();
   // 3.3.3: every CI job runs and every failure is collected (GitHub runs them all) – never only the first failing job's
-  const failures: CiFailure[] = [];
+  const failures: CiFailure[] = [...preFailures];
   const person: { job: string; output: string; report?: string }[] = [];
   // a step that failed in one job is not run again by a later job: that job is named as blocked by it
   const failedSteps = new Map<string, string>();
@@ -1243,7 +1276,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const shown = (s: { command: string; cwd?: string }) => (s.cwd ? `(in ${s.cwd}) ${s.command}` : s.command);
   const browserSpecs = opts.browserSpecsFirst ? browserSpecsForChange(wt, G.changedFiles(wt, ctx.task.data.baseSha)) : [];
   const testJobsPassed: string[] = [];
-  const timedOut: string[] = [];
+  const timedOut: string[] = [...preTimedOut];
   const isTestJob = (j: (typeof jobs)[number]) => j.kinds.includes("test");
   const minutesOf = ciJobMinutes(ctx.project.id);
   // 3.4.4: this check's share of the computer's test workers (other checks running now get theirs)
@@ -2288,6 +2321,13 @@ async function requestLeadApproval(ctx: StepCtx): Promise<StepResult> {
   {
     // F2 + rails: directives and settings decide whether the PRs wait for you; rails (secrets, protected branches) refuse
     const files = parts.flatMap((p) => (p.worktree && p.data.baseSha ? G.changedFiles(p.worktree, p.data.baseSha) : []));
+    // 3.4.6 (B10): each repository's branch and its secret count reach the rails, like the single-repository path
+    for (const p of parts) {
+      const proj = getProject(p.project_id) ?? ctx.project;
+      const secrets = p.worktree && p.data.baseSha ? scanDiff(G.diffAgainst(p.worktree, p.data.baseSha)) : 0;
+      const one = canCreatePr(ctx.task.id, { branch: p.branch ?? undefined, base: proj.github?.baseBranch, files: p.worktree && p.data.baseSha ? G.changedFiles(p.worktree, p.data.baseSha) : [], secrets }, { settings: ctx.settings, project: proj });
+      if (one.verdict === "deny") return { status: "fail", reason: `${p.project_id}: ${one.reason}` };
+    }
     const g = canCreatePr(ctx.task.id, { files, base: ctx.project.github?.baseBranch }, { settings: ctx.settings, project: ctx.project });
     if (g.verdict === "deny") return { status: "fail", reason: g.reason };
     // 1.3 F2: skipping the PR approval never skips open evidence (unproven criteria, unaccepted gaps, a failed live check)
@@ -2434,7 +2474,9 @@ export const STEPS: Record<string, StepFn> = {
     const baseBranch = stacked ?? ctx.project.github?.baseBranch ?? "main";
     // 3.2 (bench): every run of a bench starts from the same frozen commit of the base branch
     const frozen = bench?.base?.[ctx.project.id];
-    const base = frozen ? { sha: frozen, ref: frozen } : G.resolveBase(repo, baseBranch);
+    const base: { sha: string; ref: string; fetchFailed?: string } = frozen ? { sha: frozen, ref: frozen } : G.resolveBase(repo, baseBranch);
+    // 3.4.6 (B16): the workspace is built on the clone's older copy of the base – said, so it is never a silent surprise
+    if (base.fetchFailed) { logger.warn("prepare_workspace: base fetch failed – using the local copy", { repo, base: baseBranch, error: base.fetchFailed }); liveLine(ctx, "workspace", `could not fetch the latest ${baseBranch} – starting from this computer's copy`); }
     if (stacked) ctx.save({ stackBase: { ...(ctx.task.data.stackBase ?? {}), branch: stacked } });
     if (ctx.task.worktree && fs.existsSync(ctx.task.worktree) && ctx.task.data.baseSha) return { status: "ok", note: "workspace reused" };
     const key = jiraKey(ctx.task) || ctx.task.id;                    // branch names use the plain ticket key (no "@repo" suffix)
@@ -2945,7 +2987,7 @@ export const STEPS: Record<string, StepFn> = {
     }
     if (!reuse) ctx.save({ prepublishPrep: { head: G.headSha(wt), base: ctx.task.data.baseSha, outOfScope, stray, at: new Date().toISOString() } });
     const diff = G.diffAgainst(wt, ctx.task.data.baseSha);
-    const marks = attributionInDiff(diff);
+    const marks = attributionInDiff(diff, { allowNames: productNamesAllowed(ctx, wt) });
     if (marks.length) return { status: "fail", reason: `Hard rule: the change mentions Claude/AI authorship – ${marks.slice(0, 5).map((m) => `${m.file}: "${m.line}"`).join("; ")}` };
     const log = G.git(wt, ["log", "--format=%an <%ae>%n%B", `${ctx.task.data.baseSha}..HEAD`], { allowFail: true });
     if (attributionHits(log).length) return { status: "fail", reason: `Hard rule: a commit message or author mentions Claude/AI (${attributionHits(log).join(", ")})` };

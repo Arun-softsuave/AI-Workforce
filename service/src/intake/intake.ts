@@ -52,6 +52,14 @@ function getSnapshot(id: string): Snapshot | undefined {
   return db().prepare("SELECT * FROM issue_snapshots WHERE issue_id=?").get(id) as Snapshot | undefined;
 }
 
+/** 3.4.6 (B7): put back the snapshot an event was diffed against (none: forget the issue, so it is new again). */
+function restoreSnapshot(issueId: string, prev: Snapshot | undefined): void {
+  db().prepare("DELETE FROM issue_snapshots WHERE issue_id=?").run(issueId);
+  if (!prev) return;
+  const cols = Object.keys(prev);
+  db().prepare(`INSERT INTO issue_snapshots (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...cols.map((c) => (prev as any)[c]));
+}
+
 function saveSnapshot(projectId: string, i: WorkItem): void {
   db().prepare(`INSERT INTO issue_snapshots (issue_id, provider, project_id, issue_key, fields_hash, desc_hash, assignee, status, priority, summary, updated_at, seen_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO UPDATE SET project_id=excluded.project_id, issue_key=excluded.issue_key,
@@ -83,8 +91,17 @@ export async function processItems(project: ProjectConfig, items: WorkItem[], me
     saveSnapshot(project.id, item);
     for (const e of events) {
       if (!recordEvent(e, project.id)) continue;
-      const t = await handleEvent(project, e, prev);
-      if (t) created.push(t);
+      try {
+        const t = await handleEvent(project, e, prev);
+        if (t) created.push(t);
+      } catch (err: any) {
+        // 3.4.6 (B7): the event did not take effect (database busy, a bug) – forget it and the new snapshot, so the next
+        // poll sees the same change again (an assignment is never lost for good)
+        db().prepare("DELETE FROM events WHERE idem_key=?").run(e.idemKey);
+        restoreSnapshot(item.id, prev);
+        logger.error("intake: event not handled – retried on the next poll", { key: item.key, type: e.type, error: err?.message });
+        break;
+      }
     }
     if (prev) await newJiraComments(item, me).catch(() => {});
   }
@@ -133,21 +150,36 @@ async function handleEvent(project: ProjectConfig, e: GateEvent, prev: Snapshot 
     }
     case "unassigned": case "closed": {
       for (const t of activeTasksForIssue(i.id)) {
-        // never started: nothing to pause – it simply leaves your list
-        if (t.state === "AWAITING_START" && !t.data.userStarted) {
+        // never built (waiting for Start or triage – 3.4.6 (B6): also one you started that has not run yet): nothing to
+        // pause – it simply leaves your list
+        if (NOT_RUN_YET.includes(t.state)) {
           transition(t.id, "CANCELLED", e.type === "closed" ? "done in Jira before it was started" : "reassigned in Jira before it was started");
           continue;
         }
         // engine v2: a raised PR is looked after until it is merged or closed – the ticket moving on does not cancel it
         if (engineVersion() === "v2" && AFTER_PR.includes(t.state)) continue;
+        // the PR is being raised right now (you approved it): it finishes and is then looked after like any PR
+        if (t.state === "PUBLISHING") continue;
         // C8: paused (never thrown away) – you decide: carry on, or cancel and clean up
         const why = e.type === "closed" ? "moved to Done / closed in Jira" : "reassigned to someone else in Jira";
         try { const { stopItemJobs } = await import("../kernel/runner.js"); stopItemJobs(t.id, why); } catch { /* v1 */ }
         const cur = getTask(t.id);
-        if (cur && canTransition(cur, "PAUSED")) transition(t.id, "PAUSED", `ticket ${why}`);
+        // 3.4.6 (B6): "paused" is said only when the work really stopped. A question for your approval is withdrawn (its
+        // answer could still start the PR): the ticket goes on hold as an expired approval – "resume" checks and asks again
+        let held = false;
+        if (cur && canTransition(cur, "PAUSED")) { transition(t.id, "PAUSED", `ticket ${why}`); held = true; }
+        else if (cur && (cur.state === "AWAITING_APPROVAL" || cur.state === "STALE")) {
+          db().prepare("UPDATE approvals SET state='expired' WHERE task_id=? AND state='pending'").run(t.id);
+          if (cur.state === "AWAITING_APPROVAL") transition(t.id, "STALE", `approval withdrawn: ticket ${why}`);
+          held = true;
+        }
         mergeData(t.id, { pausedByJira: { why, at: new Date().toISOString() } });
+        // a repository part waits with its lead (the lead's message covers it)
+        if (!held && t.kind === "part") continue;
         await notify({ kind: "paused", taskId: t.id, taskRef: i.key, dedupeKey: `jira-${e.type}:${t.id}`, title: `⏸️ ${i.key} was ${why}`,
-          body: `I paused my work on it – nothing is lost.\n\n- "resume ${i.key}" – carry on anyway\n- "cancel ${i.key}" – stop and clean up (the branch is kept for 7 days)` });
+          body: held
+            ? `I paused my work on it${cur?.state === "AWAITING_APPROVAL" ? " and withdrew the open approval" : ""} – nothing is lost.\n\n- "resume ${i.key}" – carry on anyway\n- "cancel ${i.key}" – stop and clean up (the branch is kept for 7 days)`
+            : `I stopped its running work, but it could not be paused while ${String(cur?.state ?? t.state).toLowerCase().replace(/_/g, " ")}.\n\n- "cancel ${i.key}" – stop and clean up (the branch is kept for 7 days)\n- "resume ${i.key}" – carry on anyway` });
       }
       return undefined;
     }
@@ -171,6 +203,8 @@ async function handleEvent(project: ProjectConfig, e: GateEvent, prev: Snapshot 
 
 /** Item states after the PR was raised (engine v2 only). */
 const AFTER_PR = ["PR_OPEN", "BLOCKED", "MERGED", "CLOSED"];
+/** 3.4.6 (B6): states in which nothing was built yet – reassigning or closing the ticket in Jira simply drops it. */
+const NOT_RUN_YET = ["DETECTED", "TRIAGED", "AWAITING_START"];
 
 async function applyDescriptionChange(t: Task, i: WorkItem, major: boolean, idemKey: string): Promise<void> {
   {
@@ -395,6 +429,8 @@ export async function runTicket(key: string, opts: { role?: string } = {}): Prom
   // a role task beside the ticket's build (a test plan for a ticket being built) is its own item
   const t = createTask({ projectId: project.id, source: "jira", sourceId: roleKind ? `${item.id}:${opts.role}` : item.id, sourceRef: roleKind ? `${item.key}-${opts.role === "qa_plan" ? "QA" : opts.role === "stories" ? "STORIES" : "DESIGN"}` : item.key, title: item.title, kind, priority: priorityOf(item), data: { ticket: ticketData(item), manual: true } });
   audit("user", "task.manual_run", t.id, { key });
+  // 3.4.6 (B8): the ticket was already waiting for your Start – this IS the start (as "start KAN-x" in Teams)
+  if (t.state === "AWAITING_START") { const { startAwaiting } = await import("../engine/engine.js"); startAwaiting(t.id); return getTask(t.id) ?? t; }
   return t;
 }
 

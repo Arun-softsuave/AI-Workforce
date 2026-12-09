@@ -18,7 +18,7 @@ export type State = (typeof STATES)[number];
 const T: Record<State, State[]> = {
   DETECTED: ["TRIAGED", "QUEUED", "NEEDS_INFO", "CANCELLED", "FAILED", "PLANNING", "AWAITING_START"],   // AWAITING_START: a ticket waits for your Start before triage
   TRIAGED: ["QUEUED", "AWAITING_START", "NEEDS_INFO", "CANCELLED", "PLANNING"],
-  NEEDS_INFO: ["QUEUED", "CANCELLED", "DETECTED", "PLANNING"],
+  NEEDS_INFO: ["QUEUED", "CANCELLED", "DETECTED", "PLANNING", "PAUSED"],   // PAUSED (3.4.6): the ticket left you in Jira while it asked
   AWAITING_START: ["QUEUED", "CANCELLED", "PLANNING", "DETECTED"],   // DETECTED: started before it was ever triaged
   QUEUED: ["RUNNING", "CANCELLED", "PAUSED", "BLOCKED", "PLANNING"],
   RUNNING: ["RUNNING", "QUEUED", "PAUSED", "NEEDS_INFO", "AWAITING_APPROVAL", "DONE", "FAILED", "CANCELLED", "DETECTED", "WAITING_PARTS", "PART_READY", "ASKING_LEAD",   // DETECTED: a confirmed request is triaged like a ticket

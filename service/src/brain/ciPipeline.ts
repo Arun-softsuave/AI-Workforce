@@ -23,6 +23,9 @@ export interface CiJob {
   commands: string[];        // run: lines (first line of each, trimmed)
   actions: string[];         // uses: lines
   secrets: string[];         // secrets.* referenced (names only – never values)
+  /** 3.4.6 (B13): the secrets the job's own commands see (run steps, job / workflow env) – one used only by an action
+   *  (a coverage upload token) does not stop the tests running here. Absent in older saved summaries: `secrets` counts. */
+  runSecrets?: string[];
   services: string[];        // e.g. postgres, redis
   onPullRequest: boolean;
   fixable: CiFixable;
@@ -143,7 +146,9 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     const actions = steps.filter((s) => typeof s?.uses === "string").map((s) => String(s.uses));
     const stepNames = steps.map((s) => String(s?.name ?? "")).join(" ");
     const whole = YAML.stringify(j);
-    const secrets = [...new Set([...whole.matchAll(/secrets\.([A-Za-z0-9_]+)/g)].map((m) => m[1]).filter((s) => s !== "GITHUB_TOKEN"))];
+    const secretNames = (t: string) => [...new Set([...t.matchAll(/secrets\.([A-Za-z0-9_]+)/g)].map((m) => m[1]).filter((s) => s !== "GITHUB_TOKEN"))];
+    const secrets = secretNames(whole);
+    const runSecrets = secretNames(YAML.stringify({ env: j.env ?? null, wfEnv: doc.env ?? null, defaults: j.defaults ?? null, steps: steps.filter((s) => typeof s?.run === "string") }));
     const services = Object.keys(j.services ?? {});
     const name = String(j.name ?? id).replace(/\$\{\{[^}]*\}\}/g, "").trim() || id;
     const kinds = kindsOf(`${name} ${id} ${stepNames} ${commands.join(" ")} ${actions.join(" ")}`);
@@ -176,7 +181,7 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     })).filter((x) => x.image && !/\$\{\{/.test(x.image));
     const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
     const paths = asList(prOn?.paths).filter((p) => !p.startsWith("!"));
-    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths });
+    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, runSecrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths });
   }
   return jobs;
 }
@@ -307,8 +312,12 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
     // a dependency scan runs here only when the change touches the dependencies – otherwise its answer is the base
     // branch's answer (20 Nov: scans were never run locally; a new package with a known CVE would fail only on the PR)
     const depScan = j.kinds.includes("security") && isDependencyScan(j) && !!opts.changedFiles?.some((f) => DEPENDENCY_FILE.test(f));
-    if (!j.onPullRequest || j.secrets.length || (!depScan && j.kinds.some((k) => NOT_HERE.includes(k)))) continue;
+    if (!j.onPullRequest || (!depScan && j.kinds.some((k) => NOT_HERE.includes(k)))) continue;
     if (!depScan && !j.kinds.some((k) => ["lint", "format", "types", "build", "test", "eval", "baseline"].includes(k))) continue;
+    // 3.4.6 (B13): a job whose own commands need a secret is named (never silently missing); one whose secret only an
+    // action uses (e.g. a coverage upload) still runs here – the action is GitHub's part
+    const needs = j.runSecrets ?? j.secrets;
+    if (needs.length) { opts.skipped?.push({ job: j.name, kinds: j.kinds, command: needs.map((x) => `secrets.${x}`).join(", "), reason: `its commands need the secret${needs.length > 1 ? "s" : ""} ${needs.join(", ")}` }); continue; }
     const services = j.serviceSpecs ?? [];
     if (j.services.length && (!opts.withServices || services.length < j.services.length)) continue;   // services only at the final check
     if (j.paths?.length && opts.changedFiles && !opts.changedFiles.some((f) => j.paths!.some((p) => globToRegExp(p).test(f)))) continue;

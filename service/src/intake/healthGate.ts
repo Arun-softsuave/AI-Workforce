@@ -34,9 +34,14 @@ const STEP_NEEDS: Record<string, HealthProvider[]> = {
   ci_logs: ["github"],
   pm_collect: ["jira"],
   design_fetch: ["figma"],
+  // 3.4.6 (B11): the Ticket Lead path – workspaces and the final checks fetch the base, the preview pushes its pictures
+  claude_setup: ["github"],
+  claude_lead: ["github"],
+  claude_handback: ["github"],
+  preview: ["github"],
 };
 /** Steps that read a linked Figma design when the ticket has one. */
-const FIGMA_LINK_STEPS = new Set(["context_pack", "analyse", "understand", "plan", "design_fetch"]);
+const FIGMA_LINK_STEPS = new Set(["context_pack", "analyse", "understand", "plan", "design_fetch", "claude_setup", "claude_lead"]);
 /** Steps that run without the model. */
 const NO_MODEL_STEPS = new Set(["prepare_workspace", "plan_gate", "request_approval", "publish", "publish_parts", "part_ready", "ci_logs"]);
 

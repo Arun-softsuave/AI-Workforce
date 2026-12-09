@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import { getMeta, setMeta } from "../core/db.js";
 import type { Task } from "./tasks.js";
+import { criterionProven } from "../policy/evidenceGate.js";
 
 /** What a piece of evidence says: proven, failed, or not run (with why). */
 export interface Fact { state: "pass" | "fail" | "none"; why: string }
@@ -47,6 +48,7 @@ export function evidenceFor(t: Task, lead?: Task): Record<EvidenceKey, Fact> {
   const rv = (k: string): Fact => { const r = d.reviews?.[k]; return r ? (r.pass ? pass(`${k} review passed`) : fail(`${k} review found issues`)) : (L.leadResult ? pass(`reviewed by the ticket's reviewer`) : none(`no ${k} review ran`)); };
   const criteria: any[] = d.criteriaEvidence ?? L.criteriaEvidence ?? L.leadResult?.criteria ?? [];
   const gaps: string[] = L.leadResult?.gaps ?? [];
+  const unproven = criteria.filter((c: any) => c && c.status !== "met" && !criterionProven(c.evidence ?? (Array.isArray(c.evidenceList) ? c.evidenceList.join(" ") : "")));
   const shots = d.screenshots;
   const live = d.liveVerify ?? L.liveVerify;
   return {
@@ -61,7 +63,10 @@ export function evidenceFor(t: Task, lead?: Task): Record<EvidenceKey, Fact> {
     reviews_code: rv("code"), reviews_security: rv("security"), reviews_qa: rv("qa"),
     screenshots: shots?.taken ? (shots.stubbed ? none("pictures use test data, not the live app") : pass("screenshots from the running app")) : none(shots?.reason ? `no screenshots: ${shots.reason}` : "screenshots are added when the PR is raised"),
     live_check: live ? (live.ok ? pass("clicked through in the running app") : live.ran ? fail(`live check failed: ${live.cause ?? live.summary ?? ""}`.trim()) : none(`live check not run${live.cause ? `: ${live.cause}` : ""}`)) : none("no live check ran"),
-    criteria: criteria.length ? (gaps.length ? fail(`${gaps.length} criterion gap(s): ${gaps.slice(0, 2).join("; ")}`) : pass(`${criteria.length} acceptance criteria proven`)) : none("criteria proof not recorded"),
+    // 3.4.6 (B1): "proven" only for criteria whose evidence names a test or check that ran (not the lead's free text alone)
+    criteria: criteria.length ? (gaps.length ? fail(`${gaps.length} criterion gap(s): ${gaps.slice(0, 2).join("; ")}`)
+      : unproven.length ? none(`${criteria.length - unproven.length} of ${criteria.length} acceptance criteria proven by a test or check that ran`)
+      : pass(`${criteria.length} acceptance criteria proven`)) : none("criteria proof not recorded"),
     migrations: files.some((f) => MIGRATION_FILE.test(f)) ? pass("migration included in the change") : none("no migration in this change"),
     docs: files.some((f) => DOC_FILE.test(f)) ? pass("documentation updated") : none("no documentation change"),
     self_review: d.selfReview?.verdict ? (d.selfReview.verdict === "ready" ? pass("self-review: ready") : fail(`self-review: ${d.selfReview.verdict}`)) : none("no self-review"),
