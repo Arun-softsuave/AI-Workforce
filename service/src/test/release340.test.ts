@@ -219,3 +219,12 @@ test("3.4.1: a full ci_checks brings in the latest base first; a conflict goes b
   assert.equal(sh(r.repo, "rev-parse", "HEAD"), head, "the branch is as it was");
   assert.equal(sh(r.repo, "status", "--porcelain"), "", "no half-done merge");
 });
+
+test("3.4.2 review: a failing failed_only run does not unlock the full run on the same commit", async () => {
+  const r = repoWithCi("fo342", { failing: true });
+  const lead = createTask({ projectId: "fo342", source: "jira", sourceId: "r342-fo", sourceRef: "KAN-3421", title: "t", kind: "assigned", state: "RUNNING" as any, data: {} });
+  await ciChecksForParts(lead, [r.part]);
+  fs.writeFileSync(path.join(r.repo, "note.md"), "still broken\n"); sh(r.repo, "add", "-A"); sh(r.repo, "commit", "-q", "-m", "try");
+  assert.match(await ciChecksForParts(lead, [getTask(r.part.id)!], undefined, { failedOnly: true }), /still failing/);
+  assert.match(await ciChecksForParts(lead, [getTask(r.part.id)!]), /Run ci_checks with failed_only first/, "still failing: not yet");
+});

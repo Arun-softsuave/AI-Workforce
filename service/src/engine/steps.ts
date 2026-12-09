@@ -1015,7 +1015,7 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
       // straight to two more full runs of 95 and 118 min). Twice in a row on the same commit runs anyway – never a loop.
       const head0 = G.headSha(wt);
       const targetable = fixable.some((f) => failedOnlyCommand(f.command, f.tests) !== undefined);
-      if (before.ok === false && fixable.length && before.failedOnly?.head !== head0 && before.fullRefused !== head0 && !sync.moved) {
+      if (before.ok === false && fixable.length && !(before.failedOnly?.head === head0 && before.failedOnly?.ok) && before.fullRefused !== head0 && !sync.moved) {
         if (targetable) {
           mergeData(p.id, { leadCi: { ...(getTask(p.id)!.data.leadCi ?? {}), fullRefused: head0 } });
           out.push(`## ${p.project_id}\nNot run yet: the last ci_checks here failed (${fixable.map((f) => `"${f.job}"`).join(", ")}). Run ci_checks with failed_only first – only those tests, minutes – and the full run once they pass.`);
@@ -1251,7 +1251,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
       try {
         for (const [si, s] of job.steps.entries()) {
           const key = `${s.cwd ?? ""}|${s.command}|${JSON.stringify(s.env)}`;
-          if (!job.services.length && failedSteps.has(key)) { notRun.push(`${job.job} (needs \`${truncate(s.command, 100)}\`, which failed in "${failedSteps.get(key)}" – runs again once that is fixed)`); break; }
+          if (!job.services.length && failedSteps.has(key)) { completed = false; notRun.push(`${job.job} (needs \`${truncate(s.command, 100)}\`, which failed in "${failedSteps.get(key)}" – runs again once that is fixed)`); break; }
           if (!job.services.length && done.has(key)) { ran.push(`CI ${job.job}: ${s.command} (reused – already ran on this commit)`); continue; }
           done.add(key);
           ran.push(`CI ${job.job}: ${shown(s)}`);

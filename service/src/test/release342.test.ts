@@ -182,3 +182,17 @@ test("3.4.2: a job done by an action, or in a folder the CI file can't name, is 
   assert.match(why["Go lint"], /runs through the action golangci\/golangci-lint-action/);
   assert.match(why["Tests"], /runs in the folder \$\{\{ env\.APP_DIR \}\}, which can't be found/);
 });
+
+test("3.4.2 review: `cd ..` stays inside the repository; leaving it blocks the job; go narrows ./sub/... patterns too", async () => {
+  const { joinSubdir } = await import("../brain/ciPipeline.js");
+  assert.equal(joinSubdir("apps/web", ".."), "apps");
+  assert.equal(joinSubdir("apps", "../services/api"), "services/api");
+  assert.equal(joinSubdir("", ".."), undefined);
+  const ci = pipeline([
+    "on: pull_request", "jobs:",
+    "  t:", "    name: Tests", "    runs-on: ubuntu-latest", "    steps:",
+    "      - name: vitest and jest", "        run: |", "          cd frontend", "          npx vitest run", "          cd ..", "          npx jest",
+  ].join("\n"));
+  assert.deepEqual(localCiJobs(ci)[0].steps.map((s) => `${s.cwd ?? ""}>${s.command}`), ["frontend>npx vitest run", ">npx jest"]);
+  assert.match(failedOnlyCommand("go test ./internal/...", [{ id: "example.com/m/internal/x::TestA" }])!, /^go test -run "\^\(TestA\)\$" example\.com\/m\/internal\/x$/);
+});

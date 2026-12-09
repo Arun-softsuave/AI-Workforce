@@ -249,6 +249,18 @@ export function durationSeconds(v: string | undefined): number | undefined {
 
 export interface LocalCiStep { command: string; env: Record<string, string>; /** 3.4.2: the folder it runs in, relative to the repository root */ cwd?: string }
 
+/** `cd to` from the folder `from` (both inside the repository): `..` steps back up; undefined when it leaves the repository. */
+export function joinSubdir(from: string | undefined, to: string): string | undefined {
+  const t = to.trim().replace(/\\/g, "/");
+  if (/\$\{\{|\$[A-Za-z_]|^\/|^[A-Za-z]:|^~/.test(t)) return undefined;
+  const parts = (from ? from.split("/") : []);
+  for (const seg of t.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") { if (!parts.length) return undefined; parts.pop(); } else parts.push(seg);
+  }
+  return parts.join("/");
+}
+
 /** A CI working directory as a safe folder inside the repository ("" = the root); undefined when it can't be used here. */
 export function repoSubdir(dir: string | undefined): string | undefined {
   if (dir === undefined) return "";
@@ -320,15 +332,15 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
       let raw = raw0;
       const cdOnly = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(raw.trim());
       if (cdOnly) {
-        const next = repoSubdir(cdOnly[1].replace(/^["']|["']$/g, ""));
-        if (next === undefined) { dir = undefined; break; }
-        dir = [dir, next].filter(Boolean).join("/"); continue;
+        dir = joinSubdir(dir, cdOnly[1].replace(/^["']|["']$/g, ""));
+        if (dir === undefined) break;
+        continue;
       }
       const cdAnd = /^cd\s+("[^"]+"|'[^']+'|[^\s&]+)\s*&&\s*(.+)$/.exec(raw.trim());
       let here = dir;
       if (cdAnd && !/&&/.test(cdAnd[2])) {
-        const sub = repoSubdir(cdAnd[1].replace(/^["']|["']$/g, ""));
-        if (sub !== undefined) { here = [dir, sub].filter(Boolean).join("/"); raw = cdAnd[2]; }
+        const sub = joinSubdir(dir, cdAnd[1].replace(/^["']|["']$/g, ""));
+        if (sub !== undefined) { here = sub; raw = cdAnd[2]; }
       }
       const c = raw.trim().replace(/\s*\\$/, "");
       if (!c || SETUP.test(c)) continue;                                                        // set-up

@@ -132,7 +132,7 @@ function targetFamily(family: Family, cmd: string, tests: CiFailure["tests"]): s
       const pkgs = [...new Set(parsed.map((m) => m![1]))];
       const names = [...new Set(parsed.map((m) => m![2]).filter(Boolean))];
       const whole = parsed.some((m) => !m![2]);
-      const base = cmd.replace(/\s+-run(=|\s+)\S+/g, "").replace(/(\s)\.\/\.\.\.(?=\s|$)/g, "$1").replace(/\s+/g, " ").trim();
+      const base = cmd.replace(/\s+-run(=|\s+)\S+/g, "").replace(/(\s)\.\/(?:[\w.-]+\/)*\.\.\.(?=\s|$)/g, "$1").replace(/\s+/g, " ").trim();
       const run = !whole && names.length ? ` -run ${quoteArg(`^(${names.map(regexEscape).join("|")})$`)}` : "";
       return fit(`${base}${run} ${pkgs.map(quoteArg).join(" ")}`);
     }
