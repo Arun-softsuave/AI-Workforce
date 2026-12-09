@@ -1216,7 +1216,10 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   const failedSteps = new Map<string, string>();
   let buildPhase = false;
   // 21 Nov (B4): the variables that decide a CI step's result – not the folder path or a service's random port
-  const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env });
+  // 3.4.2: a step's folder is part of what it is (the same command in two folders is two checks)
+  const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env, ...(s.cwd ? { AIW_STEP_DIR: s.cwd } : {}) });
+  const dirOf = (s: { cwd?: string }) => (s.cwd ? path.join(wt, s.cwd) : wt);
+  const shown = (s: { command: string; cwd?: string }) => (s.cwd ? `(in ${s.cwd}) ${s.command}` : s.command);
   const browserSpecs = opts.browserSpecsFirst ? browserSpecsForChange(wt, G.changedFiles(wt, ctx.task.data.baseSha)) : [];
   const testJobsPassed: string[] = [];
   const timedOut: string[] = [];
@@ -1230,8 +1233,8 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
       // 2.6.7: …or on an earlier commit when every commit since changed no code (a junk file removed, docs, .gitignore for
       // a job that does not lint) – 26 Nov: KAN-90 re-ran 11 passing jobs after removing a coverage file
       const ignoreAware = job.kinds.some((k) => ["lint", "format", "types"].includes(k));
-      const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, wt, keyEnv(job, s), `ci:${job.job}`))
-        ?? passedBeforeNonCodeChanges(s.command, wt, keyEnv(job, s), { ignoreAware, isJunk: isJunkFile }));
+      const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, dirOf(s), keyEnv(job, s), `ci:${job.job}`))
+        ?? passedBeforeNonCodeChanges(s.command, dirOf(s), keyEnv(job, s), { ignoreAware, isJunk: isJunkFile }));
       if (job.steps.length && passedAt.every(Boolean)) { ran.push(`CI ${job.job}: ${reusedLine(passedAt[passedAt.length - 1]!)}`); if (isTestJob(job)) testJobsPassed.push(job.job); continue; }
       // every code-only job starts from a fresh checkout; the build / test phase starts clean once and keeps its build
       if (codeOnly(job) || !buildPhase || job.services.length) G.cleanCheckOutputs(wt);
@@ -1247,11 +1250,11 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
       let completed = true, targeted = false;
       try {
         for (const [si, s] of job.steps.entries()) {
-          const key = `${s.command}|${JSON.stringify(s.env)}`;
+          const key = `${s.cwd ?? ""}|${s.command}|${JSON.stringify(s.env)}`;
           if (!job.services.length && failedSteps.has(key)) { notRun.push(`${job.job} (needs \`${truncate(s.command, 100)}\`, which failed in "${failedSteps.get(key)}" – runs again once that is fixed)`); break; }
           if (!job.services.length && done.has(key)) { ran.push(`CI ${job.job}: ${s.command} (reused – already ran on this commit)`); continue; }
           done.add(key);
-          ran.push(`CI ${job.job}: ${s.command}`);
+          ran.push(`CI ${job.job}: ${shown(s)}`);
           const env = { PYTHONPATH: wt, CI: "true", ...(services && "env" in services ? services.env({ ...job.env, ...s.env }) : { ...job.env, ...s.env }) };
           // 21 Nov (B6): one browser run at a time on this computer; B3: the browser specs of the change first (minutes,
           // not the whole suite) – their failure is reported at once
@@ -1262,7 +1265,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           const run = async (cmd: string, cache: boolean) => {
             const once = (w: number) => {
               const capped = capTestWorkers(cmd, w);
-              const go = () => G.runCommand(capped.command, wt, jobLimit, { ...capped.env, ...env }, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s), cacheCmd: cmd } : {});
+              const go = () => G.runCommand(capped.command, dirOf(s), jobLimit, { ...capped.env, ...env }, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s), cacheCmd: cmd } : {});
               return browser ? withBrowserLock(go) : go();
             };
             let res = await once(workers);
@@ -1523,7 +1526,7 @@ async function baseFolder(ctx: StepCtx, sha: string): Promise<string> {
   return dir;
 }
 
-async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; fixable?: string; steps: { command: string; env: Record<string, string> }[]; env: Record<string, string> }, upTo: number, wt?: string): Promise<string[] | undefined> {
+async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; fixable?: string; steps: { command: string; env: Record<string, string>; cwd?: string }[]; env: Record<string, string> }, upTo: number, wt?: string): Promise<string[] | undefined> {
   const sha = baseCommitOf(ctx, wt);
   if (!sha) return undefined;
   const base = { sha };
@@ -1538,7 +1541,7 @@ async function baseFailures(ctx: StepCtx, job: { job: string; kinds?: string[]; 
     audit("service", "ci.base_compare", ctx.task.id, { job: job.job, base: base.sha.slice(0, 10), command: step.command });
     let out: { code: number; output: string } = { code: 0, output: "" };
     for (const s of job.steps.slice(0, upTo + 1)) {
-      out = await G.runCommand(s.command, dir, 45 * 60_000, { PYTHONPATH: dir, CI: "true", ...job.env, ...s.env });
+      out = await G.runCommand(s.command, s.cwd ? path.join(dir, s.cwd) : dir, 45 * 60_000, { PYTHONPATH: dir, CI: "true", ...job.env, ...s.env });
       if (out.code !== 0 && s !== step) return undefined;               // an earlier step fails on the base: can't compare
     }
     const ids = out.code === 0 ? [] : job.kinds?.includes("security") || job.fixable === "human" ? [WHOLE_STEP] : failingTestIds(out.output);

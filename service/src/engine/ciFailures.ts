@@ -97,6 +97,81 @@ export function failedOnlyCommand(command: string, tests: CiFailure["tests"]): s
     if (ids.length === tests.length) { const c = add(ids.map((i) => i.replace(/\\/g, "/"))); if (c) return c; }
     return files.length ? add(files) : undefined;
   }
+  // 3.4.2: every other runner family selects tests its own way – each needs every failure named in its own form
+  const family = runnerFamily(cmd);
+  if (family) return targetFamily(family, cmd, tests);
   // a runner whose failures name no file can't be narrowed safely
   return files.length ? add(files) : undefined;
+}
+
+type Family = "go" | "cargo" | "dotnet" | "gradle" | "maven" | "rspec" | "playwright" | "cypress";
+
+/** The runner family of a test command (a wrapper such as make or tox has none – the caller re-runs the job). */
+export function runnerFamily(cmd: string): Family | undefined {
+  if (/(^|\s)go\s+test\b/.test(cmd)) return "go";
+  if (/(^|\s)cargo\s+(test|nextest\s+run)\b/.test(cmd)) return "cargo";
+  if (/(^|\s)dotnet\s+test\b/.test(cmd)) return "dotnet";
+  if (/(^|[\s/\\])gradlew?(\.bat)?\s.*\b(test|check)\b/.test(cmd)) return "gradle";
+  if (/(^|[\s/\\])mvnw?(\.cmd)?\s.*\b(test|verify)\b/.test(cmd)) return "maven";
+  if (/(^|\s)(bundle exec\s+)?rspec\b/.test(cmd)) return "rspec";
+  if (/(^|\s)(npx\s+|pnpm\s+(exec\s+)?|yarn\s+)?playwright\s+test\b/.test(cmd)) return "playwright";
+  if (/(^|\s)(npx\s+|pnpm\s+(exec\s+)?|yarn\s+)?cypress\s+run\b/.test(cmd)) return "cypress";
+  return undefined;
+}
+
+const regexEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function targetFamily(family: Family, cmd: string, tests: CiFailure["tests"]): string | undefined {
+  const fit = (c: string) => (c.length <= MAX_CMD ? c : undefined);
+  const ids = tests.map((t) => t.id.trim());
+  switch (family) {
+    case "go": {
+      // "<package>::<TestName>": only the failing packages, only the failing tests ("<package>::" = the whole package)
+      const parsed = ids.map((id) => /^(\S+)::(\w*)$/.exec(id));
+      if (parsed.some((m) => !m)) return undefined;
+      const pkgs = [...new Set(parsed.map((m) => m![1]))];
+      const names = [...new Set(parsed.map((m) => m![2]).filter(Boolean))];
+      const whole = parsed.some((m) => !m![2]);
+      const base = cmd.replace(/\s+-run(=|\s+)\S+/g, "").replace(/(\s)\.\/\.\.\.(?=\s|$)/g, "$1").replace(/\s+/g, " ").trim();
+      const run = !whole && names.length ? ` -run ${quoteArg(`^(${names.map(regexEscape).join("|")})$`)}` : "";
+      return fit(`${base}${run} ${pkgs.map(quoteArg).join(" ")}`);
+    }
+    case "cargo": {
+      if (ids.some((id) => !/^[\w:]+$/.test(id))) return undefined;
+      return fit(/\s--(\s|$)/.test(cmd) ? `${cmd} ${ids.join(" ")}` : `${cmd} -- --exact ${ids.join(" ")}`);
+    }
+    case "dotnet": {
+      if (ids.some((id) => !/^[\w.+`]+$/.test(id)) || /--filter\b/.test(cmd)) return undefined;
+      return fit(`${cmd} --filter ${quoteArg(ids.map((i) => `FullyQualifiedName=${i.replace(/\(.*$/, "")}`).join("|"))}`);
+    }
+    case "gradle": {
+      const parsed = ids.map((id) => /^([\w.$]+)\.(\w+)$/.exec(id));
+      if (parsed.some((m) => !m)) return undefined;
+      return fit(`${cmd} ${parsed.map((m) => `--tests "*${m![1].split(".").pop()}.${m![2]}"`).join(" ")}`);
+    }
+    case "maven": {
+      const parsed = ids.map((id) => /^([\w.$]+)\.(\w+)$/.exec(id));
+      if (parsed.some((m) => !m) || /-Dtest=/.test(cmd)) return undefined;
+      const byCls = new Map<string, string[]>();
+      for (const m of parsed) { const c = m![1].split(".").pop()!; byCls.set(c, [...(byCls.get(c) ?? []), m![2]]); }
+      const sel = [...byCls.entries()].map(([c, ms]) => `${c}#${[...new Set(ms)].join("+")}`).join(",");
+      return fit(`${cmd} ${quoteArg(`-Dtest=${sel}`)} -Dsurefire.failIfNoSpecifiedTests=false`);
+    }
+    case "rspec": case "playwright": {
+      // "file:line" selects one example / test in both
+      // playwright's own ids: "[project] › tests/a.spec.ts:12:5 › title"
+      const pw = (id: string) => { const m = /›\s*([^\s›]+\.[cm]?[jt]sx?):(\d+)/.exec(id); return m ? `${m[1]}:${m[2]}` : undefined; };
+      const locs = tests.map((t) => (/^\S+:\d+$/.test(t.id) ? t.id : pw(t.id) ?? (t.file && t.line ? `${t.file}:${t.line}` : undefined)));
+      if (locs.some((l) => !l)) {
+        const files = [...new Set(tests.map((t) => t.file).filter((f): f is string => !!f))];
+        return files.length === 0 || tests.some((t) => !t.file) ? undefined : fit(`${cmd} ${files.map(quoteArg).join(" ")}`);
+      }
+      return fit(`${cmd} ${[...new Set(locs as string[])].map((l) => quoteArg(l.replace(/\\/g, "/"))).join(" ")}`);
+    }
+    case "cypress": {
+      const files = [...new Set(tests.map((t) => t.file).filter((f): f is string => !!f))];
+      if (!files.length || tests.some((t) => !t.file) || /--spec\b/.test(cmd)) return undefined;
+      return fit(`${cmd} --spec ${quoteArg(files.map((f) => f.replace(/\\/g, "/")).join(","))}`);
+    }
+  }
 }

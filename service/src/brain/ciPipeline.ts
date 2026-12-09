@@ -29,6 +29,8 @@ export interface CiJob {
   localCommand?: string;     // a command that reproduces it on this computer, when one exists
   /** Every line of every run: step, in order (multi-line steps kept) – what reproducing the job runs. */
   runs?: string[];
+  /** 3.4.2: the same lines per step, with the folder each step runs in (defaults.run / the step's working-directory). */
+  runSteps?: { dir?: string; lines: string[] }[];
   /** The job's own env: (literal values only – never secrets). */
   env?: Record<string, string>;
   /** Its service containers: image, env and port mapping – started locally in Docker to reproduce the job. */
@@ -159,6 +161,13 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     const local = fixable !== "human" ? commands.find((c) => kindsOf(c).some((k) => kinds.includes(k) && k !== "other") && !/\b(install|setup|apt-get|pip install|npm ci|uv sync)\b/i.test(c)) : undefined;
     // what reproducing the job needs: every run line, its literal env, its service containers, the workflow's path filter
     const runs = steps.filter((s) => typeof s?.run === "string").flatMap((s) => String(s.run).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
+    // 3.4.2: a monorepo's job runs in a folder (defaults.run.working-directory of the workflow or the job, or the step's own)
+    const wd = (x: any) => (typeof x?.run?.["working-directory"] === "string" ? String(x.run["working-directory"]) : undefined);
+    const jobDir = wd(j.defaults) ?? wd(doc.defaults);
+    const runSteps = steps.filter((s) => typeof s?.run === "string").map((s) => ({
+      dir: typeof s["working-directory"] === "string" ? String(s["working-directory"]) : jobDir,
+      lines: String(s.run).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")),
+    }));
     const literal = (o: any): Record<string, string> => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== null && typeof v !== "object" && !/\$\{\{/.test(String(v))).map(([k, v]) => [k, String(v)]));
     const env = { ...literal(doc.env), ...literal(j.env) };
     const serviceSpecs = Object.entries<any>(j.services ?? {}).map(([sname, sv]) => ({
@@ -167,7 +176,7 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     })).filter((x) => x.image && !/\$\{\{/.test(x.image));
     const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
     const paths = asList(prOn?.paths).filter((p) => !p.startsWith("!"));
-    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), env, serviceSpecs, paths });
+    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths });
   }
   return jobs;
 }
@@ -238,7 +247,16 @@ export function durationSeconds(v: string | undefined): number | undefined {
   return any ? total : undefined;
 }
 
-export interface LocalCiStep { command: string; env: Record<string, string> }
+export interface LocalCiStep { command: string; env: Record<string, string>; /** 3.4.2: the folder it runs in, relative to the repository root */ cwd?: string }
+
+/** A CI working directory as a safe folder inside the repository ("" = the root); undefined when it can't be used here. */
+export function repoSubdir(dir: string | undefined): string | undefined {
+  if (dir === undefined) return "";
+  const d = dir.trim().replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
+  if (!d || d === ".") return "";
+  if (/\$\{\{|\$[A-Za-z_]|^\/|^[A-Za-z]:|(^|\/)\.\.(\/|$)|^~/.test(d)) return undefined;
+  return d;
+}
 export interface LocalCiJob { job: string; kinds: CiKind[]; fixable: CiFixable; steps: LocalCiStep[]; env: Record<string, string>; services: NonNullable<CiJob["serviceSpecs"]> }
 
 const SETUP = /^\s*(#|pip3? install|python3? -m pip install|uv sync|uv pip|poetry install|pipenv (install|sync)|npm (ci|install)\b|pnpm (install|i)\b|yarn( install)?\s*$|yarn install|corepack|npx playwright install|playwright install|apt(-get)?\b|sudo\b|curl\b|wget\b|echo\b|cd\b|export\b|mkdir\b|cp\b|mv\b|tar\b|chmod\b|git\b|cat\b|ls\b|docker\b|aws\b|gh\b)/i;
@@ -289,7 +307,29 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
     // and named (opts.skipped), never counted as passed.
     let blocked: { command: string; reason: string } | undefined;
     const work = (c: string) => kindsOf(c).some((k) => WORK.includes(k) && j.kinds.includes(k));
-    for (const raw of joinContinuations(j.runs ?? j.commands)) {
+    const stepList = j.runSteps?.length ? j.runSteps : [{ dir: undefined, lines: j.runs ?? j.commands }];
+    for (const st of stepList) {
+    let dir = repoSubdir(st.dir);
+    if (dir === undefined) {
+      const w = st.lines.find((l) => work(l));
+      if (w) { blocked = { command: w, reason: `it runs in the folder ${st.dir}, which can't be found from the CI file alone` }; break; }
+      continue;
+    }
+    for (const raw0 of joinContinuations(st.lines)) {
+      // 3.4.2: `cd folder` moves the rest of this step into that folder; `cd folder && cmd` runs cmd there
+      let raw = raw0;
+      const cdOnly = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(raw.trim());
+      if (cdOnly) {
+        const next = repoSubdir(cdOnly[1].replace(/^["']|["']$/g, ""));
+        if (next === undefined) { dir = undefined; break; }
+        dir = [dir, next].filter(Boolean).join("/"); continue;
+      }
+      const cdAnd = /^cd\s+("[^"]+"|'[^']+'|[^\s&]+)\s*&&\s*(.+)$/.exec(raw.trim());
+      let here = dir;
+      if (cdAnd && !/&&/.test(cdAnd[2])) {
+        const sub = repoSubdir(cdAnd[1].replace(/^["']|["']$/g, ""));
+        if (sub !== undefined) { here = [dir, sub].filter(Boolean).join("/"); raw = cdAnd[2]; }
+      }
       const c = raw.trim().replace(/\s*\\$/, "");
       if (!c || SETUP.test(c)) continue;                                                        // set-up
       if (/\$\{\{|\|\||&&|>\s*\S|\s\|\s/.test(c)) {                                             // CI-only expressions, pipes / redirects
@@ -308,17 +348,31 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
         if (work(c)) { blocked = { command: c, reason: "no working Python was found for it on this computer" }; break; }
         continue;
       }
-      if (seen.has(cmd)) continue;
-      seen.add(cmd);
-      steps.push({ command: cmd, env });
+      const sig = `${here ?? ""}|${cmd}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      steps.push({ command: cmd, env, ...(here ? { cwd: here } : {}) });
+    }
+    if (blocked) break;
+    if (dir === undefined) {
+      const rest = st.lines.find((l) => work(l));
+      if (rest) { blocked = { command: rest, reason: "it moves to a folder that can't be found from the CI file alone" }; break; }
+    }
+    }
+    // 3.4.2: a job whose real work is done by an action (uses: …) has no command to run here – named, never dropped
+    if (!blocked && !steps.length) {
+      const act = j.actions.find((a) => kindsOf(a).some((k) => WORK.includes(k) && j.kinds.includes(k)))
+        ?? j.actions.find((a) => !/^actions\/(checkout|setup-|cache|upload-artifact|download-artifact)|setup|cache/i.test(a));
+      if (act) blocked = { command: act, reason: `it runs through the action ${act.split("@")[0]}` };
     }
     if (blocked) {
       if (!opts.skipped?.some((x) => x.job === j.name)) opts.skipped?.push({ job: j.name, kinds: j.kinds, ...blocked });
       continue;
     }
     // the same job in two workflows (e.g. ci.yml and deploy.yml) runs once
-    const sig = `${j.name}|${steps.map((x) => x.command).join("|")}`;
-    if (steps.length && !out.some((o) => `${o.job}|${o.steps.map((x) => x.command).join("|")}` === sig)) out.push({ job: j.name, kinds: j.kinds, fixable: j.fixable, steps, env: j.env ?? {}, services: j.services.length ? services : [] });
+    const sigOf = (ss: LocalCiStep[]) => ss.map((x) => `${x.cwd ?? ""}>${x.command}`).join("|");
+    const sig = `${j.name}|${sigOf(steps)}`;
+    if (steps.length && !out.some((o) => `${o.job}|${sigOf(o.steps)}` === sig)) out.push({ job: j.name, kinds: j.kinds, fixable: j.fixable, steps, env: j.env ?? {}, services: j.services.length ? services : [] });
   }
   return out;
 }

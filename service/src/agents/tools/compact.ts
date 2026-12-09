@@ -318,6 +318,128 @@ export const parseTsc: Parser = (raw) => {
   return finish({ tool: "tsc", ok: failed === 0, passed: 0, failed, skipped: 0, warnings: 0, failures });
 };
 
+// ------------------------------------------------------------------ 3.4.2: go, cargo, dotnet, rspec, gradle, maven
+// Each failure's name is what the runner itself selects a test by, so "run only the failed tests" can target it
+// (engine/ciFailures.ts failedOnlyCommand): go "<package>::<TestName>", cargo the test path, dotnet the fully
+// qualified name, rspec "<file>:<line>", gradle and maven "<Class>.<method>".
+
+export const parseGoTest: Parser = (raw) => {
+  const lines = clean(raw).split("\n");
+  const failures: CompactFailure[] = [];
+  let pending: CompactFailure[] = [];
+  let passed = 0, skipped = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*--- PASS: /.test(l)) { passed++; continue; }
+    if (/^\s*--- SKIP: /.test(l)) { skipped++; continue; }
+    const f = /^\s*--- FAIL: (\S+)/.exec(l);
+    if (f) {
+      // its log comes after the FAIL line, or before it (go test -v streams it as it runs)
+      const at = (l: string) => /^\s+([\w./-]+_test\.go):(\d+): (.*)$/.exec(l);
+      let loc: RegExpExecArray | null = null;
+      for (let k = i + 1; k < lines.length && k <= i + 4 && !loc; k++) { if (/^--- |^\s*--- (PASS|SKIP)|^(ok|FAIL)|^=== RUN/.test(lines[k])) break; loc = at(lines[k]); }
+      for (let k = i - 1; k >= 0 && k >= i - 12 && !loc; k--) { if (/^\s*--- (PASS|FAIL|SKIP)|^(ok|FAIL)/.test(lines[k])) break; loc = at(lines[k]); }
+      // a subtest (TestA/case) runs through its parent: the top-level test is listed once
+      const top = f[1].split("/")[0];
+      if (!pending.some((x) => x.name === top)) pending.push({ name: top, file: loc?.[1], line: loc ? Number(loc[2]) : undefined, message: loc ? loc[3].slice(0, MSG_LINE_MAX) : "" });
+      continue;
+    }
+    const pkg = /^FAIL\s+(\S+)\s+(?:[\d.]+s|\[(?:build|setup) failed\])/.exec(l);
+    if (pkg) {
+      if (!pending.length) failures.push({ name: `${pkg[1]}::`, message: /build failed|setup failed/.test(l) ? "the package does not build" : "the package failed" });
+      for (const x of pending) failures.push({ ...x, name: `${pkg[1]}::${x.name}` });
+      pending = [];
+    }
+  }
+  for (const x of pending) failures.push(x);
+  return finish({ tool: "go test", ok: failures.length === 0, passed, failed: failures.length, skipped, failures });
+};
+
+export const parseCargoTest: Parser = (raw) => {
+  const lines = clean(raw).split("\n");
+  const failures: CompactFailure[] = [];
+  let passed = 0, skipped = 0;
+  for (const l of lines) {
+    const m = /^test (\S+) \.\.\. (FAILED|ok|ignored)\b/.exec(l);
+    if (!m) { const r = /^test result: \w+\. (\d+) passed; \d+ failed; (\d+) ignored/.exec(l); if (r) { passed += Number(r[1]); skipped += Number(r[2]); } continue; }
+    if (m[2] === "FAILED" && !failures.some((f) => f.name === m[1])) failures.push({ name: m[1], message: "" });
+  }
+  for (const f of failures) {
+    // "---- tests::x stdout ----", then "thread '…' panicked at src/lib.rs:12:5:" and the message
+    const i = lines.findIndex((l) => l.trim() === `---- ${f.name} stdout ----`);
+    if (i < 0) continue;
+    const at = lines.slice(i + 1, i + 6).map((l) => /panicked at ([^:\s]+\.rs):(\d+)/.exec(l)).find(Boolean);
+    if (at) { f.file = at[1]; f.line = Number(at[2]); }
+    f.message = firstLines(lines.slice(i + 1, i + 8).filter((l) => l.trim() && !/^note:/.test(l)));
+  }
+  return finish({ tool: "cargo test", ok: failures.length === 0, passed, failed: failures.length, skipped, failures });
+};
+
+export const parseDotnetTest: Parser = (raw) => {
+  const lines = clean(raw).split("\n");
+  const failures: CompactFailure[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*Failed (\S+) \[[^\]]*\]\s*$/.exec(lines[i]);
+    if (!m) continue;
+    const body = lines.slice(i + 1, i + 12);
+    const at = body.map((l) => /in (\S+\.cs):line (\d+)/.exec(l)).find(Boolean);
+    const msg = body.slice(body.findIndex((l) => /Error Message:/.test(l)) + 1).filter((l) => l.trim()).slice(0, 2);
+    failures.push({ name: m[1], file: at?.[1], line: at ? Number(at[2]) : undefined, message: firstLines(msg) });
+  }
+  const all = lines.join("\n");
+  const sum = /(?:Failed|Passed)!\s+-\s+Failed:\s+(\d+), Passed:\s+(\d+), Skipped:\s+(\d+)/.exec(all);
+  const failed = sum ? Number(sum[1]) : failures.length;
+  return finish({ tool: "dotnet test", ok: failed === 0, passed: sum ? Number(sum[2]) : 0, failed, skipped: sum ? Number(sum[3]) : 0, failures });
+};
+
+export const parseRspec: Parser = (raw) => {
+  const text = clean(raw);
+  const failures: CompactFailure[] = [];
+  for (const m of text.matchAll(/^rspec (?:\.\/)?(\S+?):(\d+) # (.*)$/gm)) failures.push({ name: `${m[1]}:${m[2]}`, file: m[1], line: Number(m[2]), message: m[3].slice(0, MSG_LINE_MAX) });
+  const sum = /(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?/.exec(text);
+  const failed = sum ? Number(sum[2]) : failures.length;
+  const pending = Number(sum?.[3] ?? 0);
+  return finish({ tool: "rspec", ok: failed === 0, passed: sum ? Number(sum[1]) - failed - pending : 0, failed, skipped: pending, failures });
+};
+
+export const parseGradleTest: Parser = (raw) => {
+  const lines = clean(raw).split("\n");
+  const failures: CompactFailure[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\S+) > (.+?) FAILED\s*$/.exec(lines[i]);
+    if (!m) continue;
+    const method = m[2].replace(/^.* > /, "").replace(/\(\)$/, "");
+    const at = lines.slice(i + 1, i + 8).map((l) => /at \S+\((\w+\.(?:java|kt)):(\d+)\)/.exec(l)).find(Boolean);
+    failures.push({ name: `${m[1]}.${method}`, file: at?.[1], line: at ? Number(at[2]) : undefined, message: firstLines(lines.slice(i + 1, i + 3)) });
+  }
+  const sum = /(\d+) tests completed, (\d+) failed(?:, (\d+) skipped)?/.exec(lines.join("\n"));
+  const failed = sum ? Number(sum[2]) : failures.length;
+  const skipped = Number(sum?.[3] ?? 0);
+  return finish({ tool: "gradle test", ok: failed === 0, passed: sum ? Number(sum[1]) - failed - skipped : 0, failed, skipped, failures });
+};
+
+export const parseMavenTest: Parser = (raw) => {
+  const lines = clean(raw).split("\n");
+  const failures: CompactFailure[] = [];
+  let inList = false;
+  for (const l of lines) {
+    if (/^\[ERROR\] (Failures|Errors):\s*$/.test(l)) { inList = true; continue; }
+    if (!inList) continue;
+    const m = /^\[ERROR\]\s+(?:Run \d+: )?([\w.$]+)\.(\w+)(?::(\d+))?\s*(.*)$/.exec(l);
+    if (m && !/^Tests$/.test(m[1])) {
+      const name = `${m[1]}.${m[2]}`;
+      if (!failures.some((f) => f.name === name)) failures.push({ name, line: m[3] ? Number(m[3]) : undefined, message: m[4].slice(0, MSG_LINE_MAX) });
+      continue;
+    }
+    if (/^\[(INFO|ERROR)\]\s*$/.test(l) || /^\[\w+\] Tests run:/.test(l)) inList = false;
+  }
+  const sums = [...lines.join("\n").matchAll(/^\[\w+\] Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)\s*$/gm)];
+  const last = sums[sums.length - 1];
+  const failed = last ? Number(last[2]) + Number(last[3]) : failures.length;
+  const skipped = Number(last?.[4] ?? 0);
+  return finish({ tool: "maven test", ok: failed === 0, passed: last ? Number(last[1]) - failed - skipped : 0, failed, skipped, failures });
+};
+
 // ------------------------------------------------------------------ detect
 
 const ERROR_LINE = /(##\[error\]|\berror\b[:\s]|Error:|\bFAIL(ED)?\b|AssertionError|Traceback|not ok \d)/i;
@@ -343,6 +465,12 @@ export function detect(raw: string): { name: string; parse: Parser } | undefined
   if (/^Tests:\s+.*\d+ total/m.test(t) || /^Test Suites:/m.test(t)) return { name: "jest", parse: parseJest };
   if (/^=+ .*test session starts/m.test(t) || /^(FAILED|ERROR) \S+::/m.test(t) || /\d+ (passed|failed)(, \d+ \w+)* in [\d.]+s\b/.test(t)) return { name: "pytest", parse: parsePytest };
   if (/^(.+?)\(\d+,\d+\): error TS\d+:/m.test(t) || /^.+?:\d+:\d+ - error TS\d+:/m.test(t)) return { name: "tsc", parse: parseTsc };
+  if (/^\s*--- FAIL: \S+/m.test(t) || /^(ok|FAIL)\s+\S+\s+(\(cached\)|[\d.]+s)\s*$/m.test(t)) return { name: "go test", parse: parseGoTest };
+  if (/^test result: \w+\. \d+ passed; \d+ failed/m.test(t)) return { name: "cargo test", parse: parseCargoTest };
+  if (/^(Failed|Passed)!\s+-\s+Failed:\s+\d+, Passed:/m.test(t)) return { name: "dotnet test", parse: parseDotnetTest };
+  if (/^\d+ examples?, \d+ failures?/m.test(t)) return { name: "rspec", parse: parseRspec };
+  if (/^\[\w+\] Tests run: \d+, Failures: \d+, Errors: \d+/m.test(t)) return { name: "maven test", parse: parseMavenTest };
+  if (/^\S+ > .+ FAILED\s*$/m.test(t) || /^\d+ tests completed, \d+ failed/m.test(t)) return { name: "gradle test", parse: parseGradleTest };
   if (/^\s+\d+:\d+\s+(error|warning)\s+/m.test(t)) return { name: "eslint", parse: parseEslint };
   if (/^.+?:\d+:\d+: [A-Z]+\d+ /m.test(t) || (/^[A-Z]+\d+ /m.test(t) && /^\s*-->\s+\S/m.test(t)) || /^All checks passed!/m.test(t)) return { name: "ruff", parse: parseRuff };
   return undefined;
