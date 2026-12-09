@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { paths, ensureDir } from "../core/paths.js";
@@ -301,7 +301,7 @@ export function deleteScreenshotBranch(repoDir: string, repoFullName: string, br
  * `cacheEnv` replaces `env` in the key (e.g. without a temporary database's name, which differs every run).
  */
 export interface RunOpts { cacheKey?: string; reuse?: boolean; cacheEnv?: Record<string, string>; /** the command text for the key when the real one has a per-run part (a report file name) */ cacheCmd?: string }
-export async function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_000, env: Record<string, string> = {}, opts: RunOpts = {}): Promise<{ code: number; output: string; reused?: boolean }> {
+export async function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_000, env: Record<string, string> = {}, opts: RunOpts = {}): Promise<CommandResult> {
   if (opts.cacheKey === undefined) return runCommandNow(cmd, cwd, timeoutMs, env);
   const C = await import("./cmdCache.js");
   const key = C.commandKey(opts.cacheCmd ?? cmd, cwd, opts.cacheEnv ?? env, opts.cacheKey);
@@ -316,17 +316,62 @@ export async function runCommand(cmd: string, cwd: string, timeoutMs = 15 * 60_0
   return r;
 }
 
-function runCommandNow(cmd: string, cwd: string, timeoutMs: number, env: Record<string, string>): Promise<{ code: number; output: string }> {
+/**
+ * 3.4.0 (KAN-141): a run stopped by its time limit says so (`timedOut`) – before, the kill came back as exit code 1
+ * and read as "Tests fail" (six whole-suite runs killed at 30 min with 0 failed tests, three fix rounds, "Stuck").
+ * The WHOLE process tree is stopped (on Windows the limit used to kill only cmd.exe; pytest kept running and held the
+ * test database and ports). Output beyond the cap keeps its start and its end (`overflow`) instead of failing the run.
+ */
+export interface CommandResult { code: number; output: string; reused?: boolean; timedOut?: boolean; overflow?: boolean }
+export const OUTPUT_CAP_BYTES = 32 * 1024 * 1024;
+
+function runCommandNow(cmd: string, cwd: string, timeoutMs: number, env: Record<string, string>): Promise<CommandResult> {
   if (!cwd || !fs.existsSync(cwd)) return Promise.resolve({ code: 1, output: `working directory missing (${cwd || "none"})` });
   return new Promise((resolve) => {
-    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
     // Windows: the whole command goes to cmd.exe verbatim inside one pair of quotes (cmd /s removes exactly that pair),
     // so commands that start with a quoted path ("C:\…\python.exe" -m pytest) keep their own quotes.
     const win = process.platform === "win32";
+    const shell = win ? "cmd.exe" : "/bin/sh";
     const args = win ? ["/d", "/s", "/c", `"${cmd}"`] : ["-c", cmd];
-    execFile(shell, args, { cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true, windowsVerbatimArguments: win, env: { ...process.env, CI: "1", ...env } },
-      (err: any, stdout, stderr) => resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, output: `${stdout}\n${stderr}`.trim() }));
+    const half = OUTPUT_CAP_BYTES / 4;   // per stream: keep the start and the end
+    const stream = () => ({ head: "", tail: "", dropped: 0 });
+    const out = stream(), err = stream();
+    const add = (s: ReturnType<typeof stream>) => (chunk: string) => {
+      if (s.head.length < half) { const room = half - s.head.length; s.head += chunk.slice(0, room); chunk = chunk.slice(room); }
+      if (!chunk) return;
+      s.tail += chunk;
+      if (s.tail.length > half * 2) { s.dropped += s.tail.length - half; s.tail = s.tail.slice(-half); }
+    };
+    const text = (s: ReturnType<typeof stream>) => s.dropped ? `${s.head}\n…[${s.dropped} characters of output left out]…\n${s.tail}` : s.head + s.tail;
+    let timedOut = false, done = false;
+    let child: ChildProcess;
+    try {
+      child = spawn(shell, args, { cwd, windowsHide: true, windowsVerbatimArguments: win, detached: !win, env: { ...process.env, CI: "1", ...env } });
+    } catch (e: any) {
+      resolve({ code: 1, output: `could not start the command: ${e.message}` });
+      return;
+    }
+    child.stdout?.setEncoding("utf8"); child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", add(out)); child.stderr?.on("data", add(err));
+    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    const end = (code: number) => {
+      if (done) return; done = true;
+      clearTimeout(timer);
+      const overflow = out.dropped + err.dropped > 0;
+      const output = `${text(out)}\n${text(err)}`.trim();
+      resolve({ code: timedOut ? 124 : code, output: timedOut ? `${output}\n[stopped: no result after ${Math.round(timeoutMs / 60_000)} min – the time limit]`.trim() : output, ...(timedOut ? { timedOut } : {}), ...(overflow ? { overflow } : {}) });
+    };
+    child.on("error", (e) => { add(err)(`\n${e.message}`); end(1); });
+    child.on("close", (code) => end(typeof code === "number" ? code : 1));
   });
+}
+
+/** Stop a command and everything it started (test workers, servers). */
+export function killTree(child: ChildProcess): void {
+  try {
+    if (process.platform === "win32") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    else process.kill(-child.pid!, "SIGKILL");
+  } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } }
 }
 
 export function freeDiskBytes(dir: string): number | undefined {

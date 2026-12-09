@@ -37,6 +37,8 @@ export interface LeadToolsOpts {
   ciChecksResult?: () => string;
   /** 3.3.3: repositories a ci_checks run is still checking – finish waits for it. */
   ciRunning?: () => string[];
+  /** 3.4.0: the finish gate – a refusal text, or the gaps to record with the finish */
+  ciProof?: () => { refuse?: string; gaps: string[] };
   /** 3.1: the readers request_info uses (tests inject them; default: the real link reader and lookups). */
   infoDeps?: import("../../knowledge/infoRequest.js").InfoDeps;
 }
@@ -414,6 +416,9 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const gaps = cleanList(args?.gaps);
       if (o.requireHandoff) { const h = handoffGate(itemId, "build"); if (h) return reply(h); }
       { const busy = o.ciRunning?.() ?? []; if (busy.length) return reply(`Not yet: ci_checks is still running on ${busy.join(", ")} – wait for its result, then finish.`); }
+      const proof = o.ciProof?.();
+      if (proof?.refuse) return reply(proof.refuse);
+      for (const g of proof?.gaps ?? []) if (!gaps.includes(g)) gaps.push(g);
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });
       return reply("Recorded. End your turn now." + note);
     },

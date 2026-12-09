@@ -44,6 +44,7 @@ import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrin
 import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
 import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
 import { failingTests, ciFailuresText, ciFailuresDoc, failedOnlyCommand, type CiFailure } from "./ciFailures.js";
+import { ciJobMinutes, recordJobMinutes } from "./ciTimings.js";
 import { testWorkers, capTestWorkers, killedForMemory, UsageLimit, usageLimitText } from "./machine.js";
 import { ensureNodePackages } from "./nodeEnv.js";
 import { failureSignature, sameInARow, historyBlock, implementTurns, FIX_TURNS, type Attempt, type LoopState } from "./attempts.js";
@@ -340,7 +341,7 @@ export async function agentTestEnv(ctx: StepCtx, wt: string): Promise<{ ok: bool
  * Run the project's tests. For a Python backend every database variable points at a TEMPORARY database (local
  * PostgreSQL first, Docker second) that is dropped afterwards – never the .env one. envError: no safe database.
  */
-export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string }> {
+export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string; timedOut?: boolean }> {
   // the tests for the change (changed test files + tests named after the changed modules); the whole suite only when none
   // match – a backend's full suite can take most of an hour, and CI runs it anyway. `only`: just these test files (the
   // re-run of the ones that failed).
@@ -359,14 +360,16 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     const scope = fs_.length ? `targeted: ${fs_.length} test file${fs_.length > 1 ? "s" : ""} for the change` : "the whole suite";
     // every test passed and only a whole-suite rule (coverage minimum) failed: that says nothing about the change
     const res = withResults(commandFor(fs_));                       // exact pass / fail counts where the runner can give them
-    const finish = (r: { code: number; output: string }) => ({ ...r, code: testRunPassed(r, res.read()) ? 0 : r.code || 1, scope });
+    // 3.4.0: a run stopped by its time limit is never a pass (nor a failure of the code – see timedOut)
+    const finish = (r: { code: number; output: string; timedOut?: boolean }) => ({ ...r, code: !r.timedOut && testRunPassed(r, res.read()) ? 0 : r.code || 1, scope });
     // 21 Nov (B4): the whole suite that already passed on exactly this code is not run again (a targeted run is cheap)
     const cache = fs_.length ? {} : { cacheKey: "tests", cacheCmd: commandFor(fs_), cacheEnv: {} };
-    if (!testsNeedDatabase(ctx.project)) return finish(await G.runCommand(res.cmd, wt, undefined, {}, cache));
-    if (!fs_.length && cachedPass(commandKey(commandFor(fs_), wt, {}, "tests"))) return finish(await G.runCommand(res.cmd, wt, undefined, {}, cache));
+    const limit = suiteTimeoutMs(ctx.project, !fs_.length);
+    if (!testsNeedDatabase(ctx.project)) return finish(await G.runCommand(res.cmd, wt, limit, {}, cache));
+    if (!fs_.length && cachedPass(commandKey(commandFor(fs_), wt, {}, "tests"))) return finish(await G.runCommand(res.cmd, wt, limit, {}, cache));
     const te = await suiteEnvironment(ctx.project, wt, ctx.task.id, testDbMode(ctx));
     if ("error" in te) return { code: 1, output: te.error, envError: te.error, scope };
-    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, 30 * 60_000, te.env, cache))), where: te.where }; } finally { te.cleanup(); }
+    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, limit, te.env, cache))), where: te.where }; } finally { te.cleanup(); }
   };
   const r = await once(files);
   // the runner found none of the named files (not its tests): that is not a failure of the code – run its whole suite
@@ -375,6 +378,32 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     return once([]);
   }
   return r;
+}
+
+/**
+ * 3.4.0: the time limit of a test run. A targeted run: 30 min. The whole suite: the sum of the minutes this project's CI
+ * test jobs took here (recorded by runChecks), x1.5, at least 30 and at most 180 min – KAN-141's backend suite outgrew the
+ * fixed 30 min and every run was killed. Without recorded times: 30 min (a run without a database used to get 15).
+ */
+export function suiteTimeoutMs(project: { id: string }, whole: boolean): number {
+  if (!whole) return 30 * 60_000;
+  const mins = Object.values(ciJobMinutes(project.id)).filter((x) => x.test).reduce((a, x) => a + x.minutes, 0);
+  return Math.round(Math.min(180, Math.max(30, mins * 1.5)) * 60_000);
+}
+
+/** 3.4.0: this check's CI test jobs passed on this code (none stopped by a time limit) – the whole suite is not run again. */
+export function suiteCoveredByCi(checks: { ok: boolean; testJobsPassed?: string[]; timedOut?: string[] }): boolean {
+  return checks.ok && !!checks.testJobsPassed?.length && !checks.timedOut?.length;
+}
+
+/** 3.4.0: the shortest time limit of one CI job (45 min); tests set it lower. */
+let ciJobMinLimitMs = 45 * 60_000;
+export function setCiJobMinLimitForTests(ms: number | null): void { ciJobMinLimitMs = ms ?? 45 * 60_000; }
+
+/** Text for a run stopped by its time limit: what it means, never "the tests fail". */
+export function timedOutText(what: string, output: string): string {
+  const mins = /no result after (\d+) min/.exec(output)?.[1];
+  return `${what} was stopped by its time limit${mins ? ` (${mins} min)` : ""} before it finished – unproven, not a failure of the code. No test failed in the part that ran.`;
 }
 
 /**
@@ -961,13 +990,14 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
       mergeData(p.id, { leadCi: { ...(p.data.leadCi ?? {}), failures: r.failures ?? [], failedJobs, failedOnly: { ok: r.ok, head, at: new Date().toISOString() } } });
     } else {
       allOk &&= ok;
-      mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000), failures: r.failures ?? [], failedJobs } });
+      mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000), failures: r.failures ?? [], failedJobs,
+        testJobsPassed: r.testJobsPassed ?? [], testJobsTotal: r.testJobsTotal ?? 0, ...(r.timedOut?.length ? { timedOut: r.timedOut } : {}), preexisting: r.preexisting ?? [] } });
     }
-    audit("service", "lead.ci_checks", p.id, { ok, failedOnly: !!opts.failedOnly, ran: r.ran.length, notRun: r.notRun?.length ?? 0, failingJobs: r.failures?.length ?? 0, failingTests: (r.failures ?? []).reduce((n, f) => n + f.tests.length, 0) });
+    audit("service", "lead.ci_checks", p.id, { ok, failedOnly: !!opts.failedOnly, ran: r.ran.length, notRun: r.notRun?.length ?? 0, failingJobs: r.failures?.length ?? 0, failingTests: (r.failures ?? []).reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), timedOut: r.timedOut ?? [] });
     // 3.3.1 (8 Dec, KAN-141): "passes" only for what RAN – when no test ran here at all, the header says so, so a run of
     // set-up steps alone is never read as green tests
-    const testsRan = r.ran.some((x) => /\b(tests?|pytest|unittest|jest|vitest|mocha|playwright|cypress|go test)\b/i.test(x));
-    const noTests = !opts.failedOnly && r.ok && !testsRan && (r.notRun ?? []).some((x) => /\btest\b/i.test(x));
+    // 3.4.0: decided by the CI jobs' kind (any runner), not by runner names
+    const noTests = !opts.failedOnly && r.ok && !(r.testJobsPassed?.length) && (r.testJobsTotal ?? 0) > 0;
     if (noTests) allOk = false;
     if (opts.failedOnly) allOk &&= r.ok;
     const fixText = r.failures?.length ? fixAllText(r.failures, ciFailuresText(r.failures, 6000, fullList), !!opts.failedOnly) : r.output;
@@ -1049,7 +1079,13 @@ export function excludeTestOutputs(wt: string, extra: string[] = []): void {
 }
 
 /** Run the project's detected lint / format / type checks on the changed files. */
-export interface ChecksResult { ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[]; failures?: CiFailure[] }
+export interface ChecksResult { ok: boolean; output: string; ran: string[]; needsPerson?: string; personOutput?: string; personReport?: string; notRun?: string[]; preexisting?: string[]; failures?: CiFailure[];
+  /** 3.4.0: CI jobs of kind "test" that passed in this check (run or reused on this code) – the tests are proven */
+  testJobsPassed?: string[];
+  /** 3.4.0: jobs stopped by their time limit – unproven, never a failure of the code */
+  timedOut?: string[];
+  /** 3.4.0: how many CI jobs of kind "test" this repository's CI has (run here or not) */
+  testJobsTotal?: number }
 /** 3.3.3: a failed job's step run again on only the tests that failed (ci_checks failed_only) – keyed by job name, lower case. */
 export type CiTargets = Record<string, { step: number; command: string }>;
 async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[]; firstJobs?: string[]; targets?: CiTargets } = {}): Promise<ChecksResult> {
@@ -1119,6 +1155,10 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   // 21 Nov (B4): the variables that decide a CI step's result – not the folder path or a service's random port
   const keyEnv = (job: (typeof jobs)[number], s: (typeof jobs)[number]["steps"][number]) => ({ CI: "true", ...job.env, ...s.env });
   const browserSpecs = opts.browserSpecsFirst ? browserSpecsForChange(wt, G.changedFiles(wt, ctx.task.data.baseSha)) : [];
+  const testJobsPassed: string[] = [];
+  const timedOut: string[] = [];
+  const isTestJob = (j: (typeof jobs)[number]) => j.kinds.includes("test");
+  const minutesOf = ciJobMinutes(ctx.project.id);
   try {
     for (const [ji, job] of ordered.entries()) {
       liveLine(ctx, "checks", `CI job "${job.job}" (${ji + 1} of ${ordered.length})`, Math.round((ji / Math.max(1, ordered.length)) * 100));
@@ -1129,7 +1169,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
       const ignoreAware = job.kinds.some((k) => ["lint", "format", "types"].includes(k));
       const passedAt = job.steps.map((s) => cachedPass(commandKey(s.command, wt, keyEnv(job, s), `ci:${job.job}`))
         ?? passedBeforeNonCodeChanges(s.command, wt, keyEnv(job, s), { ignoreAware, isJunk: isJunkFile }));
-      if (job.steps.length && passedAt.every(Boolean)) { ran.push(`CI ${job.job}: ${reusedLine(passedAt[passedAt.length - 1]!)}`); continue; }
+      if (job.steps.length && passedAt.every(Boolean)) { ran.push(`CI ${job.job}: ${reusedLine(passedAt[passedAt.length - 1]!)}`); if (isTestJob(job)) testJobsPassed.push(job.job); continue; }
       // every code-only job starts from a fresh checkout; the build / test phase starts clean once and keeps its build
       if (codeOnly(job) || !buildPhase || job.services.length) G.cleanCheckOutputs(wt);
       if (!codeOnly(job)) buildPhase = true;
@@ -1138,6 +1178,10 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
         services = await startCiServices(job.services, `${ctx.task.id}-${job.job}`.slice(0, 40));
         if ("error" in services) { notRun.push(`${job.job} (${services.error})`); continue; }
       }
+      // 3.4.0: a job's own time limit – twice what it took here before, at least 45 min (was a fixed 45)
+      const jobLimit = Math.max(ciJobMinLimitMs, Math.round((minutesOf[job.job]?.minutes ?? 0) * 2 * 60_000));
+      const jobStart = Date.now();
+      let completed = true, targeted = false;
       try {
         for (const [si, s] of job.steps.entries()) {
           const key = `${s.command}|${JSON.stringify(s.env)}`;
@@ -1155,7 +1199,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           const run = async (cmd: string, cache: boolean) => {
             const once = (w: number) => {
               const capped = capTestWorkers(cmd, w);
-              const go = () => G.runCommand(capped.command, wt, 45 * 60_000, { ...capped.env, ...env }, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s), cacheCmd: cmd } : {});
+              const go = () => G.runCommand(capped.command, wt, jobLimit, { ...capped.env, ...env }, cache ? { cacheKey: `ci:${job.job}`, reuse: false, cacheEnv: keyEnv(job, s), cacheCmd: cmd } : {});
               return browser ? withBrowserLock(go) : go();
             };
             let res = await once(workers);
@@ -1166,11 +1210,12 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             }
             return res;
           };
-          let r: { code: number; output: string } = { code: 1, output: "" };
+          let r: { code: number; output: string; timedOut?: boolean } = { code: 1, output: "" };
           // 3.3.3 (failed_only): this job's failing step on only the tests that failed – never recorded as the job's pass
           const target = opts.targets?.[job.job.trim().toLowerCase()];
           if (target && target.step === si && target.command !== s.command) {
             ran.push(`CI ${job.job}: ${target.command} (only the tests that failed before)`);
+            targeted = true;
             r = await run(target.command, false);
           } else if (browser && browserSpecs.length) {
             const targeted = `${s.command}${/^(npm|pnpm|yarn|bun)\s/.test(s.command.trim()) ? " --" : ""} ${browserSpecs.join(" ")}`;
@@ -1180,6 +1225,13 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
             else r = await run(s.command, true);
           } else r = await run(s.command, true);
           if (r.code !== 0) {
+            completed = false;
+            // 3.4.0: stopped by the time limit – nothing failed, it did not finish: unproven, never a fix round
+            if (r.timedOut) {
+              timedOut.push(job.job);
+              notRun.push(`${job.job} (stopped by its time limit after ${Math.round(jobLimit / 60_000)} min before it finished – unproven, not a failure of the change; GitHub CI runs it)`);
+              break;
+            }
             const scan = job.kinds.includes("security");
             // a scanner that is not installed here (pip-audit, osv-scanner…): named in the PR as not run, never a failure
             if (scan && environmentFailure(r.output)) { notRun.push(`${job.job} (${environmentFailure(r.output)}: \`${s.command.split(" ")[0]}\`)`); break; }
@@ -1204,7 +1256,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
                 newOnes = mine.filter((m) => !theirs.includes(m));
                 const old = mine.filter((m) => theirs.includes(m));
                 if (old.length) preexisting.push(`${job.job}: ${old.length} failing here on ${baseLabel(ctx)} too – not caused by this change (${old.slice(0, 3).join("; ")}${old.length > 3 ? "; …" : ""})`);
-                if (!newOnes.length) { ran.push(`CI ${job.job}: only failures ${baseLabel(ctx)} has too – not blocking`); continue; }
+                if (!newOnes.length) { ran.push(`CI ${job.job}: only failures ${baseLabel(ctx)} has too – not blocking`); completed = true; continue; }
               }
             }
             const detail = newOnes ? `New failures (they pass on ${baseLabel(ctx)}):\n${newOnes.slice(0, 20).join("\n")}\n\n` : "";
@@ -1230,12 +1282,19 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
           }
         }
       } finally { if (services && "stop" in services) services.stop(); }
+      if (completed && job.steps.length) {
+        if (isTestJob(job)) testJobsPassed.push(job.job);
+        // 3.4.0: how long a complete run of this job takes here (time limits, the expected end, the CI summary)
+        if (!targeted) recordJobMinutes(ctx.project.id, job.job, (Date.now() - jobStart) / 60_000, isTestJob(job));
+      }
     }
   } finally { G.cleanCheckOutputs(wt); }
-  if (!failures.length) return { ok: true, output: "", ran, notRun, preexisting };
+  const testJobsTotal = jobs.filter(isTestJob).length + skippedJobs.filter((j) => j.kinds.includes("test")).length;
+  const proof = { testJobsPassed, testJobsTotal, ...(timedOut.length ? { timedOut } : {}) };
+  if (!failures.length) return { ok: true, output: "", ran, notRun, preexisting, ...proof };
   // a person's check is the outcome only when it is ALL that fails – anything the agent can fix comes first
   const onlyPerson = failures.every((f) => f.person) ? person[0] : undefined;
-  return { ok: false, output: ciFailuresText(failures), ran, notRun, preexisting, failures,
+  return { ok: false, output: ciFailuresText(failures), ran, notRun, preexisting, failures, ...proof,
     ...(onlyPerson ? { needsPerson: onlyPerson.job, personOutput: onlyPerson.output, personReport: onlyPerson.report } : {}) };
 }
 
@@ -1566,7 +1625,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
         if (!q.ok && !q.needsPerson) failure = `The project's checks fail (fix them; follow the repository's lint/format rules):\n${q.output}`;
       } else if (testCmd && lastFiles?.length) {
         const q = await runTests(ctx, testCmd, wt, lastFiles);
-        if (q.code !== 0 && !q.envError && !environmentFailure(q.output)) {
+        if (q.code !== 0 && !q.envError && !q.timedOut && !environmentFailure(q.output)) {
           const c = compactOutput(q.output, q.code);
           failure = `Tests fail:\n${c.failures.length ? c.text : truncate(failingSection(q.output), 4000)}`;
         }
@@ -1590,14 +1649,21 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       // 3.3.3: every failed CI job (JOB_SEP between them) – the quick re-check after the fix runs all of them, not only the first
       lastJob = checks.failures?.length ? [...new Set(checks.failures.map((f) => f.job))].join(JOB_SEP) : /CI check "([^"]+)" fails/.exec(checks.output)?.[1] ?? NO_CI_JOB;
     }
+    // 3.4.0 (KAN-141): the whole suite is not run AGAIN when this check's CI test jobs just passed on this code – they ran
+    // the project's tests as the PR runs them (six repeats of a 30-min suite there, all killed by the time limit)
+    else if (testCmd && wholeSuite && suiteCoveredByCi(checks)) {
+      const jobs = checks.testJobsPassed ?? [];
+      checks.ran.push(`the project's tests: covered by the CI test job${jobs.length === 1 ? "" : "s"} that passed on this code (${jobs.slice(0, 4).join(", ")}${jobs.length > 4 ? ", …" : ""}) – not run again`);
+    }
     else if (testCmd) {
       const t = await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);
-      const env = t.envError ? `no test database: ${t.envError}` : t.code !== 0 ? environmentFailure(t.output) : undefined;
+      const env = t.envError ? `no test database: ${t.envError}` : t.timedOut ? timedOutText("The whole test suite", t.output) : t.code !== 0 ? environmentFailure(t.output) : undefined;
       if (env) untested = env;
       else if (t.code !== 0) {
         const rerun = failedTestFiles(t.output, t.code, wt);
         const again = await runTests(ctx, testCmd, wt, rerun);
-        if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
+        if (again.timedOut) untested = timedOutText("The re-run of the failed tests", again.output);
+        else if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
         else {
           // F4: failures the base has too are not this change's – they never block it (like the CI jobs' comparison)
           const cmp = await compareTestsWithBase(ctx, testCmd, wt, again);

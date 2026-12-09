@@ -153,6 +153,43 @@ export class CiRuns {
   busy(): string[] { return [...new Set([...this.runs.values()].flat())]; }
   clash(wts: string[]): string[] { const b = new Set(this.busy()); return wts.filter((w) => b.has(w)); }
 }
+/**
+ * 3.4.0: may the lead finish? For every repository this ticket changed, ci_checks must have run on its CURRENT commit and
+ * passed with tests proven – or the repository has no CI test job at all, or every test job could not run on this
+ * computer (services, secrets, time limit; named in the PR). Failures that also fail on the base never block (ci_checks
+ * already leaves them out). A refusal names exactly what is missing; the same refusal a third time lets finish through
+ * with the gap recorded for the person (the lead never loops on it). Returns the refusal text, or the gaps to record.
+ */
+export function finishGate(leadId: string, parts: Task[], now = Date.now()): { refuse?: string; gaps: string[] } {
+  const missing: string[] = [], gaps: string[] = [];
+  for (const p0 of parts) {
+    const p = getTask(p0.id) ?? p0;
+    const wt = p.worktree;
+    if (!wt || !fs.existsSync(wt)) continue;
+    const base = p.data.baseSha;
+    const changed = base ? G.changedFiles(wt, base).length > 0 : true;
+    if (!changed) continue;
+    const head = G.headSha(wt);
+    const lc = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: { job: string; tests: unknown[] }[]; testJobsPassed?: string[]; testJobsTotal?: number; timedOut?: string[] };
+    if (!lc.head || lc.head !== head) { missing.push(`${p.project_id}: ci_checks has not run on its current commit ${head.slice(0, 8)} – run ci_checks for it`); continue; }
+    if (!lc.ok) {
+      const f = lc.failures ?? [];
+      missing.push(`${p.project_id}: ci_checks FAILS (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} failing tests: ${f.map((x) => x.job).slice(0, 4).join(", ")}) – fix ALL of it (then failed_only, then a full run). A failure that is not this change's must be shown to fail on the base too; if the person must accept it, ask_user`);
+      continue;
+    }
+    if (!(lc.testJobsPassed?.length) && (lc.testJobsTotal ?? 0) > 0) gaps.push(`${p.project_id}: no CI test job could run on this computer${lc.timedOut?.length ? ` (stopped by the time limit: ${lc.timedOut.join(", ")})` : ""} – the tests are proven only by GitHub CI on the PR`);
+    if ((lc.testJobsTotal ?? 0) === 0) gaps.push(`${p.project_id}: its CI has no test job – only the checks that exist ran`);
+  }
+  if (!missing.length) return { gaps };
+  const sig = missing.join("|");
+  const t = getTask(leadId);
+  const prev = (t?.data.finishGate ?? {}) as { sig?: string; n?: number };
+  const n = prev.sig === sig ? (prev.n ?? 0) + 1 : 1;
+  mergeData(leadId, { finishGate: { sig, n, at: new Date(now).toISOString() } });
+  if (n >= 3) return { gaps: [...gaps, ...missing.map((m) => `NOT PROVEN – ${m}`)] };
+  return { refuse: `Not yet – the CI is not proven in every changed repository:\n${missing.map((m) => `- ${m}`).join("\n")}`, gaps };
+}
+
 /** The worktrees ci_checks checks for `repo` (every part's when none is named) – the same choice ciChecksForParts makes. */
 export function ciWorktrees(parts: Task[], repo?: string): string[] {
   const r = repo?.trim().toLowerCase();
@@ -779,6 +816,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       },
       ciChecksResult: () => ci.results.length ? ci.results.splice(0).join("\n\n") : ci.busy().length ? `Still running on ${ci.busy().join(", ")} – the result arrives as a message.` : "No background ci_checks result is waiting.",
       ciRunning: () => ci.busy(),
+      // 3.4.0: finish only when every changed repository's CI is proven on its current commit (KAN-141 finished with a
+      // failing test; the pre-PR step found it again hours later) – work turns only, never more than twice in a row
+      ...(mode === "work" ? { ciProof: () => finishGate(lead.id, parts) } : {}),
     }),
   };
   const only = LEAD_TOOLS_BY_MODE[mode];
