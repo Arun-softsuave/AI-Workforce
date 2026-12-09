@@ -172,3 +172,50 @@ test("3.4.0: finish passes – with the gap named – when the CI has no test jo
   assert.equal(g.refuse, undefined);
   assert.match(g.gaps.join("\n"), /no CI test job could run on this computer \(stopped by the time limit: Tests \(a\)\)/);
 });
+
+// ---------------------------------------------------------------- 3.4.1: the order of work, enforced in code
+
+test("3.4.1: after a failing ci_checks a full run is refused until failed_only passed – the second refusal on the same commit runs anyway", async () => {
+  const r = repoWithCi("order341", { failing: true });
+  const lead = createTask({ projectId: "order341", source: "jira", sourceId: "r341-lead", sourceRef: "KAN-3411", title: "t", kind: "assigned", state: "RUNNING" as any, data: {} });
+  let text = await ciChecksForParts(lead, [r.part]);
+  assert.match(text, /FAILS/);
+  // the lead asks for a full run again: refused, it is told to run failed_only
+  text = await ciChecksForParts(lead, [getTask(r.part.id)!]);
+  assert.match(text, /Not run yet: the last ci_checks here failed \("Tests"\)\. Run ci_checks with failed_only first/);
+  // the fix, then failed_only passes, then the full run is allowed
+  fs.rmSync(path.join(r.repo, "broken.txt")); sh(r.repo, "add", "-A"); sh(r.repo, "commit", "-q", "-m", "fix");
+  text = await ciChecksForParts(lead, [getTask(r.part.id)!]);
+  assert.match(text, /Run ci_checks with failed_only first/, "a new commit: still failed_only first");
+  text = await ciChecksForParts(lead, [getTask(r.part.id)!], undefined, { failedOnly: true });
+  assert.match(text, /now PASS/);
+  text = await ciChecksForParts(lead, [getTask(r.part.id)!]);
+  assert.match(text, /ci_checks: PASSED/);
+  // never a loop: a second refusal on the same commit runs the full check
+  const loop = repoWithCi("loop341", { failing: true });
+  await ciChecksForParts(lead, [loop.part]);
+  assert.match(await ciChecksForParts(lead, [getTask(loop.part.id)!]), /failed_only first/);
+  assert.match(await ciChecksForParts(lead, [getTask(loop.part.id)!]), /FAILS/, "the second time it runs");
+});
+
+test("3.4.1: a full ci_checks brings in the latest base first; a conflict goes back to the lead and nothing is resolved for it", async () => {
+  const r = repoWithCi("sync341");
+  const lead = createTask({ projectId: "sync341", source: "jira", sourceId: "r341-sl", sourceRef: "KAN-3412", title: "t", kind: "assigned", state: "RUNNING" as any, data: {} });
+  // the base moves on: another change lands on main
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "aiw341-"));
+  const origin = sh(r.repo, "remote", "get-url", "origin");
+  sh(other, "clone", "-q", origin, "c"); const c = path.join(other, "c");
+  sh(c, "config", "user.email", "t@example.com"); sh(c, "config", "user.name", "t");
+  fs.writeFileSync(path.join(c, "landed.txt"), "from main\n"); sh(c, "add", "-A"); sh(c, "commit", "-q", "-m", "landed"); sh(c, "push", "-q", "origin", "HEAD:main");
+  let text = await ciChecksForParts(lead, [r.part]);
+  assert.match(text, /Brought in the latest main first/);
+  assert.ok(fs.existsSync(path.join(r.repo, "landed.txt")), "the base's change is in the branch");
+  assert.equal(getTask(r.part.id)!.data.baseSha, sh(c, "rev-parse", "HEAD"));
+  // a conflicting change on main: the merge is undone and the lead gets the files
+  fs.writeFileSync(path.join(c, "feature.txt"), "main's version\n"); sh(c, "add", "-A"); sh(c, "commit", "-q", "-m", "clash"); sh(c, "push", "-q", "origin", "HEAD:main");
+  const head = sh(r.repo, "rev-parse", "HEAD");
+  text = await ciChecksForParts(lead, [getTask(r.part.id)!]);
+  assert.match(text, /Not run: the latest main conflicts with this branch in feature\.txt/);
+  assert.equal(sh(r.repo, "rev-parse", "HEAD"), head, "the branch is as it was");
+  assert.equal(sh(r.repo, "status", "--porcelain"), "", "no half-done merge");
+});

@@ -155,8 +155,8 @@ test("the lead is told every enforced token rule – and nothing when all are of
   assert.equal(efficiencyRules(EFFICIENCY_DEFAULTS, "claude-login", 2), "");
   assert.equal(leadSystemPrompt(LEAD_TOOLS_RULE, "work", ""), leadSystemPrompt(LEAD_TOOLS_RULE, "work"));
   const all = efficiencyRules({ ...EFFICIENCY_DEFAULTS, freshHelpers: true, readGuard: true, testBatch: true, builderModel: "auto", parallelBuilders: "auto" }, "claude-login", 2);
-  for (const re of [/FRESH helper for every new task/, /120k/, /code_query/, /run_tests/, /-strong/, /one repository at a time/]) assert.match(all, re);
-  assert.doesNotMatch(efficiencyRules({ ...EFFICIENCY_DEFAULTS, parallelBuilders: "auto" }, "claude", 2), /one repository at a time/);
+  for (const re of [/FRESH helper for every new task/, /120k/, /code_query/, /run_tests/, /-strong/, /Builders are staggered/, /as soon as the Contract is in the design document/, /Never wait for the backend's CI/]) assert.match(all, re);
+  assert.doesNotMatch(efficiencyRules({ ...EFFICIENCY_DEFAULTS, parallelBuilders: "auto" }, "claude", 2), /Builders are staggered/);
   assert.match(leadSystemPrompt(LEAD_TOOLS_RULE, "work", all), /# Token rules \(enforced\)/);
 });
 

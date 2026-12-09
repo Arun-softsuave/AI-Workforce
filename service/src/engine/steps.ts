@@ -860,6 +860,43 @@ export async function bringInLatestBase(ctx: StepCtx, wt: string): Promise<{ ok:
 }
 
 /**
+ * 3.4.1 (KAN-141): before the lead's full CI run, the latest base is merged in (or rebased onto, when the team rebases),
+ * so the final CI checks what the PR will be – before, dev moved overnight, the pre-PR step merged it, two migrations
+ * had the same number and everything ran again. A conflict is NEVER resolved here (no coding agent inside a lead tool
+ * call): the merge is undone and the lead gets the conflicted files to resolve itself. moved: new base commits came in.
+ */
+export async function syncBaseForLead(ctx: StepCtx, wt: string): Promise<{ moved: boolean; baseBranch: string; conflict?: string[]; why?: string }> {
+  const baseBranch = (await stackBaseOf(ctx.task)) ?? ctx.project.github?.baseBranch ?? "main";
+  if (ctx.task.data.bench) return { moved: false, baseBranch };
+  let latest: { ref: string; sha: string };
+  try { latest = G.resolveBase(ctx.project.local.path, baseBranch); } catch { return { moved: false, baseBranch }; }
+  if (!latest.sha || latest.sha === ctx.task.data.baseSha) return { moved: false, baseBranch };
+  // already in the branch (a merge by hand): only the record moves
+  if (G.git(wt, ["merge-base", latest.sha, "HEAD"], { allowFail: true }).trim() === latest.sha) { ctx.save({ baseSha: latest.sha }); return { moved: false, baseBranch }; }
+  const { teamUpdateStyle } = await import("./steps/rebase.js");
+  if (teamUpdateStyle(ctx.project) === "rebase" && G.rebaseOnto(wt, latest.ref)) {
+    ctx.save({ baseSha: latest.sha }); await ensureNodePackages(wt, ctx.project.local.path); return { moved: true, baseBranch };
+  }
+  const msg = commitMessageFor(ctx.project.conventions, jiraKey(ctx.task) || "", "chore", `merge ${baseBranch} into ${ctx.task.branch ?? "the branch"}`, []);
+  let merged = false;
+  try { G.git(wt, ["merge", "--no-ff", "-m", msg, latest.ref]); merged = true; } catch { /* conflict or a hook */ }
+  if (!merged) {
+    const names = G.git(wt, ["diff", "--name-only", "--diff-filter=U"], { allowFail: true }).split("\n").map((x) => x.trim()).filter(Boolean);
+    if (!names.length && G.git(wt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], { allowFail: true })) {
+      const done = commitMerge(wt, msg, latest.ref);
+      if (done.ok) { merged = true; noteHookBypass(ctx, done.bypassed); }
+    }
+    if (!merged) {
+      G.git(wt, ["merge", "--abort"], { allowFail: true });
+      return { moved: false, baseBranch, ...(names.length ? { conflict: names } : { why: "git refused the merge" }) };
+    }
+  }
+  ctx.save({ baseSha: latest.sha });
+  await ensureNodePackages(wt, ctx.project.local.path);
+  return { moved: true, baseBranch };
+}
+
+/**
  * 2.7 (KAN-90): right before the push after your PR approval – the latest base merged in, so the PR never opens with a
  * conflict (KAN-90: approved 11:30, PRs 12:04, conflict alerts 12:22 and 14:21). A clean merge goes on (CI runs
  * everything on the PR); a merge with conflicts is resolved and the change's tests run (fix rounds as usual). When that
@@ -961,15 +998,40 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
     if (!project) { out.push(`## ${p.project_id}\nNo project settings – not checked.`); allOk = false; continue; }
     const dirty = G.git(wt, ["status", "--porcelain", "--untracked-files=normal"], { allowFail: true }).trim();
     if (dirty) { out.push(`## ${p.project_id}\nNot run: uncommitted changes – commit first (CI runs the committed code):\n${truncate(dirty, 800)}`); allOk = false; continue; }
-    const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); return getTask(p.id)!; } } as unknown as StepCtx;
-    const before = (p.data.leadCi ?? {}) as { failures?: CiFailure[]; failedJobs?: string[] };
+    const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); ctx.task = getTask(p.id)!; return ctx.task; } } as unknown as StepCtx;
+    const before = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: CiFailure[]; failedJobs?: string[]; failedOnly?: { ok?: boolean; head?: string }; fullRefused?: string };
     const fixable = (before.failures ?? []).filter((f) => !f.person);
+    const notes: string[] = [];
+    let failedOnly = !!opts.failedOnly;
+    if (!failedOnly) {
+      // 3.4.1: the full run checks what the PR will be – the latest base first (a conflict goes back to the lead)
+      const sync = await syncBaseForLead(ctx, wt);
+      if (sync.conflict?.length || sync.why) {
+        out.push(`## ${p.project_id}\nNot run: the latest ${sync.baseBranch} ${sync.conflict?.length ? `conflicts with this branch in ${sync.conflict.slice(0, 10).join(", ")}${sync.conflict.length > 10 ? ", …" : ""}` : `could not be merged in (${sync.why})`}. Merge origin/${sync.baseBranch} into the branch yourself, resolve it (keep both sides' intent; a migration goes after the base's newest), run the affected tests, commit, then call ci_checks.`);
+        allOk = false; continue;
+      }
+      if (sync.moved) notes.push(`Brought in the latest ${sync.baseBranch} first (it had moved) – this run checks the branch with it.`);
+      // 3.4.1: after a failing run, only the tests that failed run first (minutes), then the full run (KAN-141: the lead went
+      // straight to two more full runs of 95 and 118 min). Twice in a row on the same commit runs anyway – never a loop.
+      const head0 = G.headSha(wt);
+      const targetable = fixable.some((f) => failedOnlyCommand(f.command, f.tests) !== undefined);
+      if (before.ok === false && fixable.length && before.failedOnly?.head !== head0 && before.fullRefused !== head0 && !sync.moved) {
+        if (targetable) {
+          mergeData(p.id, { leadCi: { ...(getTask(p.id)!.data.leadCi ?? {}), fullRefused: head0 } });
+          out.push(`## ${p.project_id}\nNot run yet: the last ci_checks here failed (${fixable.map((f) => `"${f.job}"`).join(", ")}). Run ci_checks with failed_only first – only those tests, minutes – and the full run once they pass.`);
+          allOk = false; continue;
+        }
+        // nothing to target (lint, types, build…): only the failed jobs now, the full run after them
+        failedOnly = true;
+        notes.push(`Only the jobs that failed last time ran (they have no single tests to pick) – call ci_checks again for the full run once they pass.`);
+      }
+    }
     // 3.3.3 (failed_only): only the tests that failed last time, with each job's own command – minutes, not the whole suite
-    if (opts.failedOnly && !fixable.length) { out.push(`## ${p.project_id}\nNothing failed in the last ci_checks here – run ci_checks (without failed_only) for the full run.`); allOk = false; continue; }
+    if (failedOnly && !fixable.length) { out.push(`## ${p.project_id}\nNothing failed in the last ci_checks here – run ci_checks (without failed_only) for the full run.`); allOk = false; continue; }
     const targets: CiTargets = {};
-    if (opts.failedOnly) for (const f of fixable) targets[f.job.trim().toLowerCase()] = { step: f.step, command: failedOnlyCommand(f.command, f.tests) ?? f.command };
+    if (failedOnly) for (const f of fixable) targets[f.job.trim().toLowerCase()] = { step: f.step, command: failedOnlyCommand(f.command, f.tests) ?? f.command };
     const started = Date.now();
-    const r = await runChecks(ctx, wt, opts.failedOnly
+    const r = await runChecks(ctx, wt, failedOnly
       ? { withServices: true, onlyJobs: fixable.map((f) => f.job), targets }
       : { withServices: true, browserSpecsFirst: true, firstJobs: before.failedJobs });
     const ok = r.ok || !!r.needsPerson;
@@ -984,8 +1046,8 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
         fs.writeFileSync(fullList, ciFailuresDoc(p.project_id, head, r.failures));
       } catch { fullList = undefined; }
     }
-    const failedJobs = [...new Set([...(r.failures ?? []).map((f) => f.job), ...(opts.failedOnly ? before.failedJobs ?? [] : [])])];
-    if (opts.failedOnly) {
+    const failedJobs = [...new Set([...(r.failures ?? []).map((f) => f.job), ...(failedOnly ? before.failedJobs ?? [] : [])])];
+    if (failedOnly) {
       // never a pass of the CI jobs: only the failures are kept up to date (the full run proves the rest)
       mergeData(p.id, { leadCi: { ...(p.data.leadCi ?? {}), failures: r.failures ?? [], failedJobs, failedOnly: { ok: r.ok, head, at: new Date().toISOString() } } });
     } else {
@@ -993,22 +1055,23 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
       mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), minutes: Math.round((Date.now() - started) / 60_000), failures: r.failures ?? [], failedJobs,
         testJobsPassed: r.testJobsPassed ?? [], testJobsTotal: r.testJobsTotal ?? 0, ...(r.timedOut?.length ? { timedOut: r.timedOut } : {}), preexisting: r.preexisting ?? [] } });
     }
-    audit("service", "lead.ci_checks", p.id, { ok, failedOnly: !!opts.failedOnly, ran: r.ran.length, notRun: r.notRun?.length ?? 0, failingJobs: r.failures?.length ?? 0, failingTests: (r.failures ?? []).reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), timedOut: r.timedOut ?? [] });
+    audit("service", "lead.ci_checks", p.id, { ok, failedOnly: failedOnly, ran: r.ran.length, notRun: r.notRun?.length ?? 0, failingJobs: r.failures?.length ?? 0, failingTests: (r.failures ?? []).reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), timedOut: r.timedOut ?? [] });
     // 3.3.1 (8 Dec, KAN-141): "passes" only for what RAN – when no test ran here at all, the header says so, so a run of
     // set-up steps alone is never read as green tests
     // 3.4.0: decided by the CI jobs' kind (any runner), not by runner names
-    const noTests = !opts.failedOnly && r.ok && !(r.testJobsPassed?.length) && (r.testJobsTotal ?? 0) > 0;
+    const noTests = !failedOnly && r.ok && !(r.testJobsPassed?.length) && (r.testJobsTotal ?? 0) > 0;
     if (noTests) allOk = false;
-    if (opts.failedOnly) allOk &&= r.ok;
-    const fixText = r.failures?.length ? fixAllText(r.failures, ciFailuresText(r.failures, 6000, fullList), !!opts.failedOnly) : r.output;
+    if (failedOnly) allOk &&= r.ok;
+    const fixText = r.failures?.length ? fixAllText(r.failures, ciFailuresText(r.failures, 6000, fullList), failedOnly) : r.output;
     out.push([
-      `## ${p.project_id}: ${opts.failedOnly
+      `## ${p.project_id}: ${failedOnly
         ? (r.ok ? "the tests that failed before now PASS – now run ci_checks once (the full run, every job) to confirm" : "still failing (only the tests that failed before were run)")
         : noTests ? "the jobs that ran here pass, but NO TEST JOB RAN on this computer (see Not run) – the tests are unproven" : r.ok ? "every CI job passes" : r.needsPerson ? `passes, except "${r.needsPerson}" – recorded results the user decides on at the final check` : "FAILS"}`,
-      r.ok || (r.needsPerson && !opts.failedOnly) ? "" : fixText,
+      r.ok || (r.needsPerson && !failedOnly) ? "" : fixText,
       r.ran.length ? `Ran:\n${r.ran.map((x) => `- ${x}`).join("\n")}` : "",
       r.notRun?.length ? `Not run on this computer (GitHub CI runs them; named in the PR):\n${r.notRun.map((x) => `- ${x}`).join("\n")}` : "",
       r.preexisting?.length ? `Already failing on the base branch (not caused by this change):\n${r.preexisting.map((x) => `- ${x}`).join("\n")}` : "",
+      ...notes,
     ].filter(Boolean).join("\n"));
   }
   return `${allOk ? "ci_checks: PASSED" : "ci_checks: NOT PASSED"}\n\n${out.join("\n\n")}`;

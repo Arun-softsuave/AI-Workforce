@@ -332,7 +332,8 @@ export function efficiencyRules(eff: Required<EfficiencySettings>, provider: str
   if (eff.readGuard) lines.push("- Read code with code_query / code_affected and Read with offset/limit; whole big files, a second whole read and cat / sed -n / grep -r are refused. Brief your helpers the same way.");
   if (eff.testBatch) lines.push("- Tests run through run_tests with every changed test file in one call (no pytest / vitest / jest in the shell).");
   if (eff.builderModel === "auto") lines.push("- backend-dev / frontend-dev may run on a smaller model; when one fails the same task the same way twice, give that task to backend-dev-strong / frontend-dev-strong.");
-  if (eff.parallelBuilders === "auto" && provider === "claude-login" && repos > 1) lines.push("- Build one repository at a time on this plan: backend first, then start the frontend helper once the backend is committed (two large builders at once use up the 5-hour limit).");
+  // 3.4.1 (KAN-141: the frontend started ~5 h after the backend): the frontend needs the CONTRACT, not the backend's code
+  if (eff.parallelBuilders === "auto" && provider === "claude-login" && repos > 1) lines.push("- Builders are staggered on this plan (two large builders at once use up the 5-hour limit): backend first; start the frontend helper as soon as the Contract is in the design document and the backend helper has finished its first slice – at the latest when the backend's ci_checks starts. Never wait for the backend's CI.");
   return lines.length ? `# Token rules (enforced)\n${lines.join("\n")}` : "";
 }
 
