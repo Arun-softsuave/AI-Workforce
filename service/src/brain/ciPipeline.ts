@@ -40,6 +40,21 @@ export interface CiJob {
   serviceSpecs?: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[]; /** 2.6.7: the workflow's --health-* options */ health?: string[] }[];
   /** The workflow runs only when a changed file matches one of these (on.pull_request.paths); empty = always. */
   paths?: string[];
+  /** 3.4.7: the job joins files other jobs uploaded (its download-artifact action) – it can only run on GitHub. */
+  needsArtifacts?: string;
+}
+
+/**
+ * 3.4.7: a step whose `if:` is true only after a failure (`failure()`, `cancelled()`, or a result / outcome compared with
+ * 'failure' / 'cancelled' / 'skipped') – a guard that fails the job when an earlier job failed. Not when the condition is
+ * negated (`!contains(…, 'failure')`, `!= 'failure'`): that one runs in a healthy run.
+ */
+export function failureOnlyStep(s: any): boolean {
+  const cond = typeof s?.if === "string" ? s.if : "";
+  if (!cond) return false;
+  const fail = /\b(failure|cancelled)\(\)|['"](failure|cancelled|skipped)['"]/i.test(cond);
+  const negated = /!\s*\(?\s*(contains|failure|cancelled)\b|!=\s*['"](failure|cancelled|skipped)['"]|\bsuccess\(\)/i.test(cond);
+  return fail && !negated;
 }
 
 export interface CiPipeline { files: string[]; jobs: CiJob[]; detectedAt: string }
@@ -141,7 +156,13 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
   }
   for (const [id, j] of expanded) {
     if (!j || typeof j !== "object") continue;
-    const steps: any[] = Array.isArray(j.steps) ? j.steps : [];
+    // 3.4.7 (KAN-141): a step that runs only when something failed ("Fail if a test job did not pass": `if: failure()`,
+    // `contains(needs.*.result, 'failure')` → `exit 1`) never runs in a healthy run – it was run here unconditionally
+    const steps: any[] = (Array.isArray(j.steps) ? j.steps : []).filter((s: any) => !failureOnlyStep(s));
+    // 3.4.7 (KAN-141): a job that joins what OTHER jobs uploaded (needs + actions/download-artifact: coverage combine,
+    // merged test reports) has nothing to join on this computer – the files exist only on GitHub
+    const needsList = asList(j.needs);
+    const artifactAction = needsList.length ? steps.map((s) => String(s?.uses ?? "")).find((u) => /^actions\/download-artifact@/i.test(u)) : undefined;
     const commands = steps.filter((s) => typeof s?.run === "string").map((s) => String(s.run).trim().split("\n")[0].trim()).filter(Boolean);
     const actions = steps.filter((s) => typeof s?.uses === "string").map((s) => String(s.uses));
     const stepNames = steps.map((s) => String(s?.name ?? "")).join(" ");
@@ -181,7 +202,7 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
     })).filter((x) => x.image && !/\$\{\{/.test(x.image));
     const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
     const paths = asList(prOn?.paths).filter((p) => !p.startsWith("!"));
-    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, runSecrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths });
+    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, runSecrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths, ...(artifactAction ? { needsArtifacts: artifactAction } : {}) });
   }
   return jobs;
 }
@@ -318,6 +339,8 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
     // action uses (e.g. a coverage upload) still runs here – the action is GitHub's part
     const needs = j.runSecrets ?? j.secrets;
     if (needs.length) { opts.skipped?.push({ job: j.name, kinds: j.kinds, command: needs.map((x) => `secrets.${x}`).join(", "), reason: `its commands need the secret${needs.length > 1 ? "s" : ""} ${needs.join(", ")}` }); continue; }
+    // 3.4.7: a job that joins other jobs' uploads (coverage combine, merged reports) – named, GitHub CI runs it
+    if (j.needsArtifacts) { opts.skipped?.push({ job: j.name, kinds: j.kinds, command: j.needsArtifacts, reason: "it joins the files other CI jobs upload (download-artifact) – they exist only on GitHub" }); continue; }
     const services = j.serviceSpecs ?? [];
     if (j.services.length && (!opts.withServices || services.length < j.services.length)) continue;   // services only at the final check
     if (j.paths?.length && opts.changedFiles && !opts.changedFiles.some((f) => j.paths!.some((p) => globToRegExp(p).test(f)))) continue;
