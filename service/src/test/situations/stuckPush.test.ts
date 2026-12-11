@@ -16,6 +16,8 @@ import { resumeTask } from "../../engine/engine.js";
 import { requestApproval, decide } from "../../approvals/approvals.js";
 import { stateLabel } from "../../api/dashboardData.js";
 import * as G from "../../git/git.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 /**
  * E13 – an agent is stuck after its round limit: ONE message (what failed, what it tried, retry / take over / cancel),

@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, engineVersion, judgmentOn, type ProjectConfig, type Settings } from "../core/config.js";
+import { guardTests } from "../brain/guardTests.js";
+import { detectCiPipeline as detectCiPipelineSync } from "../brain/ciPipeline.js";
+import { loadSettings, getProject, engineVersion, judgmentOn, localCiMode, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
@@ -182,7 +184,7 @@ export function makeAgentCaller(ctxRef: () => StepCtx) {
  * already uses it (an SDK import, a model id) outside hidden folders and docs – authorship phrases stay blocked anyway.
  */
 export function productNamesAllowed(ctx: StepCtx, wt: string): boolean {
-  if (/(claude|anthropic)/i.test(ticketText(ctx.task))) return true;
+  if (/\b(claude|anthropic)\b/i.test(ticketText(ctx.task))) return true;
   const base = ctx.task.data.baseSha as string | undefined;
   if (!base) return false;
   const kept = ctx.task.data.productNames as { base?: string; allowed?: boolean } | undefined;
@@ -575,14 +577,14 @@ export function implementerAllow(testCmd?: string, extra: string[] = []): string
 }
 
 /** Commit with the team's message convention (e.g. "feat(buyer): validate input length KAN-42"). */
-export function commitWithConvention(ctx: StepCtx, wt: string, summary: string, typeOverride?: string): void {
+export function commitWithConvention(ctx: StepCtx, wt: string, summary: string, typeOverride?: string, opts: { trackedOnly?: boolean } = {}): void {
   const files = G.changedFiles(wt, ctx.task.data.baseSha ?? "HEAD~1");
   const status = G.git(wt, ["status", "--porcelain"], { allowFail: true }).split("\n").map((l) => l.slice(3).trim()).filter(Boolean);
   // fixes on a PR (review comments, CI, QA issues) are "fix" commits under the PR's ticket
   const type = typeOverride ?? (ctx.task.kind === "pr_fix" ? "bug" : ctx.task.data.triage?.type);
   const key = (ctx.task.kind === "pr_fix" ? ctx.task.data.ticket?.key : undefined) || jiraKey(ctx.task) || ctx.task.id;
   const msg = commitMessageFor(ctx.project.conventions, /^PR-\d+$/.test(key) ? "" : key, type, summary, [...new Set([...status, ...files])]);
-  G.commitAll(wt, msg, ctx.settings.profile.name || "Developer");
+  G.commitAll(wt, msg, ctx.settings.profile.name || "Developer", opts);
 }
 
 /** New files of this change that never belong in a PR (brain/standards.ts NEVER_PUSH + the team's test layout). */
@@ -591,8 +593,16 @@ export function strayFiles(ctx: StepCtx, wt: string): { file: string; why: strin
   if (!base) return [];
   const layout = ctx.project.conventions?.standards?.tests;
   const imageDirs = ["public/", "assets/", "static/", "src/assets/", "app/assets/", "images/"];
+  // 3.5 (KAN-141): a NEW file inside a folder the repository's CI commands write results to (from the workflow, any job)
+  let outDirs: string[] = [];
+  try {
+    const ci = detectCiPipelineSync(wt);
+    outDirs = [...ciOutputFiles((ci?.jobs ?? []).flatMap((j) => j.runs ?? j.commands)), ...TEST_OUTPUT_EXCLUDES].filter((d) => d.endsWith("/"));
+  } catch { /* no CI files */ }
   return G.changedFiles(wt, base).filter((f) => fs.existsSync(path.join(wt, f))).flatMap((f) => {
     const existed = G.git(wt, ["ls-tree", "--name-only", base, "--", f], { allowFail: true }).trim() !== "";
+    const out = !existed && outDirs.find((d) => f === d.slice(0, -1) || f.startsWith(d) || f.includes(`/${d}`));
+    if (out) return [{ file: f, why: `test output of the CI commands (${out}) – never part of a PR` }];
     const v = classifyFile(f, layout, existed, imageDirs);
     return v.kind === "junk" ? [{ file: f, why: v.why }] : [];
   });
@@ -1022,6 +1032,8 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
     const dirty = G.git(wt, ["status", "--porcelain", "--untracked-files=normal"], { allowFail: true }).trim();
     if (dirty) { out.push(`## ${p.project_id}\nNot run: uncommitted changes – commit first (CI runs the committed code):\n${truncate(dirty, 800)}`); allOk = false; continue; }
     const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); ctx.task = getTask(p.id)!; return ctx.task; } } as unknown as StepCtx;
+    // 3.5 (11 Dec): workflow.localCi "quick" – the quick check (minutes); the full CI runs on GitHub after the PR
+    if (localCiMode(ctx.settings) === "quick") { const q = await quickLeadCheck(ctx, wt, lead); out.push(q.text); allOk &&= q.ok; continue; }
     const before = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: CiFailure[]; failedJobs?: string[]; failedOnly?: { ok?: boolean; head?: string }; fullRefused?: string };
     const fixable = (before.failures ?? []).filter((f) => !f.person);
     const notes: string[] = [];
@@ -1121,6 +1133,54 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
 }
 
 /**
+ * 3.5 (11 Dec): the lead's ci_checks in workflow.localCi "quick" – the CI jobs' lint / format / type work, the team's
+ * checks, and the tests of the changed files plus the guard tests near them (never the whole suite, E2E, coverage or
+ * service-backed jobs: GitHub's CI runs those on the PR, and a red result there is fixed from its log). Minutes, so no
+ * failed_only step. The result is recorded as data.leadCi (quick: true) for the finish gate.
+ */
+export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Promise<{ ok: boolean; text: string }> {
+  const p = ctx.task;
+  const started = Date.now();
+  const r = await runChecks(ctx, wt, { quick: true });
+  const failures: CiFailure[] = [...(r.failures ?? [])];
+  const ran = [...r.ran];
+  const preexisting = [...(r.preexisting ?? [])];
+  const testCmd = p.data.testsUnavailable ? undefined : testCommandOf(ctx);
+  const files = testCmd ? quickTestFiles(ctx, wt, testCmd) : [];
+  let untested: string | undefined;
+  if (testCmd && files.length) {
+    ran.push(`the change's tests and guard tests (${files.length} file${files.length === 1 ? "" : "s"}): ${files.slice(0, 6).join(", ")}${files.length > 6 ? ", …" : ""}`);
+    const t = await runTests(ctx, testCmd, wt, files, { noFallback: true });
+    const env = t.envError ? `no test database: ${t.envError}` : t.timedOut ? timedOutText("The change's tests", t.output) : t.code !== 0 ? environmentFailure(t.output) : undefined;
+    if (env) untested = env;
+    else if (t.code !== 0) {
+      const cmp = await compareTestsWithBase(ctx, testCmd, wt, t);
+      if (cmp?.preexisting.length) preexisting.push(`the change's tests: ${cmp.preexisting.length} failing on ${baseLabel(ctx)} too – not caused by this change (${cmp.preexisting.slice(0, 3).join("; ")})`);
+      if (!cmp || cmp.newOnes.length) {
+        const tests = failingTests(t.output, t.code);
+        const keep = cmp ? tests.filter((x) => cmp.newOnes.some((n) => n === x.id || n.endsWith(x.id) || x.id.endsWith(n))) : tests;
+        failures.push({ job: "the change's tests", step: -1, command: testCmd, tests: keep.length ? keep : tests, text: `Tests fail:\n${compactOutput(t.output, t.code).text || truncate(failingSection(t.output), 4000)}` });
+      }
+    }
+  } else if (testCmd) ran.push("the project's tests: no test file for the changed files or guard test here – GitHub CI runs the suite on the PR");
+  const ok = !failures.some((f) => !f.person);
+  const head = G.headSha(wt);
+  const githubOnly = r.githubOnly ?? [];
+  mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), quick: true, minutes: Math.round((Date.now() - started) / 60_000), failures, failedJobs: [...new Set(failures.map((f) => f.job))],
+    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, githubOnly, preexisting, ...(untested ? { untested } : {}) } });
+  audit("service", "lead.ci_checks", p.id, { ok, quick: true, ran: ran.length, githubOnly: githubOnly.length, failingJobs: failures.length, failingTests: failures.reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), lead: lead.id });
+  const text = [
+    `## ${p.project_id}: ${ok ? "the quick checks PASS (lint / format / types, the change's tests and the guard tests)" : "the quick checks FAIL"} – the full CI runs on GitHub after the PR`,
+    ok ? "" : `${ciFailuresText(failures, 6000)}\n\nFix ALL of it in ONE round (group by root cause), commit, then call ci_checks again – it takes minutes.`,
+    ran.length ? `Ran:\n${ran.map((x) => `- ${x}`).join("\n")}` : "",
+    untested ? `Tests not run on this computer: ${untested}` : "",
+    githubOnly.length ? `Runs on GitHub CI after the PR (not here): ${githubOnly.join(", ")}` : "",
+    preexisting.length ? `Already failing on the base branch (not caused by this change):\n${preexisting.map((x) => `- ${x}`).join("\n")}` : "",
+  ].filter(Boolean).join("\n");
+  return { ok, text };
+}
+
+/**
  * 3.3.3: what to do with a failing ci_checks – the WHOLE list in one fix round, then only the failed tests, then one full
  * run. Never "fix only this" (that found KAN-141's 124 failures one CI run at a time).
  */
@@ -1160,9 +1220,14 @@ export function ciOutputFiles(commands: string[], env: Record<string, string>[] 
   const out = new Set<string>();
   const add = (f: string | undefined) => {
     const v = String(f ?? "").replace(/^["']|["']$/g, "").trim();
-    if (v && !/^[\/]|^[A-Za-z]:|\.\.|\$|\{/.test(v) && /^[\w.-]+$/.test(v)) out.add(v);
+    // a file name (no folders); an output FOLDER (ends with /) may be a relative path
+    if (v && !/^[\/]|^[A-Za-z]:|\.\.|\$|\{/.test(v) && (/^[\w.-]+$/.test(v) || /^[\w.\/-]+\/$/.test(v))) out.add(v);
   };
   for (const c of commands) {
+    // 3.5 (KAN-141): vitest's shard results (`--reporter=blob` → .vitest-reports/ unless --outputFile says otherwise),
+    // and any runner's output folder (`--outputDir`, `--output-dir`, `--output`, `--reportsDirectory`, `--results-dir`)
+    if (/--reporter[= ]blob\b/.test(c) && !/--outputFile/.test(c)) { out.add(".vitest-reports/"); out.add("blob-report/"); }
+    for (const m of c.matchAll(/--(?:outputDir|output-dir|output|reportsDirectory|coverage\.reportsDirectory|results-dir|resultsDir)[= ]("[^"]+"|'[^']+'|\S+)/g)) add(`${m[1].replace(/^["']|["']$/g, "").replace(/\/+$/, "")}/`);
     for (const m of c.matchAll(/--(?:junitxml|junit-xml|junit_xml|outputFile|output-file|reporter-options=output)[= ]("[^"]+"|'[^']+'|\S+)/gi)) add(m[1]);
     for (const m of c.matchAll(/--cov-report[= ](?:xml|lcov|json):("[^"]+"|'[^']+'|\S+)/gi)) add(m[1]);
   }
@@ -1191,12 +1256,18 @@ export interface ChecksResult { ok: boolean; output: string; ran: string[]; need
   /** 3.4.0: jobs stopped by their time limit – unproven, never a failure of the code */
   timedOut?: string[];
   /** 3.4.0: how many CI jobs of kind "test" this repository's CI has (run here or not) */
-  testJobsTotal?: number }
+  testJobsTotal?: number;
+  /** 3.5 (quick): the CI jobs (or their test / build part) left to GitHub's CI on the PR */
+  githubOnly?: string[];
+  /** 3.5: this was the quick local check (lint / format / types, targeted and guard tests) */
+  quick?: boolean }
 /** 3.3.3: a failed job's step run again on only the tests that failed (ci_checks failed_only) – keyed by job name, lower case. */
 export type CiTargets = Record<string, { step: number; command: string }>;
 /** 3.4.6 (B4): the names of what is checked before the CI jobs – listed with the CI failures, step -1 */
 export const PRE_CHECK_JOBS = { attribution: "No AI mentions", config: "Team check settings", team: "Team check" } as const;
-async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[]; firstJobs?: string[]; targets?: CiTargets } = {}): Promise<ChecksResult> {
+async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolean; skipJobs?: string[]; browserSpecsFirst?: boolean; onlyJobs?: string[]; firstJobs?: string[]; targets?: CiTargets;
+  /** 3.5: only the lint / format / type work of the CI jobs (workflow.localCi "quick") – the rest is GitHub's */ quick?: boolean } = {}): Promise<ChecksResult> {
+  if (opts.quick === undefined && localCiMode(ctx.settings) === "quick") opts = { ...opts, quick: true, withServices: false, browserSpecsFirst: false };
   const files = G.changedFiles(wt, ctx.task.data.baseSha).filter((f) => fs.existsSync(path.join(wt, f)));
   const ran: string[] = [];
   const notRun: string[] = [];
@@ -1240,10 +1311,12 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
   await ensureLockedEnv(wt);
   // 3.3.1: a job whose real work (its tests, lint…) can't run here is named as not run – never counted as passed
   const skippedJobs: import("../brain/ciPipeline.js").SkippedCiJob[] = [];
-  const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt), skipped: skippedJobs });
+  const githubOnlyJobs: import("../brain/ciPipeline.js").GithubOnlyJob[] = [];
+  const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(ctx.project.local.path), { withServices: opts.withServices, changedFiles: prChangedFiles(ctx, wt), skipped: skippedJobs, quick: opts.quick, githubOnly: githubOnlyJobs });
+  const githubOnly = [...githubOnlyJobs.map((j) => j.job), ...(opts.quick ? skippedJobs.map((j) => j.job) : [])].filter((x, i, a) => a.indexOf(x) === i);
   // 3.3.1: the report files these CI commands write (junit-0.xml of a matrix job…) never reach git
   excludeTestOutputs(wt, ciOutputFiles(jobs.flatMap((j) => j.steps.map((s) => s.command)), jobs.flatMap((j) => [j.env, ...j.steps.map((s) => s.env)])));
-  for (const s of skippedJobs) notRun.push(`${s.job} (its ${s.kinds.filter((k) => k !== "other").join("/") || "work"} step can't run on this computer – ${s.reason}: \`${truncate(s.command, 120)}\` – GitHub CI runs it)`);
+  if (!opts.quick) for (const s of skippedJobs) notRun.push(`${s.job} (its ${s.kinds.filter((k) => k !== "other").join("/") || "work"} step can't run on this computer – ${s.reason}: \`${truncate(s.command, 120)}\` – GitHub CI runs it)`);
   // CI's JS commands (build, E2E) need the folder's OWN packages – a folder made before 19 Nov still links them
   // 21 Nov (B7): from the lockfile's shared environment (installed once, asynchronously; relinked when a rebase changed it)
   if (jobs.some((j) => j.steps.some((s) => !/^"?[A-Za-z]:|python/i.test(s.command)))) await ensureNodePackages(wt, ctx.project.local.path);
@@ -1424,7 +1497,7 @@ async function runChecks(ctx: StepCtx, wt: string, opts: { withServices?: boolea
     }
   } finally { G.cleanCheckOutputs(wt); lease.release(); }
   const testJobsTotal = jobs.filter(isTestJob).length + skippedJobs.filter((j) => j.kinds.includes("test")).length;
-  const proof = { testJobsPassed, testJobsTotal, ...(timedOut.length ? { timedOut } : {}) };
+  const proof = { testJobsPassed, testJobsTotal, ...(timedOut.length ? { timedOut } : {}), ...(opts.quick ? { quick: true, githubOnly } : {}) };
   if (!failures.length) return { ok: true, output: "", ran, notRun, preexisting, ...proof };
   // a person's check is the outcome only when it is ALL that fails – anything the agent can fix comes first
   const onlyPerson = failures.every((f) => f.person) ? person[0] : undefined;
@@ -1714,6 +1787,45 @@ export function revertProtectedConfig(ctx: StepCtx, wt: string): string[] {
  */
 /** 2.7: a quick re-check after a failed project check (not a CI job): runChecks with a job name that matches none runs only the project's checks. */
 const NO_CI_JOB = "~project-checks-only~";
+/**
+ * 3.5: the test files the quick local check runs – the tests of the changed files (testsForChange) plus the repository's
+ * guard tests near the changed folders (brain/guardTests.ts), only those this runner can run. Empty: no test here.
+ */
+export function quickTestFiles(ctx: StepCtx, wt: string, cmd: string): string[] {
+  const changed = ctx.task.data.baseSha ? G.changedFiles(wt, ctx.task.data.baseSha) : [];
+  if (!changed.length) return [];
+  const own = testsForChange(wt, changed, 25, cmd);
+  let guards: string[] = [];
+  try {
+    const near = [...new Set(changed.map((f) => f.split("/").slice(0, -1).join("/")).filter(Boolean))];
+    guards = guardTests(wt, ctx.project.id, { nearFolders: near }).map((g) => g.file).filter((f) => fs.existsSync(path.join(wt, f)));
+  } catch { /* no guard tests */ }
+  const all = [...new Set([...own, ...guards, ...ciLogTestFiles(wt, ctx.task.data.fixItems)])];
+  return all.length ? testFilesForRunner(wt, all, cmd) : [];
+}
+
+/**
+ * 3.5: on a PR fix, the test files GitHub's CI reported failing (read from the failed checks' logs in data.fixItems) – the
+ * quick check re-runs exactly those here before the fix is pushed. CI's absolute paths (/home/runner/work/…) are matched to
+ * this folder by their longest existing tail.
+ */
+export function ciLogTestFiles(wt: string, items: { kind?: string; body?: string }[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const it of items ?? []) {
+    if (it?.kind !== "check" || !it.body) continue;
+    for (const t of failingTests(it.body)) {
+      const raw = String(t.file ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+      if (!raw) continue;
+      const parts = raw.split("/").filter(Boolean);
+      for (let i = 0; i < parts.length; i++) {
+        const rel = parts.slice(i).join("/");
+        if (fs.existsSync(path.join(wt, rel))) { out.add(rel); break; }
+      }
+    }
+  }
+  return [...out];
+}
+
 /** 3.3.3: several failed CI jobs saved in one field (greenState.lastJob) – a character no job name has. */
 const JOB_SEP = "\u001f";
 /** 2.7: the most fix rounds one final check may take – rounds stop earlier when the same failure repeats (greenOrFix). */
@@ -1723,7 +1835,11 @@ export function fixRoundsFor(s?: { limits?: { fixRounds?: number } }): number {
 }
 
 export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds = 2, wholeSuite = false, skipJobs: string[] = []): Promise<
-  { ok: true; flaky?: boolean; untested?: string; ran: string[]; rounds: number; notRun?: string[]; preexisting?: string[] } | { ok: false; failure: string; rounds: number; needsPerson?: string; personOutput?: string; personReport?: string }> {
+  { ok: true; flaky?: boolean; untested?: string; ran: string[]; rounds: number; notRun?: string[]; preexisting?: string[]; githubOnly?: string[] } | { ok: false; failure: string; rounds: number; needsPerson?: string; personOutput?: string; personReport?: string }> {
+  // 3.5 (11 Dec): workflow.localCi "quick" – never the whole suite or every CI job here: the cheap CI work, the change's
+  // tests and the guard tests near it; GitHub's CI runs the rest on the PR and a red result is fixed from its log
+  const quick = localCiMode(ctx.settings) === "quick";
+  if (quick) wholeSuite = false;
   await ensureLockedEnv(wt);
   const testCmd = ctx.task.data.testsUnavailable ? undefined : testCommandOf(ctx);
   const dirty = () => G.git(wt, ["status", "--porcelain"], { allowFail: true }).trim() !== "";
@@ -1745,7 +1861,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     let failure = "";
     // a formatter's earlier rewrite still in the folder (whitespace only, e.g. from a stopped run): it belongs in the PR
     if (dirty() && !G.git(wt, ["diff", "-w", "--ignore-blank-lines"], { allowFail: true }).trim() && !G.git(wt, ["ls-files", "--others", "--exclude-standard"], { allowFail: true }).trim()) {
-      commitWithConvention(ctx, wt, "apply the project's formatting", "chore");
+      commitWithConvention(ctx, wt, "apply the project's formatting", "chore", { trackedOnly: true });
     }
     let flaky = false;
     let untested: string | undefined;
@@ -1771,7 +1887,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
     checks = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs });
     // a formatter / fixer hook rewrote files: keep its work and check again (one more time is enough)
     if (!checks.ok && !checks.needsPerson && dirty()) {
-      commitWithConvention(ctx, wt, "apply the project's formatting", "chore");
+      commitWithConvention(ctx, wt, "apply the project's formatting", "chore", { trackedOnly: true });
       checks = await runChecks(ctx, wt, { withServices: wholeSuite, skipJobs });
     }
     // an eval / recorded baseline that changed is a person's decision – reported, never "fixed" by the agent
@@ -1789,13 +1905,16 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       const jobs = checks.testJobsPassed ?? [];
       checks.ran.push(`the project's tests: covered by the CI test job${jobs.length === 1 ? "" : "s"} that passed on this code (${jobs.slice(0, 4).join(", ")}${jobs.length > 4 ? ", …" : ""}) – not run again`);
     }
+    else if (testCmd && quick && !quickTestFiles(ctx, wt, testCmd).length) {
+      checks.ran.push("the project's tests: no test file for the changed files or guard test here – GitHub CI runs the suite on the PR");
+    }
     else if (testCmd) {
-      const t = await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);
+      const t = quick ? await runTests(ctx, testCmd, wt, quickTestFiles(ctx, wt, testCmd), { noFallback: true }) : await runTests(ctx, testCmd, wt, wholeSuite ? "all" : undefined);
       const env = t.envError ? `no test database: ${t.envError}` : t.timedOut ? timedOutText("The whole test suite", t.output) : t.code !== 0 ? environmentFailure(t.output) : undefined;
       if (env) untested = env;
       else if (t.code !== 0) {
         const rerun = failedTestFiles(t.output, t.code, wt);
-        const again = await runTests(ctx, testCmd, wt, rerun);
+        const again = quick ? await runTests(ctx, testCmd, wt, rerun ?? quickTestFiles(ctx, wt, testCmd), { noFallback: true }) : await runTests(ctx, testCmd, wt, rerun);
         if (again.timedOut) untested = timedOutText("The re-run of the failed tests", again.output);
         else if (again.code === 0) { flaky = true; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
         else {
@@ -1822,7 +1941,7 @@ export async function greenOrFix(ctx: StepCtx, wt: string, when: string, rounds 
       }
     }
     }
-    if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: oldTests.length ? [...(checks.preexisting ?? []), ...oldTests] : checks.preexisting });
+    if (!failure) return endWith({ ok: true as const, flaky, untested, ran: checks.ran, rounds: round, notRun: checks.notRun, preexisting: oldTests.length ? [...(checks.preexisting ?? []), ...oldTests] : checks.preexisting, ...(checks.githubOnly ? { githubOnly: checks.githubOnly } : {}) });
     if (round >= rounds) return endWith({ ok: false as const, failure, rounds: round });
     // B2: the same failure as the round before → the strongest model, thinking harder
     const sig = failureSignature(failure);
@@ -2704,6 +2823,8 @@ export const STEPS: Record<string, StepFn> = {
     const earlyCi = async (i: number): Promise<string | undefined> => {
       const head = G.headSha(wt);
       lastGreenSha = head;
+      // 3.5: workflow.localCi "quick" – no full CI here; GitHub's CI runs it on the PR
+      if (localCiMode(ctx.settings) === "quick") return undefined;
       if (dryRunSha === head) return undefined;
       const r = await earlyCiRun(ctx, wt);
       if (r.ok) { dryRunSha = G.headSha(wt); lastGreenSha = dryRunSha; keepState(i - 1); return undefined; }
@@ -2795,7 +2916,11 @@ export const STEPS: Record<string, StepFn> = {
         if (ci) { const stop = failed(i, ci, { before, summary }); if (stop) return stop; continue; }
         return done({ implementation: r.data, tests: { ran: false, ...(u ? { unavailable: u.reason } : {}) }, checks: checks.ran }, u ? `not tested on this computer: ${u.reason}` : "no test command");
       }
-      const t = await runTests(ctx, testCmd, wt);
+      // 3.5 (quick): the change's tests and the guard tests near it – never the whole suite as a fallback
+      const qFiles = localCiMode(ctx.settings) === "quick" ? quickTestFiles(ctx, wt, testCmd) : undefined;
+      const t: Awaited<ReturnType<typeof runTests>> = !qFiles ? await runTests(ctx, testCmd, wt)
+        : qFiles.length ? await runTests(ctx, testCmd, wt, qFiles, { noFallback: true })
+        : { code: 0, output: "", scope: "no test file for the changed files – GitHub CI runs the suite on the PR" };
       let green: { flaky?: boolean; where?: string; scope?: string; preexisting?: number } | undefined = t.code === 0 ? { scope: t.scope, where: t.where } : undefined;
       let fresh = "";
       if (!green) {
@@ -2808,7 +2933,7 @@ export const STEPS: Record<string, StepFn> = {
         // flaky check: re-run once before spending another AI round – only the test files that failed (19 Nov: re-running
         // all 14 files cost another 20 minutes); everything when the failures can't be read from the output
         const rerun = failedTestFiles(t.output, t.code, wt);
-        const again = await runTests(ctx, testCmd, wt, rerun);
+        const again = await runTests(ctx, testCmd, wt, rerun ?? qFiles, qFiles ? { noFallback: true } : {});
         if (again.code === 0) { green = { flaky: true, where: again.where }; noteFlaky(ctx, rerun); noteTestBaseline(ctx, { flaky: flakyIds(t.output, rerun) }); }
         else {
           // F4: failures the base commit has too are not this change's – they never cost an AI round
@@ -3033,7 +3158,9 @@ export const STEPS: Record<string, StepFn> = {
     // the final checks + tests on the rebased change; red is FIXED by the coding agent (up to 2 rounds), never a failed
     // ticket on the first try (19 Nov: KAN-54 failed on one missing space, KAN-58 on a test added after the review).
     // A flaky test is noted in the PR, never "fixed" (E3).
-    const finalCheck = "Final check before the PR (after rebasing on the latest base): the CI checks and the WHOLE test suite";
+    const finalCheck = "Final check before the PR" + (localCiMode(ctx.settings) === "quick"
+      ? " (after bringing in the latest base): lint / format / types, the change's tests and the guard tests – the full CI runs on GitHub"
+      : " (after rebasing on the latest base): the CI checks and the WHOLE test suite");
     // 23 Nov: a CI job whose LOCAL imitation is broken on this computer (e.g. a port clash with a local database) but whose
     // real steps were run by hand and passed can be left to GitHub's CI for this item – explicit, recorded, named in the PR
     const handVerified: { job: string; why: string; by: string; at: string }[] = Array.isArray(ctx.task.data.ciVerifiedByHand) ? ctx.task.data.ciVerifiedByHand : [];
@@ -3070,7 +3197,9 @@ export const STEPS: Record<string, StepFn> = {
     if (g.flaky) { ctx.save({ tests: { ...(ctx.task.data.tests ?? {}), flaky: true } }); warnings.push("A test failed once and passed on the re-run (flaky) – worth a look, not changed by me"); }
     for (const p of g.preexisting ?? []) warnings.push(`Already failing on the base branch, not caused by this change: ${p}`);
     if (g.rounds) warnings.push(`The final checks needed ${g.rounds} fix round${g.rounds > 1 ? "s" : ""} – fixed and re-tested before the PR`);
-    { const { ciNotCheckedLocally, detectCiPipeline } = await import("../brain/ciPipeline.js"); const notHere = [...ciNotCheckedLocally(detectCiPipeline(wt) ?? ctx.project.conventions?.ci, prChangedFiles(ctx, wt)), ...(g.notRun ?? [])];
+    // 3.5 (quick): what this computer checked, and what GitHub's CI runs on the PR (watched; a red result is fixed from its log)
+    if (localCiMode(ctx.settings) === "quick" && (g as any).githubOnly?.length) warnings.push(`Full CI runs on GitHub after the PR (checked here: lint / format / types, the change's tests and the guard tests): ${[...new Set((g as any).githubOnly as string[])].join(", ")}`);
+    else { const { ciNotCheckedLocally, detectCiPipeline } = await import("../brain/ciPipeline.js"); const notHere = [...ciNotCheckedLocally(detectCiPipeline(wt) ?? ctx.project.conventions?.ci, prChangedFiles(ctx, wt)), ...(g.notRun ?? [])];
       if (notHere.length) warnings.push(`CI checks not run on this computer (secrets or scans – watched on the PR; the change's secrets are checked by the built-in scanner): ${[...new Set(notHere)].join(", ")}`); }
     { const hb = ctx.task.data.baseHookBypass; if (hb) warnings.push(`The repo's commit hook (${(hb.hooks ?? []).join(", ") || "pre-commit"}) flagged only files that came from the base branch unchanged (${(hb.files ?? []).slice(0, 3).join(", ")}) – the merge was committed without the local hooks; GitHub CI still checks the PR`); }
     if (ctx.task.data.testsUnavailable) warnings.push(`Not tested on this computer: ${ctx.task.data.testsUnavailable.reason}`);

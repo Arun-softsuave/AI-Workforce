@@ -178,8 +178,10 @@ export function headSha(dir: string): string { return git(dir, ["rev-parse", "HE
  * Commit everything except the local .ai-workforce/ folder, as the developer: the repository's / global git identity is used.
  * The message is sanitised (hard rule: no Claude / AI attribution) and no trailers are added.
  */
-export function commitAll(wt: string, message: string, fallbackName = "Developer"): string | undefined {
-  git(wt, ["add", "-A", "--", ".", ":(exclude).ai-workforce"]);
+export function commitAll(wt: string, message: string, fallbackName = "Developer", opts: { trackedOnly?: boolean } = {}): string | undefined {
+  // 3.5 (KAN-141): trackedOnly – a formatter's rewrite of files already in git; never the new files a check produced
+  // (test reports, coverage, blob results) – they went into a branch once as "apply the project's formatting"
+  git(wt, opts.trackedOnly ? ["add", "-u", "--", ".", ":(exclude).ai-workforce"] : ["add", "-A", "--", ".", ":(exclude).ai-workforce"]);
   if (!git(wt, ["diff", "--cached", "--name-only"])) return undefined;
   const clean = stripAttribution(message) || "update";
   const identity = git(wt, ["config", "user.email"], { allowFail: true })

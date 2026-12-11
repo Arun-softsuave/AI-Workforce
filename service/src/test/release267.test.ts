@@ -167,9 +167,10 @@ test("2.6.7: the lead has ci_checks (work and fix turns); the prompts say the wh
   assert.ok(leadToolNames().some((n) => n.endsWith("__ci_checks")));
   assert.ok(LEAD_TOOLS_BY_MODE.fix!.includes("ci_checks"));
   assert.ok(!LEAD_TOOLS_BY_MODE.chat!.includes("ci_checks"));
-  assert.match(LEAD_SYSTEM, /Whole suite ONCE.*ci_checks per repository/);
+  // 3.5: quick checks here, the whole suite on GitHub's CI after the PR (localCi "full" adds FULL_CI_RULE)
+  assert.match(LEAD_SYSTEM, /ci_checks per repository \(minutes\).*Never the whole suite here: GitHub CI runs it on the PR/);
   assert.match(LEAD_SYSTEM, /ci_checks passes in every changed repository/);
-  assert.match(LEAD_TOOLS_RULE, /ci_checks runs every CI job/);
+  assert.match(LEAD_TOOLS_RULE, /ci_checks: quick checks on committed code.*the full CI runs on GitHub after the PR/);
   for (const n of ["backend-dev", "frontend-dev"]) if (LEAD_SUBAGENTS[n]) assert.match(LEAD_SUBAGENTS[n].prompt, /Never the whole suite/);
   const holder: any = {};
   const none = leadToolHandlers({ taskId: "t", itemId: "t", holder });

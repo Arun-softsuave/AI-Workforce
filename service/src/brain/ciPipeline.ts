@@ -327,9 +327,22 @@ export interface SkippedCiJob { job: string; kinds: CiKind[]; command: string; r
 /** The kinds of real work a CI step does (the set-up and "other" steps are not counted). */
 const WORK: CiKind[] = ["lint", "format", "types", "build", "test", "eval", "baseline"];
 
-export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: { withServices?: boolean; changedFiles?: string[]; /** 3.3.1: jobs left out because a work step can't run here */ skipped?: SkippedCiJob[] } = {}): LocalCiJob[] {
+/** 3.5: the kinds of CI work the quick local check runs (seconds to minutes, no services) – everything else is GitHub's. */
+export const QUICK_KINDS: CiKind[] = ["lint", "format", "types"];
+/** 3.5: the kinds whose steps never run in the quick local check (the whole suite, builds, E2E, evals, recorded results). */
+const HEAVY_KINDS: CiKind[] = ["test", "build", "eval", "baseline"];
+
+/** 3.5: a CI job the quick local check leaves to GitHub's CI on the PR. */
+export interface GithubOnlyJob { job: string; kinds: CiKind[] }
+
+export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: { withServices?: boolean; changedFiles?: string[]; /** 3.3.1: jobs left out because a work step can't run here */ skipped?: SkippedCiJob[];
+  /** 3.5: only the lint / format / type steps of the jobs (workflow.localCi "quick"); the rest is listed in githubOnly */ quick?: boolean; githubOnly?: GithubOnlyJob[] } = {}): LocalCiJob[] {
   const out: LocalCiJob[] = [];
+  const toGithub = (j: CiJob) => { if (!opts.githubOnly?.some((x) => x.job === j.name)) opts.githubOnly?.push({ job: j.name, kinds: j.kinds }); };
   for (const j of ci?.jobs ?? []) {
+    // 3.5 (quick): a job with no lint / format / type work, or one that needs service containers, is GitHub's
+    if (opts.quick && j.onPullRequest && !j.kinds.some((k) => NOT_HERE.includes(k)) && (!j.kinds.some((k) => QUICK_KINDS.includes(k)) || j.services.length)) { toGithub(j); continue; }
+    if (opts.quick && !j.kinds.some((k) => QUICK_KINDS.includes(k))) continue;
     // a dependency scan runs here only when the change touches the dependencies – otherwise its answer is the base
     // branch's answer (20 Nov: scans were never run locally; a new package with a known CVE would fail only on the PR)
     const depScan = j.kinds.includes("security") && isDependencyScan(j) && !!opts.changedFiles?.some((f) => DEPENDENCY_FILE.test(f));
@@ -350,7 +363,8 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
     // not be dropped quietly – the job would "pass" having run only its set-up. The whole job is then left to GitHub CI
     // and named (opts.skipped), never counted as passed.
     let blocked: { command: string; reason: string } | undefined;
-    const work = (c: string) => kindsOf(c).some((k) => WORK.includes(k) && j.kinds.includes(k));
+    const workKinds = opts.quick ? QUICK_KINDS : WORK;
+    const work = (c: string) => kindsOf(c).some((k) => workKinds.includes(k) && j.kinds.includes(k));
     const stepList = j.runSteps?.length ? j.runSteps : [{ dir: undefined, lines: j.runs ?? j.commands }];
     for (const st of stepList) {
     let dir = repoSubdir(st.dir);
@@ -392,6 +406,8 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
         if (work(c)) { blocked = { command: c, reason: "no working Python was found for it on this computer" }; break; }
         continue;
       }
+      // 3.5 (quick): the job's test / build / eval steps are GitHub's – only its lint / format / type steps run here
+      if (opts.quick && kindsOf(c).some((k) => HEAVY_KINDS.includes(k)) && !kindsOf(c).some((k) => QUICK_KINDS.includes(k))) continue;
       const sig = `${here ?? ""}|${cmd}`;
       if (seen.has(sig)) continue;
       seen.add(sig);
@@ -413,6 +429,12 @@ export function localCiJobs(ci: CiPipeline | undefined, python?: string, opts: {
       if (!opts.skipped?.some((x) => x.job === j.name)) opts.skipped?.push({ job: j.name, kinds: j.kinds, ...blocked });
       continue;
     }
+    // 3.5 (quick): nothing of the cheap kinds left to run here – the job is GitHub's; a job with heavy steps too is
+    // ALSO GitHub's for the rest of its work
+    // (a step named only by its job – `npm run check` in a "Lint" job – counts when the job does no heavy work)
+    const quickStep = (x: LocalCiStep) => kindsOf(x.command).some((k) => QUICK_KINDS.includes(k)) || (!j.kinds.some((k) => HEAVY_KINDS.includes(k)) && kindsOf(x.command).join() === "other");
+    if (opts.quick && !steps.some(quickStep)) { toGithub(j); continue; }
+    if (opts.quick && j.kinds.some((k) => HEAVY_KINDS.includes(k))) toGithub(j);
     // the same job in two workflows (e.g. ci.yml and deploy.yml) runs once
     const sigOf = (ss: LocalCiStep[]) => ss.map((x) => `${x.cwd ?? ""}>${x.command}`).join("|");
     const sig = `${j.name}|${sigOf(steps)}`;

@@ -1,3 +1,4 @@
+import { CI_FIX_ROUNDS } from "../../core/config.js";
 /**
  * W9 on engine v2: watching a PR's CI is a real `ci_watch` recipe (recipes/ci_watch.yaml) on the PR's item instead of
  * the meta list `fix.ciwatch` (which engine v1 keeps using).
@@ -25,7 +26,7 @@ import { runningJob } from "./common.js";
 import { verifyLessons } from "../../brain/lessons.js";
 
 /** Fix rounds for one PR's CI before the developer is asked to look (same as prFix MAX_CI_ROUNDS / reactions CI_MAX_ROUNDS). */
-export const CI_ROUNDS = 3;
+export const CI_ROUNDS = CI_FIX_ROUNDS;
 /** GitHub needs a moment to register the runs of a fresh push. */
 const NO_RUNS_GRACE_MS = 10 * 60_000;
 /** A check still running after this long is reported. */

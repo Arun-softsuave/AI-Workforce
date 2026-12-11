@@ -68,7 +68,7 @@ export const LEAD_TOOLS_RULE = [
   "- design_doc_outline, then design_doc_section (design_doc_read only for all of it); design_doc_update keeps it current.",
   "- handoff_note before request_plan_approval and finish: the next phase starts FRESH from the design document and this note – only what neither the document nor the code says.",
   "- brain_note saves a durable project fact or lesson.",
-  "- ci_checks runs every CI job (the whole suite too) on committed code – never the whole suite via Bash.",
+  "- ci_checks: quick checks on committed code; the full CI runs on GitHub after the PR. Never the whole suite via Bash.",
   "- save_code_note keeps what you or the explorer found in a repository (files, lines, how it works) for later turns and fixes.",
   "- send_teams writes to the user in Teams: a bold first line, then short bullets, as long as the content needs. When a tool reply contains \"New message from the user\", answer it with send_teams, record any requested change with queue_change, then carry on.",
 ].join("\n");
@@ -547,7 +547,7 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
           why: z.string().optional().describe("The evidence (file:line, output, ticket text)"),
           move: z.enum(["skip_screenshots", "no_tests_possible", "needs_user", "stop_ticket", "note"]),
           options: z.array(z.string()).max(4).optional().describe("For needs_user: 2-4 answers, your recommended one FIRST") }, h.flag_situation)] : []),
-      tool("ci_checks", "Run every CI job of a repository exactly as the pull request runs them (lint, types, the WHOLE test suite, e2e) on the COMMITTED code – the only way to run the whole suite. Every job runs and EVERY failure is listed (with a file holding the complete list): fix them all in one round. failed_only re-runs only the tests that failed last time (minutes) – use it after the fix round, then one full run. background returns at once and the result arrives as a message (do not edit or commit in that repository meanwhile). Commit first.",
+      tool("ci_checks", "Check a repository's COMMITTED code before the PR. Default (localCi quick): the CI jobs' lint / format / type work, the team's checks, the change's tests and the guard tests – minutes; the whole suite, E2E and service jobs run on GitHub's CI after the PR. With localCi full: every CI job exactly as the PR runs them. EVERY failure is listed (with a file holding the complete list): fix them all in one round. failed_only re-runs only the tests that failed last time (minutes) – use it after the fix round, then one full run. background returns at once and the result arrives as a message (do not edit or commit in that repository meanwhile). Commit first.",
         { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)"),
           failed_only: z.boolean().optional().describe("Only the tests that failed in the last ci_checks, each with its job's own command – after the fix round, before the full run"),
           background: z.boolean().optional().describe("Start it and continue with other work; the result arrives as a message") }, h.ci_checks),

@@ -14,6 +14,8 @@ import { leaseTestWorkers } from "../engine/machine.js";
 import { ciChecksForParts } from "../engine/steps.js";
 import { ciStats, renderCiStats } from "../bench/benchmark.js";
 import { serviceRoot } from "../core/paths.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 3.4.3–3.4.5: the CI is learned before coding (guard tests found by code, the CI facts in the briefs, the situation on
 // every resume), the repositories' CI runs at the same time on one shared worker budget, and a ticket's CI is measured.

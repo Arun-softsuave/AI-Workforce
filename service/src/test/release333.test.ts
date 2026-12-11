@@ -11,10 +11,12 @@ import { createTask, getTask } from "../engine/tasks.js";
 import { ciChecksForParts, fixAllText } from "../engine/steps.js";
 import { failedOnlyCommand, failingTests, ciFailuresText, ciFailuresDoc, type CiFailure } from "../engine/ciFailures.js";
 import { agentWatchdog } from "../agents/runner.js";
-import { CiRuns, madeProgress, LEAD_SYSTEM, LEAD_TOOLS_BY_MODE } from "../engine/steps/claudeLead.js";
+import { CiRuns, madeProgress, LEAD_SYSTEM, LEAD_TOOLS_BY_MODE, FULL_CI_RULE } from "../engine/steps/claudeLead.js";
 import { leadGuard, busyTouched } from "../agents/leadHooks.js";
 import { leadToolHandlers, leadToolNames } from "../agents/tools/leadTools.js";
 import { serviceAlive, setCommandLineReaderForTests } from "../core/runtime.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 3.3.3 (8 Dec, KAN-141): ci_checks stopped at the first failing CI job, so one change's 120 + 1 + 3 failures surfaced one
 // CI run at a time (6 runs of 16–90 minutes) and the helpers hunted the rest folder by folder; the 3-hour limit then
@@ -182,7 +184,9 @@ test("3.3.3: while ci_checks runs, its repository takes no edit or commit; a sec
   assert.equal(holder.outcome, undefined);
   assert.ok(leadToolNames().some((n) => n.endsWith("__ci_checks_result")));
   assert.ok(LEAD_TOOLS_BY_MODE.fix!.includes("ci_checks_result"));
-  assert.match(LEAD_SYSTEM, /ci_checks per repository – fix ALL it lists in one round, then failed_only, then a full run/);
+  // 3.5: the one-round rule with failed_only is the full mode's (FULL_CI_RULE); quick: one round, then ci_checks again
+  assert.match(FULL_CI_RULE, /fix ALL it lists in one round, then failed_only, then a full run/);
+  assert.match(LEAD_SYSTEM, /ci_checks per repository \(minutes\) – fix ALL it lists in one round/);
 });
 
 test("3.3.3: a lock pid is the service only when that pid runs the service (a reboot can reuse the pid)", () => {

@@ -1,5 +1,6 @@
+import { CI_FIX_ROUNDS } from "../core/config.js";
 import fs from "node:fs";
-import { getProject, loadSettings, engineVersion, type ProjectConfig } from "../core/config.js";
+import { getProject, loadSettings, engineVersion, localCiMode, type ProjectConfig } from "../core/config.js";
 import { truncate, truncateMiddle, sha256 } from "../core/util.js";
 import { sectionsFor } from "../knowledge/designDoc.js";
 import { rulesBlock } from "../brain/conventions.js";
@@ -620,7 +621,11 @@ export const FIX_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = 
     if (codeFix && G.headSha(wt) !== ctx.task.data.baseSha && ctx.task.data.fixVerifiedHead !== G.headSha(wt)) {
       const { greenOrFix, failureSummary, stuckResult, personCheckStop } = await import("./steps.js");
       const P = await import("./personCheck.js");
-      const allChecks = "Before pushing the fix to the PR: every CI check and the WHOLE test suite";
+      // 3.5 (quick): lint / format / types, the change's tests, the guard tests and the tests GitHub's CI reported failing
+      // (ciLogTestFiles) – GitHub's CI re-runs everything on the push and is watched again
+      const allChecks = localCiMode(ctx.settings) === "quick"
+        ? "Before pushing the fix to the PR: lint / format / types, the tests GitHub's CI reported failing, the change's tests and the guard tests"
+        : "Before pushing the fix to the PR: every CI check and the WHOLE test suite";
       let g = await greenOrFix(ctx, wt, allChecks, 2, true);
       // you accepted the new results for this check ("accept results …"): the repository's own command runs now
       if (!g.ok && g.needsPerson && P.acceptFor(ctx.task.id, g.needsPerson)) {
@@ -925,7 +930,7 @@ interface CiWatch { projectId: string; repo: string; num: number; sha: string; b
 
 const WATCH_KEY = "fix.ciwatch";
 /** At most this many fix rounds for one PR's CI; then the developer is asked to look. */
-export const MAX_CI_ROUNDS = 3;
+export const MAX_CI_ROUNDS = CI_FIX_ROUNDS;
 
 function watches(): CiWatch[] { try { return JSON.parse(getMeta(WATCH_KEY) ?? "[]"); } catch { return []; } }
 function saveWatches(w: CiWatch[]) { setMeta(WATCH_KEY, JSON.stringify(w.slice(-50))); }

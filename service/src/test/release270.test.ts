@@ -14,6 +14,8 @@ import { setAreas } from "../engine/overlap.js";
 import { lockRegenFor, mustStayWithYou } from "../engine/steps/rebase.js";
 import { onlyOursSinceApproval, onlyAcceptedSinceApproval } from "../engine/personCheck.js";
 import type { Runner } from "../agents/runner.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 2.7 (30 Nov, KAN-90): every ticket starts from the latest base; tests run again only when something failed or changed;
 // every conflict with the base is resolved before the PR question; the base is merged once more right before the push.

@@ -289,7 +289,7 @@ test("goldfish: a size-S ticket gets one round (its profile), on the medium tier
 
 test("prompt size: the lead's system prompt stays compact and the helpers shrank", () => {
   const sys = leadSystemPrompt(LEAD_TOOLS_RULE, "work");
-  // 3.3.3: + the one-fix-round rule for ci_checks (step 7) – 5,598 before it
+  // 3.3.3: + the one-fix-round rule for ci_checks (step 7) – 5,598 before it; 3.5: quick-check wording + CI impact – 5,694
   assert.ok(sys.length < 5700, `system prompt ${sys.length}`);
   const helpers = Object.values(LEAD_SUBAGENTS).reduce((n, a) => n + a.prompt.length, 0);
   assert.ok(helpers < 19500, `helper prompts ${helpers} (2.2: about 20,300)`);

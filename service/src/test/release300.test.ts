@@ -18,6 +18,8 @@ import { normalisePlan } from "../engine/steps/scope.js";
 import { toolPrefs } from "../conductor/tools.js";
 import { readSignInFailure } from "../engine/localStack.js";
 import type { Runner } from "../agents/runner.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 3.0 (30 Nov): Claude makes the judgment calls the code used to guess (repo facts, failures it couldn't place, when to
 // stop fixing, a batch's order); the code keeps the guarantees and stays the fallback.

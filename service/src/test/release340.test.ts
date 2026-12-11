@@ -13,6 +13,8 @@ import { ciJobMinutes, recordJobMinutes, expectedMinutes } from "../engine/ciTim
 import { finishGate } from "../engine/steps/claudeLead.js";
 import { leadToolHandlers } from "../agents/tools/leadTools.js";
 import { runCommand } from "../git/git.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 3.4.0 (9 Dec, KAN-141): the pre-PR check ran the whole suite again after every CI test job had passed, with a 30-minute
 // limit the suite had outgrown – six runs killed with 0 failed tests, each read as "Tests fail", three fix rounds, "Stuck".

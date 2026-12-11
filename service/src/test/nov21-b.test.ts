@@ -22,6 +22,8 @@ import { withBrowserLock, isBrowserCommand } from "../engine/localStack.js";
 import { ensureLockedNodeModules, nodeEnvFor } from "../engine/nodeEnv.js";
 import { registerRunningCounter, undrain, isDraining } from "../kernel/drain.js";
 import { startApiServer } from "../api/server.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 21 Nov (Phase B): measured on 3 real tickets (~60 heavy runs, ~13 h) – restarts threw away running steps, an agent
 // out of turns restarted its whole step, the same failure was retried 3 times the same way, everything re-ran after

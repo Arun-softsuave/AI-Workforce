@@ -10,6 +10,8 @@ import { decisionRefused } from "../engine/engine.js";
 import { outOfTurns, MAX_CONTINUATIONS, CONTINUE_PROMPT } from "../agents/runner.js";
 import { boardCard, slotWait, workingNow } from "../api/dashboardData.js";
 import { runTool } from "../conductor/tools.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 19 Nov: three tickets ran for 3 hours without finishing – agents out of turns, 1 slot because of a budget, answers
 // refused on the dashboard, "Building" shown for a ticket that only waited, and a paused ticket whose part kept working.

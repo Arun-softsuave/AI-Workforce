@@ -106,6 +106,13 @@ export interface Settings {
      * agent resolves it, the tests run, and the push still waits for your OK; "ask" – stop and tell you (the old way).
      */
     prConflicts?: "resolve-then-ask" | "ask";
+    /**
+     * 3.5 (11 Dec): what runs on THIS computer before the PR. "quick" (default) – the team's lint / format / type checks,
+     * the tests of the changed files and the guard tests near them; every other CI job (whole suite, E2E, coverage,
+     * service-backed jobs, builds) runs on GitHub's CI after the PR, and a red result there is fixed from its log.
+     * "full" – the 3.4 behaviour: every CI job imitated here before the PR.
+     */
+    localCi?: "quick" | "full";
   };
   service: { port: number };
   /** How pull requests are raised and looked after (set at onboarding: `aiw prefs`). */
@@ -203,7 +210,7 @@ export const DEFAULT_SETTINGS: Settings = {
     askBeforeStart: ["L"], implementLoops: 3, reviewRounds: 2, maxDiffLines: 1500, minFreeGbForHeavy: 2.5,
   },
   notifications: { primary: "desktop", fallback: ["inbox"], quietHours: "off", digestTime: "09:00", jiraComments: false, exclusive: true },
-  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always", mode: "normal" },
+  workflow: { planApproval: "always", decisionsVia: "primary", checkupTime: "10:00", questionRounds: 4, interviewRounds: 5, untestedWork: "continue", testDatabase: "env", stopForBudget: false, qaAfterFix: true, ticketReport: true, startTickets: "always", mode: "normal", localCi: "quick" },
   service: { port: 47821 },
   pr: { draft: false, autoFixCi: true, autoReview: false, autoPostReview: false, autoQaIssues: false },
   team: { members: [] },
@@ -243,6 +250,14 @@ export function requiredDecisionChannel(s: Settings = loadSettings()): Channel |
 export const INSTALL_DEFAULTS: { workflow: Partial<Settings["workflow"]> } = {
   workflow: { orchestrator: "claude", testDatabase: "temp" },
 };
+
+/** 3.5: how many rounds of fixes a PR's red GitHub CI gets before you are asked (one number for every path). */
+export const CI_FIX_ROUNDS = 3;
+
+/** 3.5: "quick" (default) or "full" – see workflow.localCi. */
+export function localCiMode(s?: { workflow?: { localCi?: string } }): "quick" | "full" {
+  return s?.workflow?.localCi === "full" ? "full" : "quick";
+}
 
 export function loadSettings(): Settings {
   ensureBaseDirs();

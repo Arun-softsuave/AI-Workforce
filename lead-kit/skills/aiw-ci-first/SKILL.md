@@ -1,12 +1,12 @@
 ---
 name: aiw-ci-first
-description: Work like a careful developer who knows the repository's CI before writing code - read what CI checks and the guard tests, satisfy their rules while building, run the right tests in CI's own form, and fix a CI failure list in one round. Use when planning, briefing builders, building, and before ci_checks.
+description: Work like a careful developer who knows the repository's CI before writing code - read what CI checks and the guard tests, satisfy their rules while building, run the right tests in CI's own form, and fix a CI failure list in one round. Use when planning, briefing builders, building, before ci_checks, and when fixing a red GitHub CI job.
 ---
 
 # CI first
 
 The brief has a section "What CI checks" per repository, computed from the repository itself: the jobs that run on this
-computer (with how long they took here), the jobs only GitHub CI runs and why, how the test jobs run, and the GUARD
+computer (ci_checks, minutes), the jobs that run only on GitHub's CI after the PR, how the test jobs run, and the GUARD
 TESTS. Read it before you plan or write code. Never guess what CI runs; it is there.
 
 ## 1. Before coding: know the rules the change must meet
@@ -20,24 +20,26 @@ TESTS. Read it before you plan or write code. Never guess what CI runs; it is th
 - Before adding a route, model, migration, permission, setting, environment variable or event: search for the
   registry or list the existing ones live in, and add the new one there too.
 
-## 2. While building: the right tests, in CI's own form
+## 2. While building: quick checks, in CI's own form
 - Run the tests of the files you changed and their direct tests, plus the guard tests whose rule the change touches.
-  Never the whole suite: ci_checks runs every CI job once.
+  Never the whole suite, coverage or E2E here: GitHub's CI runs them on the PR, on its own machines.
 - Run them the way the CI test job does (the command in "Test jobs run as": its folder, its environment, its
-  markers or groups), with the worker limit of "This computer".
+  markers or groups), with the worker limit of "This computer". Keep the lint, format and type rules and the commit
+  hooks ("Commit hooks") from the first line you write.
 - A test that fails and is not yours: check it fails on the base branch too before calling it unrelated. Name it in
   your report; never weaken or delete it.
 
-## 3. The CI run: one complete list, one fix round
-- ci_checks runs every job and lists EVERY failure at once. Before fixing, group the failures by root cause (one
-  missing registration can fail 40 tests). Fix each cause once, for all its failures.
-- Then ci_checks with failed_only (only those tests, minutes), then one full run. A full run is refused until
-  failed_only passes; the latest base is merged in before a full run, and a conflict comes back to you to resolve.
-- A job "stopped by its time limit" is unproven, not failed: no fix round for it. A refused connection, a missing
-  service or a killed process is the environment, not the code; say so with the line that shows it.
-- A job only GitHub CI runs is named in the PR, never faked as passed.
+## 3. ci_checks before the PR, GitHub's CI after it
+- ci_checks runs the quick checks on committed code (minutes): the CI jobs' lint / format / type work, the team's
+  checks, the change's tests and the guard tests. It lists EVERY failure: group them by root cause, fix each cause
+  once, commit, call ci_checks again.
+- The jobs under "Runs on GitHub CI after the PR" run only there. Write the code so they pass the first time (that is
+  what section 1 is for); never fake one as passed here.
+- After the PR, a red GitHub job comes back as a fix turn with its log: the same rule – group by cause, fix once,
+  re-run exactly the failing tests here, then the push is checked by GitHub again.
+- A refused connection, a missing service or a killed process is the environment, not the code; say so with the line
+  that shows it.
 
 ## 4. Evidence
 Every claim of "passes" is a command that ran, its result, and the commit it ran on (the head sha). finish is refused
-until ci_checks passed on every changed repository's current commit; if a repository cannot be proven here, say
-exactly what is missing as a gap.
+until ci_checks passed on every changed repository's current commit; what only GitHub's CI checks is named as such.

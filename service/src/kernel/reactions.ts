@@ -1,3 +1,4 @@
+import { CI_FIX_ROUNDS } from "../core/config.js";
 /**
  * Kernel reactions (engine v2): the event → job table, as DATA (IMPLEMENTATION-PLAN §3 W3, W9–W14).
  * Each row says what an event on an item starts. The first row whose `on` matches and whose guard passes wins.
@@ -15,7 +16,7 @@ import type { State } from "../engine/tasks.js";
 import type { Item, Job, JobType, KernelEvent, Reaction, ReactionFor, RouteEvents } from "./types.js";
 
 /** CI fix rounds for one PR before the developer is asked to look (same number as engine/prFix.ts MAX_CI_ROUNDS). */
-export const CI_MAX_ROUNDS = 3;
+export const CI_MAX_ROUNDS = CI_FIX_ROUNDS;
 
 /** Item states in which no new work starts on it. */
 const FINISHED: State[] = ["DONE", "CANCELLED", "FAILED", "MERGED"];

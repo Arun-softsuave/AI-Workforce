@@ -20,6 +20,8 @@ import { latestApproval } from "../approvals/approvals.js";
 import { db, delMeta } from "../core/db.js";
 import { planMessage } from "../engine/steps.js";
 import { statusText } from "../api/ops.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 /**
  * One ticket across two repositories (backend + frontend): ONE lead task reads both, decides the repositories and the

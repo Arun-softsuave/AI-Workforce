@@ -220,7 +220,7 @@ export function wholeSuiteRun(words0: string[]): string {
 }
 
 /** The deny text for a whole-suite run (the lead has ci_checks; a helper hands back to the lead). */
-const WHOLE_SUITE_DENY = (what: string) => `Not allowed: this runs ${what}. The whole suite, coverage and the whole e2e suite run ONCE, through the plugin – the lead's ci_checks tool, after the review fixes are committed (every CI job exactly as the pull request runs it; the final check reuses the result). Run only the tests of the files you changed here (name the files, or -k). A helper: report to the lead that the change is ready for ci_checks.`;
+const WHOLE_SUITE_DENY = (what: string) => `Not allowed: this runs ${what}. The whole suite, coverage and the whole e2e suite run on GitHub's CI after the PR (the lead's ci_checks runs the quick checks here: lint / format / types, the change's tests and the guard tests). Run only the tests of the files you changed here (name the files, or -k). A helper: report to the lead that the change is ready for ci_checks.`;
 
 /** 3.3.3: git commands that change the files or the commit a running ci_checks is checking. */
 const CHANGES_CHECKOUT = new Set(["commit", "add", "rm", "mv", "checkout", "switch", "reset", "stash", "merge", "rebase", "restore", "cherry-pick", "revert", "am", "apply", "pull", "clean"]);

@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, efficiency, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
@@ -34,7 +34,7 @@ import { activityFromSdkMessage, recordActivity } from "../../live/activity.js";
 import { pendingChanges, markChangesApplied, latestApproval } from "../../approvals/approvals.js";
 import { addUsage, createTask, getTask, jiraKey, mergeData, partsOf, transition, updateTask, type Task } from "../tasks.js";
 import { getPlaybook, stepIndex } from "../playbooks.js";
-import { detectCiPipeline, localCiJobs, type SkippedCiJob } from "../../brain/ciPipeline.js";
+import { detectCiPipeline, localCiJobs, type SkippedCiJob, type GithubOnlyJob } from "../../brain/ciPipeline.js";
 import { guardTests, guardTestLines } from "../../brain/guardTests.js";
 import { ciJobMinutes } from "../ciTimings.js";
 import { lockedPython, findPython } from "../localStack.js";
@@ -81,12 +81,12 @@ A change that meets every acceptance criterion, follows each repository's standa
 
 # Steps
 1. Understand. The explorer (one per repository, parallel) only for wide reading the graph, a search and the code note do not cover; never re-read what it reported.
-2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests, Decisions. Keep it SHORT: a record, not a copy of the code.
+2. Write the design document (design_doc_update): Problem and goal, Acceptance criteria, How the system works today (file:line), Approach, Files to change and why, Contract (when two repositories change), Tests (+ "CI impact": guard tests, registries, CI jobs touched; how each is met), Decisions. Keep it SHORT: a record, not a copy of the code.
 3. goldfish_review: fresh reviewers read only the document. Fix facts in the document; collect real product decisions; note disagreements under Open questions. At most one re-check.
 4. If the user must decide something: ask_user ONCE with all questions, each with options, your recommendation first. Then handoff_note, then request_plan_approval. Write no code before the plan is approved.
 5. Build (skill aiw-ci-first): brief backend-dev and frontend-dev (in parallel when both repositories change) with the design document's plan, the contract and the exact files and lines – not "read the code". A helper stopped by a "declined" call (R9): send it back to work.
 6. Review and prove: the reviewer helper on the diff of every repository; fix what it finds. qa-verifier proves each acceptance criterion with a test or check that ran. For a UI with Figma frames, the design-checker compares.
-7. Whole suite ONCE: before review fixes are committed only changed files' tests; then ci_checks per repository – fix ALL it lists in one round, then failed_only, then a full run.
+7. ci_checks per repository (minutes) – fix ALL it lists in one round. Never the whole suite here: GitHub CI runs it on the PR.
 8. Learn: durable project facts and lessons with brain_note (ticket-only details: handoff note).
 9. handoff_note for the pull-request fixes, then finish with a summary, each criterion with its evidence, and any gaps.
 
@@ -178,9 +178,11 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
     if (!lc.head || lc.head !== head) { missing.push(`${p.project_id}: ci_checks has not run on its current commit ${head.slice(0, 8)} – run ci_checks for it`); continue; }
     if (!lc.ok) {
       const f = lc.failures ?? [];
-      missing.push(`${p.project_id}: ci_checks FAILS (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} failing tests: ${f.map((x) => x.job).slice(0, 4).join(", ")}) – fix ALL of it (then failed_only, then a full run). A failure that is not this change's must be shown to fail on the base too; if the person must accept it, ask_user`);
+      missing.push(`${p.project_id}: ci_checks FAILS (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} failing tests: ${f.map((x) => x.job).slice(0, 4).join(", ")}) – fix ALL of it in one round, then ci_checks again. A failure that is not this change's must be shown to fail on the base too; if the person must accept it, ask_user`);
       continue;
     }
+    // 3.5 (quick): the full CI is GitHub's by design – not a gap; tests that could not run here at all are one
+    if ((lc as any).quick) { if ((lc as any).untested) gaps.push(`${p.project_id}: the change's tests could not run on this computer (${(lc as any).untested}) – GitHub CI runs them on the PR`); continue; }
     if (!(lc.testJobsPassed?.length) && (lc.testJobsTotal ?? 0) > 0) gaps.push(`${p.project_id}: no CI test job could run on this computer${lc.timedOut?.length ? ` (stopped before finishing – time limit or memory: ${lc.timedOut.join(", ")})` : ""} – the tests are proven only by GitHub CI on the PR`);
     if ((lc.testJobsTotal ?? 0) === 0) gaps.push(`${p.project_id}: its CI has no test job – only the checks that exist ran`);
   }
@@ -224,8 +226,11 @@ export function leadSystemPrompt(toolsRule: string, mode: LeadMode, extra = ""):
   if (mode === "fix") return `${LEAD_FIX_SYSTEM}\n\n${LEAD_FIX_TOOLS_RULE}\n\n${MODE_RULE.fix}`;
   if (mode === "chat") return `${LEAD_CHAT_SYSTEM}\n\n${MODE_RULE.chat}`;
   // 3.2: the token rules (only when settings.efficiency switches them on)
-  return `${LEAD_SYSTEM}\n\n${toolsRule}\n\n${MODE_RULE[mode]}${extra ? `\n\n${extra}` : ""}`;
+  return `${LEAD_SYSTEM}${localCiMode(loadSettings()) === "full" ? `\n\n${FULL_CI_RULE}` : ""}\n\n${toolsRule}\n\n${MODE_RULE[mode]}${extra ? `\n\n${extra}` : ""}`;
 }
+
+/** 3.5: workflow.localCi "full" (the 3.4 way) – every CI job runs here through ci_checks before the PR. */
+export const FULL_CI_RULE = "# CI on this computer (localCi: full)\nci_checks runs EVERY CI job here (the whole suite too): fix ALL it lists in one round, then failed_only, then a full run.";
 
 /** The fix session's role: one job on code already in a pull request. */
 export const LEAD_FIX_SYSTEM = `# Role
@@ -582,11 +587,26 @@ export function ciFactsBlock(parts: Pick<Task, "project_id" | "worktree">[], nea
         const jobs = localCiJobs(ci, lockedPython(wt) ?? findPython(wt), { withServices: true, skipped });
         const mins = ciJobMinutes(p.project_id);
         const fmt = (j: { job: string; kinds: string[] }) => `${j.job} (${j.kinds.filter((k) => k !== "other").join("/") || "other"}${mins[j.job] ? `, ~${Math.max(1, Math.round(mins[j.job].minutes))} min here` : ""})`;
-        if (jobs.length) lines.push(`Runs on this computer through ci_checks: ${jobs.map(fmt).join(" · ")}`);
-        if (skipped.length) lines.push(`Only GitHub CI runs: ${skipped.map((x) => `${x.job} (${x.reason})`).join(" · ")}`);
+        if (localCiMode(loadSettings()) === "quick") {
+          // 3.5: what ci_checks runs here (minutes) and what GitHub's CI runs after the PR – the code must pass both
+          const githubOnly: GithubOnlyJob[] = [];
+          const quick = localCiJobs(ci, lockedPython(wt) ?? findPython(wt), { quick: true, githubOnly });
+          if (quick.length) lines.push(`Checked here by ci_checks before the PR (with the change's tests and the guard tests): ${quick.map(fmt).join(" · ")}`);
+          const gh = [...githubOnly.map((j) => fmt(j)), ...skipped.filter((x) => !githubOnly.some((g) => g.job === x.job)).map((x) => x.job)];
+          if (gh.length) lines.push(`Runs on GitHub CI after the PR (not here – write the code so these pass the first time): ${gh.join(" · ")}`);
+        } else {
+          if (jobs.length) lines.push(`Runs on this computer through ci_checks: ${jobs.map(fmt).join(" · ")}`);
+          if (skipped.length) lines.push(`Only GitHub CI runs: ${skipped.map((x) => `${x.job} (${x.reason})`).join(" · ")}`);
+        }
         const tests = jobs.filter((j) => j.kinds.includes("test"));
         if (tests.length) lines.push(`Test jobs run as: ${tests.slice(0, 6).map((j) => `${j.job}: \`${j.steps[j.steps.length - 1]?.command ?? ""}\``).join(" · ")}`);
       }
+      // 3.5: the commit hooks every commit passes through (they rewrite or refuse files) – known before the first commit
+      try {
+        const pc = fs.readFileSync(path.join(wt, ".pre-commit-config.yaml"), "utf8");
+        const ids = [...new Set([...pc.matchAll(/^\s*-\s*id:\s*([\w.-]+)/gm)].map((m) => m[1]))];
+        if (ids.length) lines.push(`Commit hooks (pre-commit, run on every commit): ${ids.slice(0, 14).join(", ")}${ids.length > 14 ? ", …" : ""}`);
+      } catch { /* no pre-commit */ }
       const guards = guardTests(wt, p.project_id, { nearFolders });
       if (guards.length) lines.push(`Guard tests (they check the WHOLE codebase – a new route, model, migration or setting can break them without touching them; satisfy their rule, run the relevant ones while building):\n${guardTestLines(guards).join("\n")}`);
       if (lines.length) {
@@ -619,6 +639,7 @@ export function situationBlock(parts: Pick<Task, "id" | "project_id" | "worktree
       let ci: string;
       if (!lc.head) ci = "ci_checks not run yet";
       else if (lc.head !== head) ci = `ci_checks last ran on ${lc.head.slice(0, 8)}, not on the current commit ${head.slice(0, 8)}`;
+      else if (lc.ok && (lc as any).quick) ci = `ci_checks (quick) PASSED on the current commit (${(lc as any).testFiles ?? 0} test file${(lc as any).testFiles === 1 ? "" : "s"}) – the full CI runs on GitHub after the PR`;
       else if (lc.ok) ci = `ci_checks PASSED on the current commit${lc.testJobsPassed?.length ? ` (${lc.testJobsPassed.length} test job${lc.testJobsPassed.length === 1 ? "" : "s"})` : " – no test job ran here"}`;
       else {
         const f = lc.failures ?? [];
@@ -793,7 +814,7 @@ import { testWorkers } from "../machine.js";
 export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length): string {
   const gb = (freeBytes / 1024 ** 3).toFixed(1);
   const w = testWorkers(freeBytes, cores);
-  return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Only the tests of changed files – the whole suite runs once through ci_checks.`;
+  return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Only the tests of changed files and the guard tests – the whole suite runs on GitHub's CI after the PR.`;
 }
 
 /** What happened while the session slept – the prompt that resumes it. */

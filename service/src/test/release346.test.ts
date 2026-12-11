@@ -18,6 +18,8 @@ import { attributionInDiff } from "../core/attribution.js";
 import { channelsFor } from "../notify/router.js";
 import { needsOf } from "../intake/healthGate.js";
 import { refreshTask } from "../engine/engine.js";
+// 3.5: these tests cover the 3.4 way – workflow.localCi "full" (every CI job on this computer before the PR)
+DEFAULT_SETTINGS.workflow.localCi = "full";
 
 // 3.4.6: the 3.4.5 bug list – one complete CI list (team checks never hide the CI jobs), helpers that must cite tests can
 // run them, the lead's own gaps count, "approve with a change" on a PR is never dropped, refresh never leaves parts
