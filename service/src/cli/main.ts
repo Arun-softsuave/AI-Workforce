@@ -102,11 +102,21 @@ const SETUP_STEPS = ["prereqs", "service", "model", "profile", "connectors", "no
 
 export { HELP };
 
+/** 3.5.1 (L35): the help lines of one command (every HELP line that mentions `aiw <cmd>`), else the whole help. */
+export function commandHelp(cmd: string): string {
+  const re = new RegExp(`(^|[\\s|])${cmd.replace(/[^\w-]/g, "")}\\b`);
+  const lines = HELP.split("\n").filter((l) => /\baiw\s/.test(l) && re.test(l.replace(/^\s*aiw\s+/, " ")));
+  return lines.length ? lines.join("\n") : HELP;
+}
+
 export async function main(argv: string[]): Promise<number> {
   ensureBaseDirs();
   const a = parseArgs(argv);
   const json = !!a.json;
   const [cmd, sub, third] = a._;
+  // 3.5.1 (L35): `aiw <command> --help` / `-h` only shows that command's help – it never runs the command
+  // (`aiw pause --help` used to pause everything)
+  if (cmd && cmd !== "help" && (a.help === true || a._.includes("-h"))) { console.log(commandHelp(cmd)); return 0; }
   switch (cmd) {
     case undefined: case "help": case "--help": console.log(HELP); return 0;
 

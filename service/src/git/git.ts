@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { trackProcess } from "../core/procs.js";
 import fs from "node:fs";
 import path from "node:path";
 import { paths, ensureDir } from "../core/paths.js";
@@ -358,6 +359,8 @@ function runCommandNow(cmd: string, cwd: string, timeoutMs: number, env: Record<
     let child: ChildProcess;
     try {
       child = spawn(shell, args, { cwd, windowsHide: true, windowsVerbatimArguments: win, detached: !win, env: { ...process.env, CI: "1", ...env } });
+      trackProcess(child, cwd);                                   // 3.5.1 (L34): a pause / cancel stops it
+
     } catch (e: any) {
       resolve({ code: 1, output: `could not start the command: ${e.message}` });
       return;

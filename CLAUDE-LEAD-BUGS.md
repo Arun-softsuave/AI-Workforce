@@ -279,3 +279,144 @@ Each bug lists:
   2. A lead fix turn on an open PR always ends with the fix-publish step (checks, then push).
 - **Also seen:** a "rebase …" request worded without a command word went to the ticket's session chat (L9), and the conductor read "fix PR 177: rebase…" as a comment fix. The deterministic path is the `fix_pr` tool with `mode: rebase`.
 - **Status:** open.
+
+## L26. "accept results" runs the re-record command without the CI steps before it, and re-explains old failures
+- **Seen (23 Nov, 20:00 IST, KAN-80):**
+  - `accept results KAN-80@nue-backend Regression replay (synthetic catalogue)` ran `run_regression.py baseline` against a database the CI job's earlier step ("Build the synthetic catalogue") had never built. It failed with `relation "ai_conversation_states" does not exist`.
+  - Before that, the pause explanation described an old migration crash (`KeyError 0108_evidence_ledger`, naming a file that no longer existed) while the real difference was additive replay changes.
+  - The re-record also rewrote all 11 baselines where only 3 changed.
+- **Fix:**
+  1. Run the accept command as the last step of the same CI job: start its services and run every step before it.
+  2. Explain from the current run's output only (cache by output hash, not by check + commit).
+  3. Keep only the baseline files whose content really changed (compare parsed JSON), and restore the rest.
+- **Done by hand for KAN-80:** fresh pgvector → build catalogue → baseline → replay (11/11 same) → kept ALT-06/09/10 only → commit f455495f.
+- **Status:** open.
+
+## L27. A Figma link in the "start" message is dropped – the Teams Operator takes the message before the link reader
+- **Seen (11 Dec, 13:29 IST, KAN-141, 3.5.0):**
+  - Sent: `start KAN-141` plus `Figma: https://www.figma.com/design/d3bnPo5brHzMrWdyuFwNRd/Nue-Marketplace?node-id=2778-23494`.
+  - The audit log shows `teams.intent {"path":"operator"}` and then `conductor.tool start`. No link was read and nothing was attached.
+  - Ticket `t_58c31f3d8551`: `data.framePointers` is empty, `designFrameChoice` is empty, the design document has no Figma line, and there is no `inputs` row for the link.
+  - The plan was written and approved without the design. The design-checker helper was not offered (`hasFigmaFrames` is false).
+  - The same thing happened on the first KAN-141 run (9 Dec), where the link also had to be sent a second time.
+- **Cause (confirmed in code):**
+  - `intake/teamsIntent.ts:617` sends every message the fixed commands don't take to the Operator (`chat/operator.ts`).
+  - The link reader `conductor/linkStart.ts linkTurn`, which opens the links and saves Figma frames through `knowledge/itemLinks.ts attachLinks` → `data.framePointers`, runs only later (`teamsIntent.ts:652`). It is reached only when the Operator is off or fails.
+  - The Operator's `start` tool (`conductor/tools.ts`) has no argument for links, so the links are lost.
+- **Impact:** high. The UI is planned and built without the user's design, and the pre-PR Figma comparison is skipped ("no Figma frame in the design document").
+- **Fix (generic):**
+  1. Run `linkTurn` before the Operator for any message that contains links (or let the Operator's `start` call `attachLinks` with the links of the original message).
+  2. Guard test: "start <KEY> <figma link>" with the Operator on → `framePointers` holds the frame and the design document has the pointer line.
+- **Status:** fixed in 3.5.1 – teamsIntent attaches the links of any message for a ticket before the Operator (linkStart.attachMessageLinks / attachPendingLinks).
+
+## L28. Operator replies claim actions that no tool performed
+- **Seen (11 Dec, KAN-141):**
+  - 13:29 IST, after the start: "I gave it your Figma link (node 2778-23494) as the design to follow." Nothing was attached (L27).
+  - 14:04 IST, after "Figma for KAN-141: <link>": "The build already had this link from the start, because it was also passed in when I started the ticket." This is false for the same reason.
+  - The tool result for the second message only said the text was queued for the running session (`work.now {"how":"running session"}`).
+- **Cause (confirmed):**
+  - The Operator writes its reply freely. Its rule "never promise an action that none of your tools performs" (`chat/operator.ts:82`) is prompt text only.
+  - Nothing checks the reply against the tool results.
+- **Impact:** medium–high. The user is told the design is in use when it isn't, so they don't resend it or check it.
+- **Fix (generic):**
+  1. Tool results return facts (for example `attached: [frames]`, `queued: true`).
+  2. Before sending, the reply is checked: a claim of attaching, sending or saving needs a matching fact. Otherwise the sentence is replaced with the fact ("queued for the session", "not attached").
+  3. Guard test: a start without attached links must not produce "gave it your Figma link".
+- **Status:** fixed in 3.5.1 – chat/operator.ts checkLinkClaims: a design claim without an attached frame is removed and corrected.
+
+## L29. A Figma link sent to a running ticket stays chat text – never saved as the ticket's frame
+- **Seen (11 Dec, 14:04 IST, KAN-141):**
+  - "Figma for KAN-141: <link>" went through the Operator's `work_now` into `data.leadInbox` (`queueLeadMessage`).
+  - It is delivered only at the reply of the lead's next lead tool call (`leadTools.ts withInbox`). At 14:06 it was still waiting while `ci_checks` ran.
+  - `data.framePointers` stayed empty.
+- **Cause (confirmed):** `work_now` passes the text only. The link is not opened and not run through `attachLinks`. `framePointersFor` and `hasFigmaFrames` read only `data.framePointers` and the pointer lines in the design document.
+- **Impact:** high for UI tickets.
+  - The lead can read the frame with its Figma lookup tool once it sees the message, but late (here after the build and quick checks).
+  - The design-checker helper stays off.
+  - The pre-PR Figma comparison still skips unless the lead writes the pointer into the design document itself.
+- **Fix (generic):**
+  1. Any message with a Figma link for a ticket (start, `work_now`, an answer) runs `attachLinks` first, which saves the frame and adds the pointer line to the design document. Then the text is queued.
+  2. A newly attached frame during a build is a "design changed" event: the lead is told at once (not only at its next tool call), and the design check is due before the PR.
+  3. Guard test for both paths.
+- **Status:** fixed in 3.5.1 – attached links of a running ticket are queued to its lead once (notifyLeadOfLinks); frames go to data.framePointers.
+
+## L30. A Teams message queued for the lead is handed to whichever agent calls a lead tool first – here a helper, who ignored it
+- **Seen (11 Dec, KAN-141):**
+  - The Figma message queued at 14:04 IST (L29) was delivered at 14:49 IST inside the reply of `design_doc_section("Contract")`. That call was made by the **backend-dev helper** writing tests (subagent `ad9884acb97094a46`), not by the lead.
+  - The helper treated it as data and only mentioned it at the end of its report: "it's for you to handle".
+  - The lead read that report at 14:58 and went on with the backend review and CI fixes. It did not open the frame, did not answer in Teams and did not record the change.
+  - `data.leadInbox` is now empty, so the message counts as delivered. No Teams reply was sent.
+- **Cause (confirmed):** `agents/tools/leadTools.ts withInbox` appends the inbox to the reply of *any* lead tool call and then clears it. Helpers share the lead's tool server (they call `design_doc_section`, `run_tests` and others), so the first caller gets the message. In this case that was a helper whose brief says to treat tool text as data.
+- **Impact:** high. The user's instruction is lost without anyone noticing, while the Operator has already said it was applied (L28).
+- **Fix (generic):**
+  1. Deliver inbox messages only to the lead's own calls (check the caller, or use a separate lead-only tool), never to helpers.
+  2. Delete a message from the inbox only after the lead has acknowledged it (a `send_teams` reply or `queue_change`). If no acknowledgement arrives within N minutes, tell the user in Teams.
+  3. Guard test: a helper's tool call never takes the inbox, and the lead's next call does.
+- **Status:** fixed in 3.5.1 – helpers' read tools never take the inbox; messages are pushed into the open session, kept until send_teams / queue_change, Teams told after 10 min.
+
+## L31. Helpers fix quick-check failures blind: no failure output, and run_tests passes where the check fails
+- **Seen (11 Dec, KAN-141 backend, 3.5.0):**
+  - The quick check (`ci_checks`, tests run in the CI job's form) failed 3 times: at 15:12 IST (1 test), 16:07 (20 tests) and 16:31 (the same 20).
+  - The fix helpers ran the same files with `run_tests` and got a plain "OK" with no counts. They could not reproduce the failures.
+  - `ci_checks_result` had "no stored result" for the helper. Shell `pytest`, `gh` and `cat` were blocked by hooks.
+  - The helper at 16:07–16:19 stopped without a fix ("I can't reproduce any of the failures and I won't guess"). The lead then re-ran the 12-min check, got the same 20 failures, and asked the user.
+- **Cause (confirmed from transcripts):**
+  - The check's failure output (assertion and traceback per test, and the run form: `-n 2`, markers, shared DB, files run together) is not handed to the helpers.
+  - `run_tests` runs files in a different form than the check (separately, without the CI job's flags), so order and shared-state failures pass there.
+  - `run_tests` hides counts on success.
+- **Impact:** high for time. In this run about 40 min of blind fixing and repeated checks, and the user had to answer a question the evidence could have settled.
+- **Fix (generic):**
+  1. `ci_checks` stores per-test failure text and the exact command and form. The lead's brief to a fix helper includes it automatically, and `ci_checks_result` serves it to helpers too.
+  2. A `run_tests(form: "ci")` mode reruns the failing set exactly as the check did (same flags, markers and file set), so helpers reproduce before they fix.
+  3. `run_tests` reports passed/failed counts.
+  4. When the failure also happens on base (`tests.base_compare`), say so with the evidence before any fix round.
+  5. Guard tests for all four.
+- **Status:** fixed in 3.5.1 – run_tests gets the quick check's test environment; failure report items/<lead>/ci/<repo>.md; ci_checks_result serves the stored result; run_tests({ failed: true }); counts on OK.
+
+## L32. The local test database is always named `qa`, so a repo's "only wipe test databases" guard breaks its real-commit tests
+- **Seen (11 Dec, KAN-141 backend):**
+  - 8 real-commit tests in `tests/early_access/test_staff_delete.py` fail in their cleanup in the quick check.
+  - Earlier, the rows they left behind caused the 20 `test_staff_export.py` failures (questions at 16:35 and 18:41 IST).
+  - The repo's cleanup refuses to wipe any database whose name has no `test` segment. GitHub CI uses `nue_market_test`, so it passes there.
+  - `tests.base_compare` shows the same failures on dev, but only on this computer.
+- **Cause (confirmed):** `engine/localStack.ts:421-423` hard-codes the database name `qa` for the temporary Postgres, MySQL and Mongo.
+- **Impact:** high.
+  - About 2.5 h of KAN-141: 4 extra quick checks, 2 helper rounds and 2 questions to the user.
+  - Tests that pass on GitHub CI are reported as failing, including as "failing on base".
+- **Fix (generic):**
+  1. Take the database name from the CI job's own service env (`POSTGRES_DB`, `MYSQL_DATABASE`) or from the `DATABASE_URL` in the test job.
+  2. Otherwise use a name with a `_test` suffix.
+  3. Guard test: a workflow with `POSTGRES_DB: x_test` gets a temporary database named `x_test`.
+- **Status:** fixed in 3.5.1 – localStack.testDbName: aiw_<tag>_<CI test database name> (else <repo>_test); step-level env read.
+
+## L33. The finish gate ignores a failure the user has accepted – the lead keeps re-running the check
+- **Seen (11 Dec, 18:43 IST, KAN-141):**
+  - The lead asked whether the 8 environment failures (L32) may be treated as the checker's problem. The user answered "you decide", and the recommended option was "accept".
+  - `finish` still answered "Not yet – nue-backend: ci_checks FAILS … 1 failing test". That was the third refusal.
+  - The lead started another full 12-min `ci_checks`, which will fail the same way.
+- **Cause (confirmed from the tool replies):** `finishGate` asks for `ask_user` when the user must accept a failure, but it has no record of such an acceptance. Only a passing `leadCi` on the head counts.
+- **Impact:** high. The ticket can loop on check → refused → check until the user steps in by hand.
+- **Fix (generic):**
+  1. An accepted failure is stored as a `leadCi.accepted {tests, head, by, reason}` entry. The finish gate passes when every remaining failure is in it and the head matches.
+  2. The accepted failures are listed in the PR as "fails only on this computer: …".
+  3. Guard test.
+- **Status:** fixed in 3.5.1 – accept_failures records the user's acceptance; finishGate lets exactly those ids through; loop signature by failing ids.
+
+## L34. Pausing a ticket lets the running check finish, and the session's process stays alive
+- **Seen (11 Dec, 18:55 IST, KAN-141):**
+  - `pause` (dashboard action) set the ticket to PAUSED at 18:55:26.
+  - The backend `ci_checks` it had started at 18:43 kept running until 18:56:08 (pytest pid 39572).
+  - The lead's Claude process (pid 39084) was still alive and idle afterwards. The transcript stopped at 18:56:18.
+- **Cause (confirmed):**
+  - `abortLead` (`engine/steps/claudeLead.ts:58`) only signals the session's AbortController.
+  - A lead tool already running (`ci_checks`, a test run) is not cancelled. The SDK child process is not ended once the abort is handled.
+- **Impact:** low–medium. Minutes of extra CPU and database use after a pause, and a leftover process.
+- **Fix (generic):** on pause or cancel, also stop the item's running check and test processes (tracked per item). End the SDK child process if it hasn't exited within N seconds. Guard test.
+- **Status:** fixed in 3.5.1 – pause calls abortLead and stops the commands running in the ticket's folders (core/procs.ts); a stopped check records nothing.
+
+## L35. `aiw pause --help` pauses everything
+- **Seen (11 Dec):** `aiw pause --help` printed "Paused. New work is queued, nothing starts." and set the global pause (`service.pause` in the audit log). It was undone at once with `aiw resume-all`.
+- **Cause (confirmed):** `cli/main.ts:708` runs `pauseAll` for `pause` with any flags. The CLI has no per-command `--help`.
+- **Impact:** low. It's easy to stop all work by accident.
+- **Fix:** `--help` / `-h` on any command prints its help line and does nothing else. Guard test.
+- **Status:** fixed in 3.5.1 – `aiw <command> --help` only prints that command's help.

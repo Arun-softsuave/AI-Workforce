@@ -36,6 +36,8 @@ export interface CiJob {
   runSteps?: { dir?: string; lines: string[] }[];
   /** The job's own env: (literal values only – never secrets). */
   env?: Record<string, string>;
+  /** 3.5.1: each run step's own env: (literal values only) – e.g. a DATABASE_URL set on the test step. */
+  stepEnvs?: Record<string, string>[];
   /** Its service containers: image, env and port mapping – started locally in Docker to reproduce the job. */
   serviceSpecs?: { name: string; image: string; env: Record<string, string>; ports: { host: number; container: number }[]; /** 2.6.7: the workflow's --health-* options */ health?: string[] }[];
   /** The workflow runs only when a changed file matches one of these (on.pull_request.paths); empty = always. */
@@ -200,9 +202,10 @@ export function parseWorkflow(file: string, text: string): CiJob[] {
       name: sname, image: String(sv?.image ?? ""), env: literal(sv?.env), health: healthOptions(sv?.options),
       ports: asList(sv?.ports).map((p) => /^(\d+):(\d+)$/.exec(String(p).trim())).filter((m): m is RegExpExecArray => !!m).map((m) => ({ host: Number(m[1]), container: Number(m[2]) })),
     })).filter((x) => x.image && !/\$\{\{/.test(x.image));
+    const stepEnvs = steps.filter((s) => typeof s?.run === "string" && s?.env && typeof s.env === "object").map((s) => literal(s.env)).filter((e) => Object.keys(e).length);
     const prOn = on && typeof on === "object" && !Array.isArray(on) ? (on.pull_request ?? on.pull_request_target) : undefined;
     const paths = asList(prOn?.paths).filter((p) => !p.startsWith("!"));
-    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, runSecrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, serviceSpecs, paths, ...(artifactAction ? { needsArtifacts: artifactAction } : {}) });
+    jobs.push({ workflow: path.basename(file), workflowName: wfName, job: id, name, kinds, commands: commands.slice(0, 12), actions: actions.slice(0, 12), secrets, runSecrets, services, onPullRequest, fixable, localCommand: local, runs: runs.slice(0, 40), runSteps, env, ...(stepEnvs.length ? { stepEnvs } : {}), serviceSpecs, paths, ...(artifactAction ? { needsArtifacts: artifactAction } : {}) });
   }
   return jobs;
 }

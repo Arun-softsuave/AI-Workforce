@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { audit, db, getMeta } from "../core/db.js";
+import { logger } from "../core/log.js";
 import { clients } from "../connectors/registry.js";
 import { updateItem } from "../kernel/items.js";
 import { clip } from "../core/util.js";
@@ -618,6 +619,15 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
         mergeData(x.id, { pausedByUser: true, ...(x.id !== t.id ? { pausedWith: t.id } : {}), ...(untilIso ? { pausedUntil: untilIso } : {}),
           blocked: { reason: "paused-by-you", waitsFor: untilIso ? "retry_at" : "user", ...(untilIso ? { until: untilIso } : {}), at: new Date().toISOString() } });
       }
+      // 3.5.1 (L34): a pause stops now – the ticket's Claude session and the checks / tests running in its folders
+      try {
+        const { abortLead } = await import("../engine/steps/claudeLead.js");
+        const { stopProcessesIn } = await import("../core/procs.js");
+        const all = [t, ...members, ...partsOf(t.id)];
+        for (const x of all) abortLead(x.id);
+        const stopped = stopProcessesIn(all.map((x: any) => x.worktree));
+        if (stopped) audit(`user:${ctx.who}`, "task.processes_stopped", t.id, { stopped });
+      } catch (e: any) { logger.warn("pause: could not stop the running work", { error: e?.message }); }
       recordUndo({ kind: "pause", itemId: t.id, ref, at: Date.now() });
       return said(`⏸️ Paused ${ref}${members.length ? (parts.length === members.length ? ` in ${parts.length === 2 ? "both" : parts.length} repositories` : ` and its ${members.length} ticket${members.length === 1 ? "" : "s"}`) : ""}${untilText}${notUnderstood}. Say "resume ${ref}" to continue${untilIso ? " earlier" : ""}.`);
     }

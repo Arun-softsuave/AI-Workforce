@@ -330,6 +330,22 @@ export const OPERATOR_MAX_RESUME_TOKENS = 150_000;
  * One Operator turn for one owner message. The reply to post, or undefined when the old chain should answer (off, or the
  * model failed before doing anything).
  */
+/**
+ * 3.5.1 (L28): a reply may only claim what happened. When the owner's message carried a Figma link and NO frame was
+ * attached to any ticket (attachMessageLinks / attachPendingLinks facts), sentences claiming the design was given,
+ * attached, passed in or already used are removed and one plain correction is added. Deterministic – no model.
+ */
+const DESIGN_CLAIM = /(?:^|(?<=[.!?\n]))[^.!?\n]*\b(?:gave|given|attached|passed|added|already had|already has|had (?:it|this link)|is using|will use|uses|as the design to follow)\b[^.!?\n]*\b(?:figma|design|frame)\b[^.!?\n]*[.!?]?/gi;
+export function checkLinkClaims(reply: string, attached: { key: string; frames: string[] }[], original: string): string {
+  if (!reply || !/figma\.com\//i.test(original)) return reply;
+  if (attached.some((a) => a.frames.length)) return reply;
+  if (!DESIGN_CLAIM.test(reply)) return reply;
+  DESIGN_CLAIM.lastIndex = 0;
+  const cleaned = reply.replace(DESIGN_CLAIM, "").replace(/\n[ \t]*\d+\.[ \t]*\n/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  audit("service", "operator.claim_corrected", undefined, { kind: "figma" });
+  return `${cleaned}\n\n⚠️ Your Figma link is not attached to a ticket yet (no design frame was saved), so the design check can't use it. Send it as "Figma for <ticket>: <link>" while the ticket exists.`;
+}
+
 export async function operatorTurn(text: string, who: string, ctx: TurnContext = {}, opts: { dryRun?: boolean; noSession?: boolean } = {}): Promise<string | undefined> {
   lastOperatorCalls = [];
   if (testTurn) return testTurn(text, who, ctx);

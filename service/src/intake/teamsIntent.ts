@@ -610,6 +610,15 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const done = alreadyDecided(text, ctx.quotedItem ?? getFocus());
     if (done) return done;
   } catch { /* the normal path decides */ }
+  // 3.5.1 (L27/L29): design and document links given for a ticket are attached FIRST, whatever answers the message (the
+  // Operator, the link reader, the Conductor) – the facts go with the message, and a reply may only claim those
+  let linkFacts: import("../conductor/linkStart.js").MessageLinkFacts | undefined;
+  try {
+    const L = await import("../conductor/linkStart.js");
+    const focus = String(ctx.quotedItem ?? getFocus() ?? "").split("@")[0];
+    linkFacts = await L.attachMessageLinks(text, who, { focusKey: /^[A-Z][A-Z0-9]+-\d+$/.test(focus) ? focus : undefined });
+    if (linkFacts && (linkFacts.attached.length || linkFacts.pending.length)) ctx = { ...ctx, resolvedLinks: [ctx.resolvedLinks, L.linkFactsText(linkFacts)].filter(Boolean).join("\n") };
+  } catch (e: any) { logger.warn("attaching the message's links failed", { error: e.message }); }
   // 2.9 (30 Nov): the Operator – one Claude session with the plugin's tools reads every message the exact commands above
   // did not take, and acts (like a Claude Code terminal). A bare yes / no / number while exactly one thing waits (and no
   // other item is quoted) stays with the fast rules below. Off, or failed before acting → the usual path below.
@@ -624,7 +633,13 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
       const plain = plainDecision(text, waitingRefs.length) || (isPlainReply(text) && placedByRules(text, p0));
       if (!plain || quotedElsewhere) {
         const r = await operatorTurn(text, who, ctx);
-        if (r !== undefined) return r;
+        if (r !== undefined) {
+          // 3.5.1: a ticket the reply just started gets its links now; then the reply is checked against what happened
+          const { attachPendingLinks } = await import("../conductor/linkStart.js");
+          const late = attachPendingLinks(linkFacts, who);
+          const { checkLinkClaims } = await import("../chat/operator.js");
+          return checkLinkClaims(r, linkFacts ? [...linkFacts.attached, ...late] : [], text);
+        }
       }
     }
   } catch (e: any) { logger.warn("operator failed – using the usual path", { error: e?.message }); }

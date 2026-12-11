@@ -148,7 +148,7 @@ test("SQLite projects get a temporary database file, removed afterwards", async 
   assert.ok(!("error" in db));
   if (!("error" in db)) {
     assert.equal(db.where, "file");
-    assert.match(db.syncUrl, /^sqlite:\/\/\/.*qa_s_.*\.db$/);
+    assert.match(db.syncUrl, /^sqlite:\/\/\/.*aiw_s[a-z0-9]*_.*_test\.db$/);   // 3.5.1 (L32): named like a test database
     db.cleanup();
   }
 });

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { z } from "zod";
+import { trackProcess } from "../../core/procs.js";
 import * as G from "../../git/git.js";
 import { expandCheck } from "../../brain/conventions.js";
 import type { TestProfile } from "../../engine/testProfile.js";
@@ -453,7 +454,9 @@ export function parseGeneric(raw: string, code?: number): Compact {
   const tail = text.slice(-900);
   const extra = ok ? "" : [err ? `First error: ${err.trim().slice(0, 300)}` : "", `End of the output:\n${tail}`].filter(Boolean).join("\n");
   const c = { tool: "command", ok, passed: 0, failed: ok ? 0 : 1, skipped: 0, failures: [] as CompactFailure[] };
-  return { ...c, text: `${ok ? "command: OK" : `command: failed${code !== undefined ? ` (exit code ${code})` : ""}`}${extra ? `\n${extra}` : ""}`.slice(0, TEXT_MAX) };
+  // 3.5.1 (L31): a summary line with counts ("12 passed, 1 skipped in 3.2s", "Tests: 4 passed") is shown on OK too
+  const summary = [...lines].reverse().find((l) => /\b\d+\s+(passed|failed|errors?|skipped|tests?)\b/i.test(l))?.replace(/^[=\-\s]+|[=\-\s]+$/g, "").slice(0, 200);
+  return { ...c, text: `${ok ? `command: OK${summary ? ` – ${summary}` : ""}` : `command: failed${code !== undefined ? ` (exit code ${code})` : ""}`}${extra ? `\n${extra}` : ""}`.slice(0, TEXT_MAX) };
 }
 
 /** Pick the parser for this output, or undefined when none recognises it. */
@@ -523,6 +526,7 @@ export function execCapped(cmd: string, cwd: string, opts: RunOpts = {}): Promis
     let child: ChildProcess;
     try {
       child = spawn(shell, args, { cwd, windowsHide: true, windowsVerbatimArguments: win, detached: !win, env: childEnv(opts.env) });
+      trackProcess(child, cwd);                                   // 3.5.1 (L34): a pause / cancel stops it
     } catch (e: any) {
       resolve({ code: 1, output: `could not start the command: ${e.message}`, timedOut: false, truncated: false, ms: 0 });
       return;
@@ -697,6 +701,15 @@ const testFileOf = (f: string) => f.split("::")[0];
 
 const SAFE_FILE = /^(?!.*\.\.)[\w@+.\-/\\:]+$/;
 /** Relative paths (pytest node ids like tests/a.py::test_x allowed); no options, no absolute paths, no "..", no shell characters. */
+/**
+ * 3.5.1 (L31): the failing test ids of a part's last ci_checks (data.leadCi). An id the shell can't take as it is (a
+ * parametrised one with spaces or brackets) is run as its file.
+ */
+export function lastCheckFailingIds(leadCi: any): string[] {
+  const ids: string[] = (leadCi?.failures ?? []).filter((f: any) => !f.person).flatMap((f: any) => (f.tests ?? []).map((t: any) => String(t.id ?? "").trim())).filter(Boolean);
+  return [...new Set(ids.map((id) => (SAFE_FILE.test(id) ? id : id.split("::")[0].split(" > ")[0].trim())).filter(Boolean))];
+}
+
 const safeFiles = (files?: string[]) => (files ?? []).filter((f) => typeof f === "string" && SAFE_FILE.test(f) && !/^[-\\/]/.test(f) && !/^[A-Za-z]:/.test(f)).slice(0, 50);
 
 /**
@@ -804,7 +817,15 @@ async function rememberWholeSuite(cwd: string, cmds: (string | undefined)[]): Pr
 /** Run one compact tool the way an agent would (also used by tests). Never throws: problems become short text. */
 export async function runCompactTool(name: string, args: { files?: string[] } | undefined, cwd: string, profile: CompactProfile): Promise<{ text: string; isError: boolean }> {
   try {
-    const files = safeFiles(args?.files);
+    // 3.5.1 (L31): { failed: true } – exactly the tests the last ci_checks found failing, in the same environment
+    let failedIds: string[] | undefined;
+    if (name === "run_tests" && (args as any)?.failed === true) {
+      let lc: any;
+      try { const { getTask } = await import("../../engine/tasks.js"); lc = profile.taskId ? getTask(profile.taskId)?.data?.leadCi : undefined; } catch { /* no task store */ }
+      failedIds = lastCheckFailingIds(lc);
+      if (!failedIds.length) return { text: "No failing tests are stored from the last ci_checks of this repository – run the files you changed instead.", isError: false };
+    }
+    const files = failedIds ? safeFiles(failedIds) : safeFiles(args?.files);
     const rejected = (args?.files ?? []).length - files.length;
     const note = rejected ? `\n(${rejected} file name${rejected > 1 ? "s were" : " was"} left out: only relative paths inside the repository are allowed)` : "";
     if (name === "git_diff_stat") return { text: gitDiffStat(cwd, profile.base).text, isError: false };
@@ -869,6 +890,7 @@ export async function runCompactTool(name: string, args: { files?: string[] } | 
 export async function createCompactToolsServer(cwd: string, profile: CompactProfile): Promise<any> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   const filesArg = { files: z.array(z.string()).optional().describe("Relative paths of the files to run for (optional; default: the whole suite / the changed files)") };
+  const testsArg = { ...filesArg, failed: z.boolean().optional().describe("true: re-run exactly the tests the last ci_checks found failing, in the same environment (reproduce before fixing)") };
   const wrap = (name: string) => async (args: any) => {
     const r = await runCompactTool(name, args, cwd, profile);
     return { content: [{ type: "text" as const, text: r.text }], isError: r.isError };
@@ -876,7 +898,7 @@ export async function createCompactToolsServer(cwd: string, profile: CompactProf
   return createSdkMcpServer({
     name: COMPACT_SERVER, version: "1.0.0",
     tools: [
-      tool("run_tests", "Run the project's tests (optionally only some test files). Returns counts and each failure with file:line and its first message lines.", filesArg, wrap("run_tests")),
+      tool("run_tests", "Run the project's tests (optionally only some test files). Returns counts and each failure with file:line and its first message lines. failed: true re-runs the last ci_checks failures.", testsArg, wrap("run_tests")),
       tool("run_lint", "Run the project's lint / format / type checks on the changed files (or the given files). Returns only the errors with file:line.", filesArg, wrap("run_lint")),
       tool("git_diff_stat", "List the files changed so far with +/- line counts.", {}, wrap("git_diff_stat"), { annotations: { readOnlyHint: true } }),
     ],

@@ -24,6 +24,7 @@ import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
+import { audit } from "../../core/db.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
 import { rulesText } from "../../agents/rules.js";
 import { handoffBlock } from "../../knowledge/handoff.js";
@@ -54,6 +55,8 @@ export function claudeOrchestrator(settings: any = loadSettings()): boolean {
 // ------------------------------------------------------------------ running sessions (abort on cancel / pause)
 
 const running = new Map<string, AbortController>();
+// 3.5.1 (L30): the open input of each streaming lead session – a Teams message for the ticket goes straight to the lead
+const liveInputs = new Map<string, { push(text: string): void; readonly closed: boolean }>();
 /** Stop a lead session that is working right now (cancel / pause). True when one was running. */
 export function abortLead(taskId: string): boolean {
   const c = running.get(taskId);
@@ -165,7 +168,7 @@ export class CiRuns {
  * with the gap recorded for the person (the lead never loops on it). Returns the refusal text, or the gaps to record.
  */
 export function finishGate(leadId: string, parts: Task[], now = Date.now()): { refuse?: string; gaps: string[] } {
-  const missing: string[] = [], gaps: string[] = [];
+  const missing: string[] = [], gaps: string[] = [], sigParts: string[] = [];
   for (const p0 of parts) {
     const p = getTask(p0.id) ?? p0;
     const wt = p.worktree;
@@ -175,9 +178,17 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
     if (!changed) continue;
     const head = G.headSha(wt);
     const lc = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: { job: string; tests: unknown[] }[]; testJobsPassed?: string[]; testJobsTotal?: number; timedOut?: string[] };
-    if (!lc.head || lc.head !== head) { missing.push(`${p.project_id}: ci_checks has not run on its current commit ${head.slice(0, 8)} – run ci_checks for it`); continue; }
+    if (!lc.head || lc.head !== head) { sigParts.push(`${p.project_id}:not-run`); missing.push(`${p.project_id}: ci_checks has not run on its current commit ${head.slice(0, 8)} – run ci_checks for it`); continue; }
     if (!lc.ok) {
       const f = lc.failures ?? [];
+      // 3.5.1 (L33): every remaining failure was accepted by the user (on a check of THIS commit) – recorded, not refused
+      const ids = failingIds(lc);
+      const acc = (lc as any).accepted as { tests?: string[]; by?: string; reason?: string } | undefined;
+      if (ids.length && acc?.tests?.length && ids.every((i) => acc.tests!.includes(i))) {
+        gaps.push(`${p.project_id}: ${ids.length} test${ids.length === 1 ? "" : "s"} fail only on this computer – accepted by ${acc.by ?? "the user"}: ${acc.reason ?? ""} (${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", …" : ""}). GitHub CI runs them on the PR.`);
+        continue;
+      }
+      sigParts.push(`${p.project_id}:${ids.join(",") || "?"}`);
       missing.push(`${p.project_id}: ci_checks FAILS (${f.length} job${f.length === 1 ? "" : "s"}, ${f.reduce((n, x) => n + (x.tests?.length ?? 0), 0)} failing tests: ${f.map((x) => x.job).slice(0, 4).join(", ")}) – fix ALL of it in one round, then ci_checks again. A failure that is not this change's must be shown to fail on the base too; if the person must accept it, ask_user`);
       continue;
     }
@@ -187,13 +198,46 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
     if ((lc.testJobsTotal ?? 0) === 0) gaps.push(`${p.project_id}: its CI has no test job – only the checks that exist ran`);
   }
   if (!missing.length) return { gaps };
-  const sig = missing.join("|");
+  // 3.5.1 (L33): the signature is WHICH tests fail (not the counts text) – "20 failing" becoming "1 failing" of the same
+  // kind no longer starts the count again
+  const sig = sigParts.join("|");
   const t = getTask(leadId);
   const prev = (t?.data.finishGate ?? {}) as { sig?: string; n?: number };
   const n = prev.sig === sig ? (prev.n ?? 0) + 1 : 1;
   mergeData(leadId, { finishGate: { sig, n, at: new Date(now).toISOString() } });
   if (n >= 3) return { gaps: [...gaps, ...missing.map((m) => `NOT PROVEN – ${m}`)] };
   return { refuse: `Not yet – the CI is not proven in every changed repository:\n${missing.map((m) => `- ${m}`).join("\n")}`, gaps };
+}
+
+/** 3.5.1: the failing test ids of a stored check (people's checks excluded), sorted. */
+export function failingIds(lc: { failures?: { tests?: unknown[]; person?: unknown }[] } | undefined): string[] {
+  return [...new Set((lc?.failures ?? []).filter((f) => !f.person).flatMap((f) => (f.tests ?? []).map((t: any) => String(t?.id ?? "").trim())).filter(Boolean))].sort();
+}
+
+/**
+ * 3.5.1 (L33): the lead records that the USER accepted a repository's remaining failures. Allowed only when a user answer
+ * (data.clarifications, "you decide" included) is newer than that repository's last check, and only for tests that
+ * check found failing. Stored on the part as leadCi.accepted; the finish check lets exactly those through.
+ */
+export function acceptFailures(leadId: string, parts: Task[], repo: string, tests: string[], reason: string): string {
+  const part = parts.map((p) => getTask(p.id) ?? p).find((p) => p.project_id === repo) ?? (parts.length === 1 ? (getTask(parts[0].id) ?? parts[0]) : undefined);
+  if (!part) return `No repository "${repo}" in this ticket (${parts.map((p) => p.project_id).join(", ")}).`;
+  const lc = part.data.leadCi;
+  if (!lc?.head || lc.ok) return `${part.project_id} has no failing ci_checks result to accept – run ci_checks first.`;
+  const lead = getTask(leadId);
+  const answers = ((lead?.data.clarifications ?? []) as { at?: string; by?: string; delegated?: boolean }[]).filter((c) => c.at && Date.parse(c.at) > Date.parse(lc.at ?? "") );
+  const last = answers[answers.length - 1];
+  if (!last) return "Refused: no user answer is newer than this check. Ask the user first (ask_user) – only they can accept failing tests.";
+  if (!reason) return "Give the reason in the user's terms.";
+  const failing = failingIds(lc);
+  const wanted = tests.length ? tests : failing;
+  const unknown = wanted.filter((t) => !failing.includes(t));
+  if (unknown.length) return `Refused: ${unknown.slice(0, 5).join(", ")} ${unknown.length === 1 ? "is" : "are"} not among the failing tests of the last check (${failing.slice(0, 8).join(", ")}).`;
+  const by = `${last.by ?? "the user"}${last.delegated ? " (you decide – the recommended option)" : ""}`;
+  mergeData(part.id, { leadCi: { ...lc, accepted: { tests: wanted, head: lc.head, by, reason, at: new Date().toISOString() } } });
+  audit("service", "lead.failures_accepted", part.id, { tests: wanted.length, by, lead: leadId });
+  const rest = failing.filter((t) => !wanted.includes(t));
+  return `Recorded: ${wanted.length} failing test${wanted.length === 1 ? "" : "s"} in ${part.project_id} accepted by ${by}. ${rest.length ? `Still not accepted: ${rest.slice(0, 5).join(", ")}.` : "finish now lets them through and the PR lists them."}`;
 }
 
 /** The worktrees ci_checks checks for `repo` (every part's when none is named) – the same choice ciChecksForParts makes. */
@@ -267,7 +311,7 @@ ${rulesText()}`;
 /** The lead tools a turn of each kind may use (I2: a chat turn cannot end the ticket, ask the plan questions or approve). */
 export const LEAD_TOOLS_BY_MODE: Record<LeadMode, string[] | undefined> = {
   work: undefined,
-  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result"],
+  fix: ["ask_user", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures"],
   chat: ["design_doc_outline", "design_doc_section", "design_doc_read", "send_teams", "queue_change"],
 };
 
@@ -332,7 +376,25 @@ export function builderCheatSheet(cards?: { repo: string; card: string }[]): str
 
 /** 3.2 (Step 2): the graph and section tools helpers read code and documents with (lookup + lead tools servers). */
 export const HELPER_READ_TOOLS = ["mcp__lookup__code_query", "mcp__lookup__code_affected", "mcp__lookup__code_path", "mcp__lookup__code_read",
-  "mcp__aiw_lead__design_doc_outline", "mcp__aiw_lead__design_doc_section"];
+  "mcp__aiw_lead__design_doc_outline", "mcp__aiw_lead__design_doc_section", "mcp__aiw_lead__ci_checks_result"];
+
+/**
+ * 3.5.1 (L31): the last ci_checks result per repository from the parts' data (leadCi) – state, commit, failing ids and the
+ * failure report's path. A helper that fixes a failure reads the evidence here instead of fixing blind.
+ */
+export function storedCiResults(parts: Task[]): string {
+  const lines: string[] = [];
+  for (const p of parts) {
+    const lc = getTask(p.id)?.data?.leadCi;
+    if (!lc?.head) continue;
+    const ids = [...new Set((lc.failures ?? []).filter((f: any) => !f.person).flatMap((f: any) => (f.tests ?? []).map((t: any) => t.id)).filter(Boolean))] as string[];
+    lines.push(`## ${p.project_id} @ ${String(lc.head).slice(0, 12)} (${lc.at ?? "?"}): ${lc.ok ? "PASS" : `FAIL – ${ids.length} failing test${ids.length === 1 ? "" : "s"}`}`
+      + (ids.length ? `\n${ids.slice(0, 40).map((i) => `- ${i}`).join("\n")}` : "")
+      + (lc.report ? `\nFailure details: ${lc.report} (read it; run_tests({ failed: true }) re-runs exactly these tests as the check ran them)` : "")
+      + (lc.accepted?.tests?.length ? `\nAccepted by ${lc.accepted.by} at ${String(lc.accepted.head).slice(0, 12)}: ${lc.accepted.tests.length} test(s) – ${lc.accepted.reason}` : ""));
+  }
+  return lines.length ? lines.join("\n\n") : "No ci_checks result is stored yet – the lead runs ci_checks.";
+}
 
 /**
  * 3.2: the token rules for the lead, appended to its system prompt only when switched on (settings.efficiency). Each line
@@ -873,6 +935,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
   const { spawnAgentProcess, stopAgentsOnExit } = await import("../../agents/spawn.js");
   const LT = await import("../../agents/tools/leadTools.js");
+  LT.setLeadPusher((id: string, text: string) => { const li = liveInputs.get(id); if (!li || li.closed) return false; li.push(text); return true; });
   const LH = await import("../../agents/leadHooks.js");
   const L = await import("../../agents/lookup.js");
   const C = await import("../../agents/tools/compact.js");
@@ -921,11 +984,15 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         });
         return `ci_checks${o.failedOnly ? " (failed_only)" : ""} started in the background on ${wts.join(", ")}. Its result arrives as a message in this session. Meanwhile do NOT edit or commit in ${wts.length === 1 ? "that repository" : "those repositories"}; work on the other repository, the review or the design document, or wait for the result.`;
       },
-      ciChecksResult: () => ci.results.length ? ci.results.splice(0).join("\n\n") : ci.busy().length ? `Still running on ${ci.busy().join(", ")} – the result arrives as a message.` : "No background ci_checks result is waiting.",
+      // 3.5.1 (L31): when no background result waits, the LAST stored result of each repository (and its failure report)
+      // – readable again, by the lead and by its helpers
+      ciChecksResult: () => ci.results.length ? ci.results.splice(0).join("\n\n") : ci.busy().length ? `Still running on ${ci.busy().join(", ")} – the result arrives as a message.` : storedCiResults(parts),
       ciRunning: () => ci.busy(),
       // 3.4.0: finish only when every changed repository's CI is proven on its current commit (KAN-141 finished with a
       // failing test; the pre-PR step found it again hours later) – work turns only, never more than twice in a row
       ...(mode === "work" ? { ciProof: () => finishGate(lead.id, parts) } : {}),
+      // 3.5.1 (L33): the user's acceptance of the remaining failures, recorded so the finish check honours it
+      acceptFailures: (repo: string, tests: string[], reason: string) => acceptFailures(lead.id, parts, repo, tests, reason),
     }),
   };
   const only = LEAD_TOOLS_BY_MODE[mode];
@@ -936,13 +1003,26 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     if (names.length) { mcpServers[L.LOOKUP_SERVER] = await L.lookupServer(scope); allowed.push(...names); }
   } catch (e: any) { logger.warn("lead: lookup tools unavailable", { error: e.message }); }
   // one compact test / lint server per repository; its tools are named after its key (mcp__aiw_compact_1__run_tests …)
+  // 3.5.1 (L31/L32): run_tests gets the SAME test environment the quick check uses (testDatabase: temp → a temporary
+  // database named like the repository's CI one, never the .env one) – helpers then see what the check sees. It is
+  // dropped when the session ends.
+  const testEnvCleanups: (() => void)[] = [];
   for (const [i, p] of (mode === "chat" ? [] : parts).entries()) {
     const pr = getProject(p.project_id);
     if (!pr || !p.worktree) continue;
     const key = `${C.COMPACT_SERVER}_${i + 1}`;
     try {
+      let testEnv: Record<string, string> | undefined;
+      try {
+        const { testsNeedDatabase, suiteEnvironment } = await import("../localStack.js");
+        if (pr.local?.testCommand && testsNeedDatabase(pr)) {
+          const te = await suiteEnvironment(pr, p.worktree, `${p.id}-agent`, settings.workflow?.testDatabase === "temp" ? "temp" : "env");
+          if (!("error" in te)) { testEnv = te.env; testEnvCleanups.push(te.cleanup); }
+          else logger.warn("lead: no test environment for run_tests", { repo: p.project_id, error: te.error });
+        }
+      } catch (e: any) { logger.warn("lead: test environment failed", { repo: p.project_id, error: e.message }); }
       // 3.3 (D1): the part's id – a test file that timed out on its own is not run again for this repository
-      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha, taskId: p.id } as any;
+      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha, taskId: p.id, ...(testEnv ? { env: testEnv } : {}) } as any;
       mcpServers[key] = await C.createCompactToolsServer(p.worktree, profile);
       allowed.push(...C.compactToolNames().map((n) => n.replace(`mcp__${C.COMPACT_SERVER}__`, `mcp__${key}__`)));
     } catch (e: any) { logger.warn("lead: compact tools unavailable", { repo: p.project_id, error: e.message }); }
@@ -986,6 +1066,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     const pending = ci.results.splice(0);
     const input = stream ? leadInput(pending.length ? `${text}\n\n${pending.join("\n\n")}` : text) : undefined;
     liveInput = input;
+    if (input) liveInputs.set(lead.id, input);
     let quiet: ReturnType<typeof setTimeout> | undefined;
     let liveTasks = 0;
     const closeInput = () => { if (quiet) clearTimeout(quiet); quiet = undefined; input?.close(); };
@@ -1059,6 +1140,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     } finally {
       closeInput();
       if (liveInput === input) liveInput = undefined;
+      if (input && liveInputs.get(lead.id) === input) liveInputs.delete(lead.id);
     }
     if (result && !input) addResult(result);
     const bad = !result || result.subtype !== "success" || result.is_error;
@@ -1126,6 +1208,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   } finally {
     watch.stop();
     running.delete(lead.id);
+    for (const c of testEnvCleanups) { try { c(); } catch { /* best effort */ } }
   }
 }
 

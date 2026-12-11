@@ -359,7 +359,7 @@ export async function agentTestEnv(ctx: StepCtx, wt: string): Promise<{ ok: bool
  * Run the project's tests. For a Python backend every database variable points at a TEMPORARY database (local
  * PostgreSQL first, Docker second) that is dropped afterwards – never the .env one. envError: no safe database.
  */
-export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string; timedOut?: boolean }> {
+export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string; timedOut?: boolean; command?: string; envNames?: string[] }> {
   // the tests for the change (changed test files + tests named after the changed modules); the whole suite only when none
   // match – a backend's full suite can take most of an hour, and CI runs it anyway. `only`: just these test files (the
   // re-run of the ones that failed).
@@ -379,7 +379,8 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     // every test passed and only a whole-suite rule (coverage minimum) failed: that says nothing about the change
     const res = withResults(commandFor(fs_));                       // exact pass / fail counts where the runner can give them
     // 3.4.0: a run stopped by its time limit is never a pass (nor a failure of the code – see timedOut)
-    const finish = (r: { code: number; output: string; timedOut?: boolean }) => ({ ...r, code: !r.timedOut && testRunPassed(r, res.read()) ? 0 : r.code || 1, scope });
+    // 3.5.1: the exact command it ran (the failure report and run_tests({ failed: true }) repeat it)
+    const finish = (r: { code: number; output: string; timedOut?: boolean }) => ({ ...r, code: !r.timedOut && testRunPassed(r, res.read()) ? 0 : r.code || 1, scope, command: commandFor(fs_) });
     // 21 Nov (B4): the whole suite that already passed on exactly this code is not run again (a targeted run is cheap)
     const cache = fs_.length ? {} : { cacheKey: "tests", cacheCmd: commandFor(fs_), cacheEnv: {} };
     const limit = suiteTimeoutMs(ctx.project, !fs_.length);
@@ -387,7 +388,7 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     if (!fs_.length && cachedPass(commandKey(commandFor(fs_), wt, {}, "tests"))) return finish(await G.runCommand(res.cmd, wt, limit, {}, cache));
     const te = await suiteEnvironment(ctx.project, wt, ctx.task.id, testDbMode(ctx));
     if ("error" in te) return { code: 1, output: te.error, envError: te.error, scope };
-    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, limit, te.env, cache))), where: te.where }; } finally { te.cleanup(); }
+    try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, limit, te.env, cache))), where: te.where, envNames: Object.keys(te.env ?? {}).sort() }; } finally { te.cleanup(); }
   };
   const r = await once(files);
   // the runner found none of the named files (not its tests): that is not a failure of the code – run its whole suite
@@ -1148,9 +1149,11 @@ export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Prom
   const testCmd = p.data.testsUnavailable ? undefined : testCommandOf(ctx);
   const files = testCmd ? quickTestFiles(ctx, wt, testCmd) : [];
   let untested: string | undefined;
+  let lastTestCmd: string | undefined, lastTestOutput: string | undefined, lastTestEnvNames: string[] = [];
   if (testCmd && files.length) {
     ran.push(`the change's tests and guard tests (${files.length} file${files.length === 1 ? "" : "s"}): ${files.slice(0, 6).join(", ")}${files.length > 6 ? ", …" : ""}`);
     const t = await runTests(ctx, testCmd, wt, files, { noFallback: true });
+    lastTestCmd = t.command ?? testCmd; lastTestOutput = t.output; lastTestEnvNames = t.envNames ?? [];
     const env = t.envError ? `no test database: ${t.envError}` : t.timedOut ? timedOutText("The change's tests", t.output) : t.code !== 0 ? environmentFailure(t.output) : undefined;
     if (env) untested = env;
     else if (t.code !== 0) {
@@ -1166,18 +1169,60 @@ export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Prom
   const ok = !failures.some((f) => !f.person);
   const head = G.headSha(wt);
   const githubOnly = r.githubOnly ?? [];
+  // 3.5.1 (L31): the failure evidence goes into a file the lead hands to the helper that fixes it – the exact command,
+  // the NAMES of its environment (never values) and each failing section; ci_checks_result serves it again
+  const report = ok ? undefined : writeFailureReport(lead.id, p.project_id, { head, command: lastTestCmd ?? testCmd, envNames: lastTestEnvNames, failures, preexisting, outputs: lastTestOutput });
+  // 3.5.1 (L33): a failure the user accepted stays accepted across re-runs (the finish check compares ids and head)
+  if (stoppedMeanwhile(lead)) return { ok: false, text: `ci_checks for ${p.project_id} was stopped (the ticket was paused or cancelled) – nothing recorded.` };
+  const prevAccepted = p.data.leadCi?.accepted;
   mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), quick: true, minutes: Math.round((Date.now() - started) / 60_000), failures, failedJobs: [...new Set(failures.map((f) => f.job))],
-    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, githubOnly, preexisting, ...(untested ? { untested } : {}) } });
+    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, githubOnly, preexisting, ...(untested ? { untested } : {}), ...(report ? { report } : {}), ...(prevAccepted ? { accepted: prevAccepted } : {}) } });
   audit("service", "lead.ci_checks", p.id, { ok, quick: true, ran: ran.length, githubOnly: githubOnly.length, failingJobs: failures.length, failingTests: failures.reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), lead: lead.id });
   const text = [
     `## ${p.project_id}: ${ok ? "the quick checks PASS (lint / format / types, the change's tests and the guard tests)" : "the quick checks FAIL"} – the full CI runs on GitHub after the PR`,
-    ok ? "" : `${ciFailuresText(failures, 6000)}\n\nFix ALL of it in ONE round (group by root cause), commit, then call ci_checks again – it takes minutes.`,
+    ok ? "" : `${ciFailuresText(failures, 6000)}\n\nFix ALL of it in ONE round (group by root cause), commit, then call ci_checks again – it takes minutes.${report ? `\nFailure details (command, environment names, full failing output): ${report} – give this path to the helper that fixes it; it reproduces with run_tests({ failed: true }) first.` : ""}`,
     ran.length ? `Ran:\n${ran.map((x) => `- ${x}`).join("\n")}` : "",
     untested ? `Tests not run on this computer: ${untested}` : "",
     githubOnly.length ? `Runs on GitHub CI after the PR (not here): ${githubOnly.join(", ")}` : "",
     preexisting.length ? `Already failing on the base branch (not caused by this change):\n${preexisting.map((x) => `- ${x}`).join("\n")}` : "",
   ].filter(Boolean).join("\n");
   return { ok, text };
+}
+
+/**
+ * 3.5.1 (L31): the quick check's failure report for one repository – items/<lead>/ci/<repo>.md: the exact test command,
+ * the names of the variables it ran with (never values), the failing tests with their full sections and what also
+ * fails on the base branch. Returns its path (undefined when it can't be written).
+ */
+export function writeFailureReport(leadId: string, repo: string, o: { head: string; command?: string; envNames?: string[]; failures: CiFailure[]; preexisting?: string[]; outputs?: string }): string | undefined {
+  try {
+    if (!/^[A-Za-z0-9_.@-]{1,120}$/.test(leadId) || leadId.includes("..")) return undefined;
+    const dir = ensureDir(path.join(paths.home(), "items", leadId, "ci"));
+    const file = path.join(dir, `${repo.replace(/[^A-Za-z0-9_.-]/g, "_")}.md`);
+    const ids = failingIdsOf(o.failures);
+    const body = [
+      `# Quick check failures – ${repo} @ ${o.head.slice(0, 12)}`,
+      `Command: \`${o.command ?? "(CI job steps)"}\``,
+      o.envNames?.length ? `Environment variables set for it (names only): ${o.envNames.join(", ")}` : "",
+      ids.length ? `Failing test ids (run_tests({ failed: true }) re-runs exactly these):\n${ids.map((i) => `- ${i}`).join("\n")}` : "",
+      ...o.failures.map((f) => `## ${f.job}${f.command && f.command !== o.command ? ` – \`${f.command}\`` : ""}\n${f.tests.map((t) => `- ${t.id}${t.line ? `:${t.line}` : ""} – ${t.message ?? ""}`).join("\n")}\n\n${truncate(f.text ?? "", 8000)}`),
+      o.preexisting?.length ? `## Also failing on the base branch (not this change)\n${o.preexisting.map((x) => `- ${x}`).join("\n")}` : "",
+      o.outputs ? `## Full failing output\n\`\`\`\n${truncate(failingSection(o.outputs) || o.outputs, 30_000)}\n\`\`\`` : "",
+    ].filter(Boolean).join("\n\n");
+    fs.writeFileSync(file, body + "\n", "utf8");
+    return file;
+  } catch (e: any) { logger.warn("failure report not written", { repo, error: e.message }); return undefined; }
+}
+
+/** 3.5.1 (L34): the ticket was paused or cancelled while its check ran – the killed run says nothing about the code. */
+export function stoppedMeanwhile(lead: Task): boolean {
+  const s = getTask(lead.id)?.state;
+  return s === "PAUSED" || s === "CANCELLED";
+}
+
+/** 3.5.1: the failing test ids of a check (unique, sorted) – what run_tests({ failed: true }) and the finish check use. */
+export function failingIdsOf(failures: CiFailure[]): string[] {
+  return [...new Set(failures.filter((f) => !f.person).flatMap((f) => f.tests.map((t) => String(t.id ?? "").trim())).filter(Boolean))].sort();
 }
 
 /**

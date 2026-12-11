@@ -32,7 +32,10 @@ TESTS. Read it before you plan or write code. Never guess what CI runs; it is th
 ## 3. ci_checks before the PR, GitHub's CI after it
 - ci_checks runs the quick checks on committed code (minutes): the CI jobs' lint / format / type work, the team's
   checks, the change's tests and the guard tests. It lists EVERY failure: group them by root cause, fix each cause
-  once, commit, call ci_checks again.
+  once, commit, call ci_checks again. A failing check names its failure file: give that path to the helper that
+  fixes it; the helper first reproduces with run_tests({ failed: true }) (same tests, same test database).
+- A failure the user accepts after ask_user (e.g. it fails only on this computer): record it with accept_failures,
+  then finish – never ask twice, never re-run the same check hoping it changes.
 - The jobs under "Runs on GitHub CI after the PR" run only there. Write the code so they pass the first time (that is
   what section 1 is for); never fake one as passed here.
 - After the PR, a red GitHub job comes back as a fix turn with its log: the same rule – group by cause, fix once,

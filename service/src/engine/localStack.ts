@@ -417,27 +417,30 @@ async function dockerReady(): Promise<boolean> {
   return false;
 }
 
-const IMAGES: Record<string, { image: string; port: number; env: (pw: string) => string[]; url: (pw: string, port: number) => DbUrl }> = {
-  postgres: { image: "postgres:16-alpine", port: 5432, env: (pw) => ["-e", `POSTGRES_PASSWORD=${pw}`, "-e", "POSTGRES_DB=qa"], url: (pw, port) => ({ scheme: "postgresql", user: "postgres", password: pw, host: "127.0.0.1", port, db: "qa", query: "" }) },
-  mysql: { image: "mysql:8", port: 3306, env: (pw) => ["-e", `MYSQL_ROOT_PASSWORD=${pw}`, "-e", "MYSQL_DATABASE=qa"], url: (pw, port) => ({ scheme: "mysql", user: "root", password: pw, host: "127.0.0.1", port, db: "qa", query: "" }) },
-  mongo: { image: "mongo:7", port: 27017, env: () => [], url: (_pw, port) => ({ scheme: "mongodb", user: "", password: "", host: "127.0.0.1", port, db: "qa", query: "" }) },
+// 3.5.1 (L32): the database name is a parameter – the temporary database is named like the repository's CI database
+// (testDbName), never a fixed "qa" (a repo's "only wipe test databases" guard refused "qa", KAN-141)
+const IMAGES: Record<string, { image: string; port: number; env: (pw: string, db: string) => string[]; url: (pw: string, port: number, db: string) => DbUrl }> = {
+  postgres: { image: "postgres:16-alpine", port: 5432, env: (pw, db) => ["-e", `POSTGRES_PASSWORD=${pw}`, "-e", `POSTGRES_DB=${db}`], url: (pw, port, db) => ({ scheme: "postgresql", user: "postgres", password: pw, host: "127.0.0.1", port, db, query: "" }) },
+  mysql: { image: "mysql:8", port: 3306, env: (pw, db) => ["-e", `MYSQL_ROOT_PASSWORD=${pw}`, "-e", `MYSQL_DATABASE=${db}`], url: (pw, port, db) => ({ scheme: "mysql", user: "root", password: pw, host: "127.0.0.1", port, db, query: "" }) },
+  mongo: { image: "mongo:7", port: 27017, env: () => [], url: (_pw, port, db) => ({ scheme: "mongodb", user: "", password: "", host: "127.0.0.1", port, db, query: "" }) },
   redis: { image: "valkey/valkey:8-alpine", port: 6379, env: () => [], url: (_pw, port) => ({ scheme: "redis", user: "", password: "", host: "127.0.0.1", port, db: "0", query: "" }) },
 };
 
-/** A throw-away server container on a free port. */
-async function dockerServer(kind: keyof typeof IMAGES, tag: string, image?: string): Promise<{ url: DbUrl; cleanup: () => void } | undefined> {
+/** A throw-away server container on a free port. `db` is the database it creates (default: the container tag). */
+async function dockerServer(kind: keyof typeof IMAGES, tag: string, image?: string, db?: string): Promise<{ url: DbUrl; cleanup: () => void } | undefined> {
   if (!(await dockerReady())) return undefined;
   const spec = { ...IMAGES[kind], image: image ?? IMAGES[kind].image };
+  const dbName = db ?? tag;
   const port = await freePort();
   const name = `aiw-qa-${kind}-${tag}`.toLowerCase().replace(/[^a-z0-9_.-]/g, "-").slice(0, 60);
   const pw = Math.random().toString(36).slice(2, 14);
   const rm = () => { try { docker(["rm", "-f", name], 60_000); } catch { /* gone */ } };
   try {
     rm();
-    docker(["run", "-d", "--name", name, ...spec.env(pw), "-p", `127.0.0.1:${port}:${spec.port}`, spec.image], 10 * 60_000);
+    docker(["run", "-d", "--name", name, ...spec.env(pw, dbName), "-p", `127.0.0.1:${port}:${spec.port}`, spec.image], 10 * 60_000);
     for (let i = 0; i < 60 && !(await reachable("127.0.0.1", port)); i++) await new Promise((r) => setTimeout(r, 1000));
     await new Promise((r) => setTimeout(r, kind === "mysql" ? 15_000 : 3000));   // servers accept connections a moment after the port opens
-    return { url: spec.url(pw, port), cleanup: rm };
+    return { url: spec.url(pw, port, dbName), cleanup: rm };
   } catch (e: any) {
     logger.warn("docker server failed", { kind, error: e.message });
     rm();
@@ -555,7 +558,7 @@ export async function tempDatabase(project: ProjectConfig, tag: string): Promise
   const env = readDotEnv(project.local.path);
   const appUrl = firstOf(env, prof.database.urlVars);
   const appScheme = parseDbUrl(appUrl)?.scheme;
-  const name = `qa_${tag.replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 20)}_${Date.now().toString(36)}`;
+  const name = testDbName(project, tag);
   if (engine === "none") return { error: "the project's tests use no database" };
   if (engine === "sqlite") {
     const f = path.join(ensureDir(path.join(paths.worktrees(), ".qa")), `${name}.db`);
@@ -588,7 +591,7 @@ export async function tempDatabase(project: ProjectConfig, tag: string): Promise
   const image = ciDatabaseImage(project, engine) ?? (engine === "postgres" && /pgvector|\bvector extension/i.test(`${prof.notes} ${JSON.stringify(prof.database)}`) ? "pgvector/pgvector:pg16" : undefined);
   // 21 Nov (E2): a database container (image + data) needs room – stop with the folder named when the disk is nearly full
   if (process.env.AIW_NO_DOCKER !== "1") requireFreeDisk(paths.home(), "a temporary database in Docker");
-  const d = await dockerServer(engine as "postgres" | "mysql" | "mongo", name, image);
+  const d = await dockerServer(engine as "postgres" | "mysql" | "mongo", name, image, name);
   if (d) {
     const sync = dbUrl(d.url);
     const asyncScheme = appScheme ?? d.url.scheme;
@@ -1215,6 +1218,51 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
  * The database image the repository's CI uses for this engine (its workflows' service containers): an image whose name
  * names the engine or a known variant of it (pgvector, postgis, timescale…), the most used one. Undefined when none.
  */
+/** The database name in a connection URL ("postgresql://u:p@h:5432/app_test?x=1" → "app_test"). */
+function dbNameOfUrl(url?: string): string | undefined {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*\/([^/?#]+)/i.exec(String(url ?? "").trim());
+  const n = m?.[1] ? decodeURIComponent(m[1]) : undefined;
+  return n && !/\$\{|\$\(/.test(n) ? n : undefined;
+}
+
+/**
+ * 3.5.1 (L32): the name the repository's own CI gives its test database – the service's POSTGRES_DB / MYSQL_DATABASE /
+ * MONGO_INITDB_DATABASE, else the database in a test job's DATABASE_URL / TEST_DATABASE_URL (job or step env). Repos
+ * guard their clean-up with that name ("only wipe a database whose name has a test segment"), so the local one
+ * must look the same.
+ */
+export function ciTestDbName(project: ProjectConfig): string | undefined {
+  try {
+    const all = detectCiPipeline(project.local.path)?.jobs ?? [];
+    // the test jobs' database first (an eval / regression job may use its own)
+    const tests = all.filter((j) => j.kinds?.includes("test"));
+    const jobs = tests.length ? tests : all;
+    const count = new Map<string, number>();
+    const add = (n?: string) => { if (n && /^[A-Za-z0-9_.-]{1,60}$/.test(n)) count.set(n, (count.get(n) ?? 0) + 1); };
+    for (const j of jobs) for (const sv of j.serviceSpecs ?? []) add(sv.env?.POSTGRES_DB ?? sv.env?.MYSQL_DATABASE ?? sv.env?.MONGO_INITDB_DATABASE);
+    if (!count.size) {
+      for (const j of jobs) {
+        const envs = [j.env ?? {}, ...(j.stepEnvs ?? [])];
+        for (const e of envs) for (const [k, v] of Object.entries(e)) if (/(^|_)DATABASE_URL$|^DB_URL$/i.test(k)) add(dbNameOfUrl(v));
+      }
+    }
+    return [...count].sort((a, b) => b[1] - a[1])[0]?.[0];
+  } catch { return undefined; }
+}
+
+/**
+ * 3.5.1 (L32): a temporary test database's name – `aiw_<tag>_<CI's name>` (else `aiw_<tag>_<repo>_test`): unique per
+ * ticket, ending in exactly the name the repository's CI uses, so its own safety rules treat it as a test database.
+ */
+export function testDbName(project: ProjectConfig, tag: string): string {
+  const slug = (x: string) => x.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  const ci = ciTestDbName(project);
+  const tail = ci ? ci.toLowerCase().replace(/[^a-z0-9_]+/g, "_") : `${slug(project.id).slice(0, 24) || "app"}_test`;
+  const t = `${slug(tag).replace(/_/g, "").slice(0, 14)}${Date.now().toString(36).slice(-5)}`;
+  // Postgres names are at most 63 bytes, MySQL 64 – the CI name is kept whole, the tag is shortened first
+  return `aiw_${t}_${tail}`.slice(-63).replace(/^_+/, "");
+}
+
 export function ciDatabaseImage(project: ProjectConfig, engine: string): string | undefined {
   const re = engine === "postgres" ? /postgres|pgvector|postgis|timescale/i : engine === "mysql" ? /mysql|mariadb/i : engine === "mongo" ? /mongo/i : undefined;
   if (!re) return undefined;

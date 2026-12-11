@@ -3,7 +3,8 @@ import { recordActivity } from "../../live/activity.js";
 import { readDoc, updateSection, sectionName, SECTIONS } from "../../knowledge/designDoc.js";
 import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
-import { getTask, mergeData } from "../../engine/tasks.js";
+import { getTask, mergeData, type Task } from "../../engine/tasks.js";
+import { truncate } from "../../core/util.js";
 import { loadSettings, judgmentOn, getProject, type Settings } from "../../core/config.js";
 
 /**
@@ -39,6 +40,8 @@ export interface LeadToolsOpts {
   ciRunning?: () => string[];
   /** 3.4.0: the finish gate – a refusal text, or the gaps to record with the finish */
   ciProof?: () => { refuse?: string; gaps: string[] };
+  /** 3.5.1 (L33): record that the USER accepted a repository's remaining check failures (refused without their answer). */
+  acceptFailures?: (repo: string, tests: string[], reason: string) => string;
   /** 3.1: the readers request_info uses (tests inject them; default: the real link reader and lookups). */
   infoDeps?: import("../../knowledge/infoRequest.js").InfoDeps;
 }
@@ -46,7 +49,7 @@ export interface LeadToolsOpts {
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "request_info", "flag_situation"] as const;
+const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
@@ -82,23 +85,63 @@ const teamsSent = new Map<string, number>();
 export function leadTeamsSent(taskId: string): number { return teamsSent.get(taskId) ?? 0; }
 
 /**
- * A Teams message for a ticket whose session is working right now: kept in data.leadInbox and handed to the session in
- * the reply of its next lead tool call (see withInbox).
+ * A Teams message for a ticket whose session is working right now: kept in data.leadInbox.
+ * 3.5.1 (L30): it goes to the LEAD only – pushed straight into its open session (streaming input, setLeadPusher), else
+ * in the reply of the lead's next own tool call (never a helper's read tools: withInbox). It stays until the lead
+ * answers (send_teams / queue_change); unanswered after LEAD_ACK_MS, Teams is told once.
  */
+export interface InboxItem { text: string; at: string; deliveredAt?: string; alerted?: boolean }
+export const LEAD_ACK_MS = 10 * 60_000;
+let leadPusher: ((taskId: string, text: string) => boolean) | undefined;
+/** The running sessions register how to push a message into an open session (claudeLead). */
+export function setLeadPusher(f: typeof leadPusher): void { leadPusher = f; }
+const inboxOf = (t?: Task): InboxItem[] => (Array.isArray(t?.data.leadInbox) ? t!.data.leadInbox : []);
+export const inboxText = (m: InboxItem) => `\n\nNew message from the user – answer it with send_teams (that confirms you got it); record a change with queue_change: ${m.text}`;
+
 export function queueLeadMessage(taskId: string, text: string): void {
   const t = getTask(taskId);
   if (!t) throw new Error(`no task ${taskId}`);
-  const inbox = Array.isArray(t.data.leadInbox) ? t.data.leadInbox : [];
-  mergeData(t.id, { leadInbox: [...inbox, { text: String(text ?? ""), at: new Date().toISOString() }] });
+  const item: InboxItem = { text: String(text ?? ""), at: new Date().toISOString() };
+  try { if (leadPusher?.(t.id, inboxText(item).trim())) item.deliveredAt = new Date().toISOString(); } catch { /* the next tool reply carries it */ }
+  mergeData(t.id, { leadInbox: [...inboxOf(t), item] });
+  const timer = setTimeout(() => { void alertUnanswered(t.id); }, LEAD_ACK_MS + 5_000);
+  (timer as any).unref?.();
 }
 
-/** Take (and clear) the messages waiting for the session. */
-export function takeLeadInbox(taskId: string): { text: string; at: string }[] {
+/** Take the messages not yet handed to the session (they stay, marked delivered, until the lead answers). */
+export function takeLeadInbox(taskId: string): InboxItem[] {
   const t = getTask(taskId);
-  const inbox: { text: string; at: string }[] = Array.isArray(t?.data.leadInbox) ? t!.data.leadInbox : [];
-  if (!t || !inbox.length) return [];
-  mergeData(t.id, { leadInbox: [] });
-  return inbox;
+  const inbox = inboxOf(t);
+  const fresh = inbox.filter((m) => !m.deliveredAt);
+  if (!t || !fresh.length) return [];
+  const now = new Date().toISOString();
+  mergeData(t.id, { leadInbox: inbox.map((m) => (m.deliveredAt ? m : { ...m, deliveredAt: now })) });
+  return fresh;
+}
+
+/** The lead answered (send_teams / queue_change): the delivered messages are done. */
+export function ackLeadInbox(taskId: string): void {
+  const t = getTask(taskId);
+  const inbox = inboxOf(t);
+  if (t && inbox.some((m) => m.deliveredAt)) mergeData(t.id, { leadInbox: inbox.filter((m) => !m.deliveredAt) });
+}
+
+/** 3.5.1 (L30): a message the lead has not answered after LEAD_ACK_MS – the user hears it once, with what happens next. */
+export async function alertUnanswered(taskId: string, now = Date.now()): Promise<number> {
+  const t = getTask(taskId);
+  const inbox = inboxOf(t);
+  const late = inbox.filter((m) => !m.alerted && now - Date.parse(m.at) >= LEAD_ACK_MS);
+  if (!t || !late.length) return 0;
+  mergeData(t.id, { leadInbox: inbox.map((m) => (late.includes(m) ? { ...m, alerted: true } : m)) });
+  try {
+    const { notify } = await import("../../notify/router.js");
+    const ref = t.source_ref ?? t.id;
+    const what = late.map((m) => `"${truncate(m.text, 120)}"`).join(", ");
+    await notify({ kind: "info", taskId: t.id, taskRef: ref, title: `⏳ ${ref} – your message isn't confirmed yet`,
+      body: `${ref}'s session has not confirmed your message yet (${what}). ${late.some((m) => m.deliveredAt) ? "It was handed to the session; it answers at its next step." : "The session hasn't picked it up yet – it gets it at its next step."} Nothing is lost: the message stays until the session answers.`,
+      dedupeKey: `lead-inbox-late:${t.id}:${late[0].at}` });
+  } catch { /* the inbox keeps the message */ }
+  return late.length;
 }
 
 /** The lead's Teams text as written: trimmed, runs of blank lines collapsed – never cut (the channel splits long text). */
@@ -434,6 +477,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         // urgent: a direct reply is sent at once – never held for quiet hours or merged with routine updates
         await notify({ kind: "info", taskId: t?.id ?? taskId, taskRef: ref, title: `💬 ${ref}`, body: tidyForTeams(text), urgent: true, dedupeKey: `lead-chat:${Date.now()}:${n}` });
         teamsSent.set(taskId, n);
+        ackLeadInbox(taskId);
         return reply("sent");
       } catch (e) {
         return reply(`Not sent: ${errMsg(e)}`);
@@ -444,6 +488,13 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       if (!o.ciChecks) return reply("ci_checks is not available in this session.");
       try { return reply(await o.ciChecks(typeof args?.repo === "string" && args.repo.trim() ? args.repo.trim() : undefined, { failedOnly: args?.failed_only === true, background: args?.background === true })); }
       catch (e) { return reply(`ci_checks could not run: ${errMsg(e)}`); }
+    },
+
+    /** 3.5.1 (L33): the user accepted these failures (after ask_user) – the finish check then lets them through. */
+    async accept_failures(args: any) {
+      if (!o.acceptFailures) return reply("accept_failures is not available in this session.");
+      const tests = Array.isArray(args?.tests) ? args.tests.map((x: any) => String(x).trim()).filter(Boolean) : [];
+      return reply(o.acceptFailures(String(args?.repo ?? "").trim(), tests, String(args?.reason ?? "").trim()));
     },
 
     /** 3.3.3: the result of a background ci_checks, when it did not arrive as a message. */
@@ -477,21 +528,25 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const t = getTask(taskId);
       if (!t) return reply(`Not queued: the task ${taskId} was not found.`);
       mergeData(t.id, { feedback: [...(Array.isArray(t.data.feedback) ? t.data.feedback : []), text] });
+      ackLeadInbox(t.id);
       return reply("queued – applied in your next work turn");
     },
   };
   // every reply carries the messages the user sent while this session was working (queueLeadMessage)
   const out: Record<string, (args: any) => Promise<Reply>> = {};
-  for (const [name, h] of Object.entries(raw)) out[name] = async (args: any) => withInbox(taskId, await h(args));
+  for (const [name, h] of Object.entries(raw)) out[name] = HELPER_SHARED_TOOLS.has(name) ? h : async (args: any) => withInbox(taskId, await h(args));
   return out;
 }
 
 /** Append the waiting user messages (data.leadInbox) to a tool reply and clear them. */
+/** 3.5.1 (L30): the lead tools helpers are given too (HELPER_READ_TOOLS) – their replies never carry the user's messages. */
+export const HELPER_SHARED_TOOLS = new Set(["design_doc_outline", "design_doc_section", "ci_checks_result"]);
+
 function withInbox(taskId: string, r: Reply): Reply {
-  let inbox: { text: string }[] = [];
+  let inbox: InboxItem[] = [];
   try { inbox = takeLeadInbox(taskId); } catch { /* the inbox is best effort */ }
   if (!inbox.length) return r;
-  const extra = inbox.map((m) => `\n\nNew message from the user (answer it with send_teams, record changes with queue_change): ${m.text}`).join("");
+  const extra = inbox.map((m) => inboxText(m)).join("");
   return { content: [...r.content.slice(0, -1), { type: "text", text: `${r.content[r.content.length - 1]?.text ?? ""}${extra}` }] };
 }
 
@@ -551,7 +606,11 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { repo: z.string().optional().describe("Repository name (default: every repository of the ticket)"),
           failed_only: z.boolean().optional().describe("Only the tests that failed in the last ci_checks, each with its job's own command – after the fix round, before the full run"),
           background: z.boolean().optional().describe("Start it and continue with other work; the result arrives as a message") }, h.ci_checks),
-      ...(o.ciChecksResult ? [tool("ci_checks_result", "The result of a background ci_checks, if it has not arrived as a message yet.", {}, h.ci_checks_result)] : []),
+      ...(o.ciChecksResult ? [tool("ci_checks_result", "The result of a background ci_checks, if it has not arrived as a message yet; else the last stored result per repository with its failure report.", {}, h.ci_checks_result)] : []),
+      ...(o.acceptFailures ? [tool("accept_failures", "ONLY after the user answered (ask_user) that a repository's remaining check failures may be accepted (e.g. they fail only on this computer): records it, so finish lets exactly these failing tests through and the PR lists them. Refused without a newer user answer; a new failing test is never covered.",
+        { repo: z.string().describe("Repository name"),
+          tests: z.array(z.string()).describe("The failing test ids the user accepted (as ci_checks listed them)"),
+          reason: z.string().describe("Why, in the user's terms (e.g. 'fails only with this computer's test database; GitHub CI uses its own')") }, h.accept_failures)] : []),
     ],
   });
 }

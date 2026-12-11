@@ -34,6 +34,98 @@ export interface LinkTurn { reply?: string; resolvedLinks?: string }
 let linkDeps: ResolveDeps = {};
 export function setLinkDeps(d: ResolveDeps | undefined): void { linkDeps = d ?? {}; }
 
+// ------------------------------------------------------------------ 3.5.1 (L27/L29): links first, whatever answers
+
+/** Links that carry a ticket's design or requirements – attached to the ticket from ANY message that names it. */
+const ATTACH_KINDS = new Set(["figma", "notion", "confluence"]);
+
+export interface MessageLinkFacts {
+  /** What was attached, per ticket – the facts a reply may claim (and nothing more). */
+  attached: { key: string; frames: string[]; docs: number; unread: string[] }[];
+  /** Tickets named with links but without an item yet (the reply's own "start" creates it) – attachPendingLinks. */
+  pending: { key: string; links: ResolvedLink[]; noDesign: boolean; label?: string }[];
+}
+
+/**
+ * 3.5.1 (L27/L29): before anything answers a Teams message (the Operator included), the design and document links it
+ * gives for a ticket are read and attached to that ticket – frames into data.framePointers and the design document, the
+ * pages as inputs. Data only, no reply. A ticket named with links: those; links alone while one ticket is quoted or in
+ * focus: that one. A ticket that is being built right now also gets one message in its session (notifyLeadOfLinks).
+ */
+export async function attachMessageLinks(text: string, who: string, opts: { focusKey?: string } = {}, deps: ResolveDeps = linkDeps): Promise<MessageLinkFacts | undefined> {
+  if (!urlsIn(text).length) return undefined;
+  const plan = parseLinkMessage(text);
+  let tickets = plan.tickets.map((t) => ({ ...t, links: t.links.filter((l) => ATTACH_KINDS.has(l.kind)) })).filter((t) => t.links.length || t.noDesign);
+  const looseDesign = plan.loose.filter((l) => ATTACH_KINDS.has(l.kind));
+  if (!tickets.length && looseDesign.length && opts.focusKey) tickets = [{ key: opts.focusKey, links: looseDesign, noDesign: false }];
+  if (!tickets.length) return undefined;
+  const read = await resolveLinks(tickets.flatMap((t) => t.links), deps);
+  const facts: MessageLinkFacts = { attached: [], pending: [] };
+  for (const t of tickets) {
+    const links = t.links.map((l) => read.get(l.url)!).filter(Boolean);
+    const item = itemForKey(t.key);
+    if (!item || ACTIVE_DONE.includes(item.state)) { facts.pending.push({ key: t.key, links, noDesign: t.noDesign, label: t.label }); continue; }
+    facts.attached.push(attachNow(item, t.key, links, { noDesign: t.noDesign, who, label: t.label }));
+  }
+  return facts;
+}
+
+/** 3.5.1: the facts as data lines for the Operator's prompt – what was attached, what waits for the item, what couldn't be read. */
+export function linkFactsText(f: MessageLinkFacts): string {
+  return [
+    ...f.attached.map((a) => `- ${a.key}: ATTACHED by the plugin – ${a.frames.length ? `Figma frame(s) ${a.frames.join(", ")}` : "no Figma frame"}${a.docs ? `, ${a.docs} document(s)` : ""}${a.unread.length ? `; NOT read: ${a.unread.join("; ")}` : ""}`),
+    ...f.pending.map((p) => `- ${p.key}: its links are attached as soon as the ticket exists (after a start) – say "I'll attach it when it starts", not that it is attached`),
+  ].join("\n");
+}
+
+/** 3.5.1: after the reply created the ticket's item (e.g. "start KEY <link>"), its links are attached too. */
+export function attachPendingLinks(facts: MessageLinkFacts | undefined, who: string): MessageLinkFacts["attached"] {
+  const out: MessageLinkFacts["attached"] = [];
+  for (const p of facts?.pending ?? []) {
+    const item = itemForKey(p.key);
+    if (item && !ACTIVE_DONE.includes(item.state)) out.push(attachNow(item, p.key, p.links, { noDesign: p.noDesign, who, label: p.label }));
+  }
+  return out;
+}
+
+function attachNow(item: Task, key: string, links: ResolvedLink[], o: { noDesign?: boolean; who: string; label?: string }): MessageLinkFacts["attached"][number] {
+  const a = attachLinks(item.id, links, o);
+  const frames = a.frames.map((f) => `${f.name} (node ${f.nodeId})`);
+  if (a.frames.length || a.added) notifyLeadOfLinks(item.id, links);
+  return { key, frames, docs: links.filter((l) => l.kind !== "figma" && l.ok).length, unread: links.filter((l) => !l.ok).map((l) => `${l.url} – ${l.error ?? "not read"}`) };
+}
+
+/**
+ * 3.5.1 (L29): a ticket whose Claude session is building right now hears about new design / document links at once (its
+ * inbox, delivered to the lead only) – it reads the frame with its Figma tool and applies it; the design check before
+ * the PR compares the screens with it anyway.
+ */
+export function notifyLeadOfLinks(itemId: string, links: ResolvedLink[]): void {
+  void (async () => {
+    try {
+      const t = getTask(itemId);
+      const lead = t?.data?.leadId ? getTask(t.data.leadId) : t;
+      if (!lead?.data?.lead?.sessionId) return;
+      const { leadBusy } = await import("../engine/steps/claudeLead.js");
+      if (!leadBusy(lead.id)) return;                              // not running now: the next turn starts from the design document
+      const told: string[] = Array.isArray(lead.data.linksTold) ? lead.data.linksTold : [];
+      const fresh = links.filter((l) => !told.includes(l.url));
+      if (!fresh.length) return;
+      mergeData(lead.id, { linksTold: [...told, ...fresh.map((l) => l.url)].slice(-50) });
+      const frames = fresh.filter((l) => l.frame).map((l) => `${l.frame!.name} (file ${l.frame!.fileKey}, node ${l.frame!.nodeId}) ${l.url}`);
+      const docs = fresh.filter((l) => !l.frame).map((l) => `${l.title ?? l.kind}: ${l.url}`);
+      const text = [
+        frames.length ? `Design attached to this ticket by the user – build the UI to match it: ${frames.join("; ")}. Read it with the figma lookup tool for exact values, apply it to the screens you build or built, and confirm with send_teams.` : "",
+        docs.length ? `New document link(s) for this ticket: ${docs.join("; ")} – read them if they change the work.` : "",
+      ].filter(Boolean).join(" ");
+      if (!text) return;
+      const { queueLeadMessage } = await import("../agents/tools/leadTools.js");
+      queueLeadMessage(lead.id, text);
+      audit("service", "lead.links_queued", lead.id, { frames: frames.length, docs: docs.length });
+    } catch { /* best effort – the design check before the PR still reads the frames */ }
+  })();
+}
+
 /** Turn a message with links into a reply (tickets found) or link summaries for the Conductor (no ticket). */
 export async function linkTurn(text: string, who: string, deps: ResolveDeps = linkDeps): Promise<LinkTurn | undefined> {
   const urls = urlsIn(text);
@@ -97,6 +189,7 @@ export async function startFromLinks(tickets: TicketLinks[], loose: LinkRef[], t
   // attach each ticket's links and design
   for (const r of rows.filter((x) => x.task && !x.line)) {
     const a = attachLinks(r.task!.id, r.links, { noDesign: r.t.noDesign, who, label: r.t.label });
+    if (a.frames.length || a.added) notifyLeadOfLinks(r.task!.id, r.links);
     const label = r.t.label ? ` (${r.t.label})` : "";
     const title = truncate(r.jira?.title ?? r.task!.title ?? "", 60);
     const figma = r.links.filter((l) => l.kind === "figma");
