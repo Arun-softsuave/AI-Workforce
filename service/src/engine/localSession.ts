@@ -99,6 +99,7 @@ export function rolesOf(me: any): string[] {
 }
 
 export const SESSION_WRITER_SYSTEM = [
+  "3.5.2 – roles in layers: many apps store more than one layer (an account type plus finer roles or permissions in other tables, e.g. staff roles, seat roles, feature grants). The session for a role must hold EVERY layer the pages of that role check, so its screens show their content and not an access-denied or not-found page – e.g. an admin session also gets every staff role / permission an admin can hold. If the code has an 'all roles' helper or a data migration that grants them, mirror it.",
   "You write ONE small script that a test tool runs against a LOCAL copy of this backend with an empty TEMPORARY database, to get signed-in sessions for screenshots – without the sign-in screen, the cloud identity service or MFA.",
   "Read the backend's own code first: how users, organizations / teams and their roles are stored, how a successful login issues its session (the function that makes the access / refresh token or session cookie), and how the repository's own tests create signed-in users (fixtures, factories, conftest). Reuse those functions – do not re-implement token signing or password hashing.",
   "The script reads AIW_ROLE (one of the role names you list), AIW_EMAIL and AIW_GROUP from the environment. It creates (or finds, if it exists) the user with that email, approved and active, in the organization / team named AIW_GROUP with that role (creating the organization and an owner if the role needs one), using the database the backend's own settings point at (the environment already holds them). Then it issues a session for that user exactly as a successful login does.",
@@ -117,14 +118,19 @@ const WRITER_SCHEMA = {
  * verified. Roles the script doesn't know fall back to its first role. Undefined values mean "no local session" (the
  * caller uses the real sign-in or says why).
  */
-export async function localSessions(backend: ProjectConfig, stack: Stack, api: string, wanted: string[], python?: string): Promise<{ sessions: LocalSession[]; roles: string[] } | { error: string }> {
+export async function localSessions(backend: ProjectConfig, stack: Stack, api: string, wanted: string[], python?: string,
+  opts: { rolesChanged?: string[] } = {}): Promise<{ sessions: LocalSession[]; roles: string[] } | { error: string }> {
   if (!isPluginStack(stack)) return { error: "no temporary database of the plugin's own (a local session is never made on the .env or a shared database)" };
-  let s = readSessionScript(backend.id);
+  // 3.5.2 (L37): the commit under test changes how roles are stored – the saved script predates that (its admin had no
+  // staff role, so every admin page said "no staff role yet"): a script for THIS commit is written and used once, and
+  // the saved one is kept for the other branches
+  const forThisCommit = !!opts.rolesChanged?.length;
+  let s = forThisCommit ? undefined : readSessionScript(backend.id);
   let lastError = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     let fresh = false;
     if (!s) {
-      const w = await writeSessionScript(backend, stack, lastError);
+      const w = await writeSessionScript(backend, stack, lastError, forThisCommit ? `The commit under test changes how roles are stored (${opts.rolesChanged!.slice(0, 8).join(", ")}): read those files and make each role's session hold the new layers too.` : "");
       if ("error" in w) return w;
       s = w; fresh = true;
     }
@@ -141,17 +147,27 @@ export async function localSessions(backend: ProjectConfig, stack: Stack, api: s
     }
     if (!failed) {
       // saved only once it worked and its sessions were verified – then reused with no AI
-      if (fresh) saveSessionScript(backend.id, s);
+      if (fresh && !forThisCommit) saveSessionScript(backend.id, s);
       audit("service", "screenshots.local_session", undefined, { backend: backend.id, roles });
       return { sessions: out, roles: s.roles };
     }
     // a saved script that stopped working (the app changed): written again once, with the error
     logger.warn("local session failed", { backend: backend.id, error: failed });
     lastError = failed;
-    forgetSessionScript(backend.id);
+    if (!forThisCommit) forgetSessionScript(backend.id);
     s = undefined;
   }
   return { error: lastError || "no local session could be made" };
+}
+
+/**
+ * 3.5.2 (L37): the changed files of the commit under test that define how roles / permissions are stored (models,
+ * migrations, authorization modules) – a session script written before them does not know their layers.
+ */
+export function roleStorageFiles(files: string[]): string[] {
+  return files.filter((f) => !/(^|\/)(tests?|__tests__|e2e|spec)\/|[._-](test|spec)\.[a-z]+$|(^|\/)test_[^/]+$/i.test(f)
+    && /(role|permission|rbac|grant)/i.test(f.split("/").pop() ?? "")
+    && /(^|\/)(models?|entities|migrations?|alembic|versions|authz|auth|permissions?|schema|db)\//i.test(f));
 }
 
 /** The wanted roles the script knows (by name, case-insensitive; "owner" ≈ "org owner"…), else its first role. */
@@ -167,7 +183,7 @@ export function pickRoles(wanted: string[], known: string[]): string[] {
   return out.length ? out : known.slice(0, 1);
 }
 
-async function writeSessionScript(backend: ProjectConfig, stack: Stack, lastError: string): Promise<SessionScript | { error: string }> {
+async function writeSessionScript(backend: ProjectConfig, stack: Stack, lastError: string, note = ""): Promise<SessionScript | { error: string }> {
   const { getRunner } = await import("../agents/runner.js");
   const rel = ".aiw-session/make_session.(py|mjs)";
   ensureDir(path.join(stack.dir!, ".aiw-session"));
@@ -177,6 +193,7 @@ async function writeSessionScript(backend: ProjectConfig, stack: Stack, lastErro
     prompt: [
       `Backend repository: ${backend.id} (this folder is its code at the commit under test).`,
       `Write the script to ${rel} – make_session.py for a Python backend, make_session.mjs for a Node backend.`,
+      note,
       lastError ? `The previous script failed: ${lastError}\nFix the cause.` : "",
     ].filter(Boolean).join("\n\n"),
   } as any);

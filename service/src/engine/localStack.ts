@@ -1095,6 +1095,15 @@ export interface LiveOpts {
   roles?: string[];
 }
 
+/** 3.5.2 (L37): role-storage files the commit under test changes against the backend's base branch (none on error). */
+function roleChangesOf(backend: ProjectConfig, dir: string | undefined, pick: (files: string[]) => string[]): string[] {
+  if (!dir) return [];
+  try {
+    const base = G.resolveBase(backend.local.path, backend.github?.baseBranch ?? "main").sha;
+    return pick(G.changedFiles(dir, base));
+  } catch { return []; }
+}
+
 export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | undefined, tag: string, partSha?: string, ask = true, opts: LiveOpts = {}): Promise<Live | LiveFailure> {
   const backend = backendOf(frontend);
   const local = !!opts.localFirst && !opts.cloudNeeded;
@@ -1128,8 +1137,9 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   if (local) {
     const L = await import("./localSession.js");
     if (stack.tempDb) {
-      const got = await L.localSessions(backend, stack, api, opts.roles?.length ? opts.roles : [], lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path));
-      if (!("error" in got)) return localLive(frontend, backend, stack, api, sha, got.sessions, () => L.localSessions(backend, stack, api, got.sessions.map((s) => s.role), lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path)));
+      const rolesChanged = roleChangesOf(backend, stack.dir, L.roleStorageFiles);
+      const got = await L.localSessions(backend, stack, api, opts.roles?.length ? opts.roles : [], lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path), { rolesChanged });
+      if (!("error" in got)) return localLive(frontend, backend, stack, api, sha, got.sessions, () => L.localSessions(backend, stack, api, got.sessions.map((s) => s.role), lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path), { rolesChanged }));
       logger.warn("local session unavailable – trying the real sign-in", { project: frontend.id, error: got.error });
       const blocked = await credentialsReady(frontend, backend, ticketKey, false);
       if (blocked) { await stack.stop(); return { reason: `no local session (${got.error}); the real sign-in needs the cloud sign-in, which is not available (${blocked.reason})`, cause: "unknown" }; }
@@ -1152,6 +1162,20 @@ export async function liveStackFor(frontend: ProjectConfig, ticketKey: string | 
   if (stack.ownDb && !account) { session = { reason: "a temporary database and no kept account to try", cause: "account" }; signInPath = "no kept account"; }
   else { session = await signInByCause(() => getSession(frontend, backend, api, account, { fresh: true }), stack.log); signInPath = stack.ownDb ? "the kept account on a temporary database" : "the kept account"; }
   const failed = "reason" in session ? session as LiveFailure : undefined;
+  // 3.5.2 (L37): on the plugin's own temporary database a sign-up account only ever gets the public role (a buyer) –
+  // pages for any other role (an admin console) then show their access-denied / not-found page. Before signing anyone
+  // up, the backend's own code makes a session for each role, as when the change is not about signing in.
+  if (failed && !local && stack.tempDb) {
+    const L = await import("./localSession.js");
+    const py = lockedPython(stack.dir) ?? findPython(stack.dir ?? backend.local.path);
+    const rolesChanged = roleChangesOf(backend, stack.dir, L.roleStorageFiles);
+    const got = await L.localSessions(backend, stack, api, opts.roles?.length ? opts.roles : [], py, { rolesChanged });
+    if (!("error" in got)) {
+      logger.info("live sign-in", { project: frontend.id, path: "local sessions (the kept account failed on a temporary database)", rolesChanged: rolesChanged.length });
+      return localLive(frontend, backend, stack, api, sha, got.sessions, () => L.localSessions(backend, stack, api, got.sessions.map((x) => x.role), py, { rolesChanged }));
+    }
+    logger.warn("local session unavailable – trying a new account", { project: frontend.id, error: got.error });
+  }
   // no account yet, or the account itself was refused: the plugin makes its own test account through the app's real
   // sign-up (kept for the .env database, a throwaway for a temporary one). Throttling, bad keys, a sign-in service that
   // is down or a reused code would refuse a new account just the same – no sign-up then.

@@ -420,3 +420,40 @@ Each bug lists:
 - **Impact:** low. It's easy to stop all work by accident.
 - **Fix:** `--help` / `-h` on any command prints its help line and does nothing else. Guard test.
 - **Status:** fixed in 3.5.1 – `aiw <command> --help` only prints that command's help.
+
+## L36. Screenshots need the AWS sign-in even when only the login uses it
+- **Seen (11–14 Dec, KAN-141):** the PR screenshots paused for an expired `nue-dev` AWS SSO sign-in. The backend needs AWS keys only to sign in (Cognito `admin_initiate_auth`, `app/infra/auth/cognito.py:160`); after that it issues its own tokens (`app/core/security/tokens.py:68`).
+- **Cause:** `screenshotNeeds` marks the sign-in as needed when any sign-in file changes in any repository (here `mfa_reset_service.py`), so the real sign-in path with cloud keys is used instead of local sessions.
+- **Impact:** medium. A pause every time the SSO sign-in has expired (it lasts hours).
+- **Fix (proposed):** the real sign-in only when the frontend's sign-in screens changed; otherwise local sessions from the backend's own code.
+- **Status:** open (L37's fallback makes the run work once the keys are there).
+
+## L37. Admin-page screenshots taken as a buyer
+- **Seen (14 Dec, KAN-141):** all 3 pages (`/admin/staff-roles`, the access banner, `/admin/review-workbench`) showed "Not found – it may have been deleted"; 0 screenshots.
+- **Cause (confirmed):** on the plugin's temporary database the kept demo login failed (401), so the plugin signed up a throwaway account through the public sign-up – always a buyer. The frontend middleware deliberately answers 404 to a non-admin on `/admin` (`src/middleware.ts:240-257`). The KAN-141 code was right (both endpoints registered). The saved session script also predated the new staff-role table (its admin had no staff role).
+- **Fix:** before any sign-up on a temporary database, the backend's own sessions are made for every role (`localSessions`); when the commit changes how roles are stored, a session script for that commit is written and used once (the saved one is kept); the writer is told a role's session holds every layer its pages check. Guard tests (`release352.test.ts`).
+- **Status:** fixed in 3.5.2.
+
+## L38. A screenshot run "passes" with no pictures, and its folder is deleted
+- **Seen (14 Dec):** `capture.spec.ts` logged MISSING for all 3 pictures and still passed; the copy with its results was deleted before anyone could look.
+- **Fix (proposed):** a missing picture fails the test; keep the failing run's page text and network 404s in the run report.
+- **Status:** open.
+
+## L39. Auto-resume missed the AWS sign-in
+- **Seen (14 Dec):** after `aws sso login --profile nue-dev` succeeded, KAN-141 was still paused 8 minutes later; it was resumed by hand.
+- **Status:** open – to investigate (`engine/autoResume.ts:75`).
+
+## L40. "Design changed" on the first attach of a frame
+- **Seen (11 Dec):** attaching the Figma frame for the first time sent "FR-242 design changed – could not compare it with the earlier copy".
+- **Fix (proposed):** no "changed" message when there was no earlier copy.
+- **Status:** open.
+
+## L41. A conditional answer stops counting after a new check
+- **Seen (11 Dec):** the user said "if it's not ours, accept it"; the lead re-ran ci_checks, and `accept_failures` then refused because the answer was older than the check, so the user was asked again.
+- **Fix (proposed):** an answer that names the condition counts for the failing ids it covers, whatever check came after.
+- **Status:** open.
+
+## L42. The checker and run_tests still disagree on one test
+- **Seen (11 Dec):** `test_hard_fail_list_isolation.py::…lists_and_searches_nothing_of_ours` errors at setup in the quick check (even alone) and passes in `run_tests` in the same order; the check's log cut off the exception.
+- **Fix (proposed):** keep the full setup error in the failure file; compare both commands' env names and working folder.
+- **Status:** open.
