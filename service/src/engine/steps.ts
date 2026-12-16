@@ -3874,6 +3874,8 @@ export const STEPS: Record<string, StepFn> = {
       markInboxRead(part.id);
     }
     const ref = ctx.task.source_ref ?? ctx.task.id;
+    // 3.6.0-A (gap 18): jira.moveOnPr
+    void import("./contextUpdates.js").then((CU) => CU.moveJiraFor(getTask(ctx.task.id) ?? ctx.task, "moveOnPr")).catch(() => {});
     await announcePr(ctx, { kind: "pr_created", taskId: ctx.task.id, taskRef: ref,
       title: `🚀 ${ref}: ${prs.length === 1 ? `PR #${prs[0].number} ${prs[0].existing ? "updated" : ctx.settings.pr?.draft ? "raised (draft)" : "raised"}` : `${prs.length} PRs raised${ctx.settings.pr?.draft ? " (draft)" : ""}`}`,
       body: `${prs.map((p) => `- **${p.repo}** – PR #${p.number}: ${p.url}`).join("\n")}\n\n${prs.length > 1 ? "The PRs link to each other – merge them together. " : ""}${ctx.settings.pr?.draft ? "Drafts – " : ""}Nothing is merged.${ctx.settings.pr?.autoFixCi !== false ? " I'm watching CI – if a check fails I'll fix it and tell you." : ""} I'll tell you here when someone comments or reviews them.\n\n💰 ${costText(ctx.task).replace("so far", "in total")}`,

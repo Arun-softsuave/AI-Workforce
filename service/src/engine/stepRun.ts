@@ -69,6 +69,16 @@ export function applyTicketChange(task: Task, pb: { steps: { name: string }[] })
     return getTask(task.id)!;
   }
   const patch: Record<string, any> = { ticket: task.data.pendingTicket ?? task.data.ticket, ticketChange: null, pendingTicket: null };
+  // 3.6.0-A (gap 2): a Claude-led ticket has no context_pack step – the old restart sent it back to step 0 (setup) and
+  // re-ran built work. Its session is told instead and decides (skill aiw-context-update).
+  if (task.playbook === "dev-claude") {
+    mergeData(task.id, patch);
+    import("./contextUpdates.js").then((CU) => {
+      const t = getTask(task.id) ?? task;
+      CU.pushContextUpdate(t.id, "ticket_edited", change === "major" ? "the ticket description changed a lot in Jira" : "the ticket description was edited in Jira", CU.writeContextFile(t.id, "ticket", CU.ticketFileText(t.data.ticket ?? {})));
+    }).catch(() => {});
+    return getTask(task.id)!;
+  }
   if (change === "major") {
     const restart = Math.max(0, pb.steps.findIndex((s) => s.name === "context_pack"));
     if (task.step_index > restart) updateTask(task.id, { step_index: restart });

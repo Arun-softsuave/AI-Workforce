@@ -140,6 +140,7 @@ async function runChatTurn(leadId: string, key: string, text: string, message: s
   if (leadTeamsSent(leadId) > before) return;
   if (!r.ok) {
     for (const m of waiting) queueLeadMessage(leadId, m.text);
+    queueLeadMessage(leadId, text);   // 3.6.0-A (gap 17): the message that failed is kept too – the next session start reads it
     await say(`Couldn't reach the ${key} session: ${truncate(r.error ?? "unknown error", 200)}`);
     return;
   }

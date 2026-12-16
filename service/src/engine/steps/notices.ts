@@ -83,7 +83,7 @@ export async function handleNone(ev: KernelEvent, item: Item | undefined, r: Rea
         if (ev.type === "new_commits" && ev.payload?.resolved === undefined) {
           const pr = prFor(ev, item);
           const gh = (await import("../../connectors/registry.js")).clients.github();
-          const me = s.team?.me?.github ?? (await import("../../core/db.js")).getMeta("github.login") ?? "";
+          const me = (await (await import("../targets.js")).myLogin()) ?? "";
           if (pr.repo && pr.num && gh?.reviewThreads && me) {
             try {
               const { resolvedCounts } = await import("../../intake/prActivity.js");

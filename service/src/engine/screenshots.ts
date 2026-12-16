@@ -421,13 +421,27 @@ export function writeAppConfig(a: BuiltApp, testMatch: string, reporter = `"line
   return `npx playwright test -c ${CONFIG}`;
 }
 
+/**
+ * 3.5.3 (L38): a new capture no longer wipes the last one's evidence – the previous attempt's logs and failure pictures
+ * move to previous-<time>/ (the newest 3 attempts are kept), so a run that "passed" without pictures can still be read.
+ */
+export function keepPreviousRuns(runsDir: string, keep = 3): void {
+  const files = fs.readdirSync(runsDir).filter((f) => !f.startsWith("previous-"));
+  if (files.length) {
+    const to = ensureDir(path.join(runsDir, `previous-${new Date().toISOString().replace(/[:.]/g, "-")}`));
+    for (const f of files) { try { fs.renameSync(path.join(runsDir, f), path.join(to, f)); } catch { /* best effort */ } }
+  }
+  const old = fs.readdirSync(runsDir).filter((f) => f.startsWith("previous-")).sort().reverse().slice(keep);
+  for (const f of old) { try { fs.rmSync(path.join(runsDir, f), { force: true, recursive: true }); } catch { /* best effort */ } }
+}
+
 async function shootIn(ctx: StepCtx, shots: string, port: number, done: (s: Omit<Screenshots, "at" | "head">) => Screenshots, live?: { env: Record<string, string>; note: string; log?: () => string; renew?: () => Promise<void>; lastProblem?: { reason: string }; localSession?: boolean }, mobileNeeded = false): Promise<Screenshots> {
   {
     // 20 Nov: a capture failed with only "No PNGs exist" as the reason – the real cause (a crashed page, a 500 from the
     // backend) was in outputs nobody kept. Every run's output, the backend's errors during it and Playwright's picture
     // of the page at the failure are kept, and the reason quotes them.
     const runsDir = ensureDir(path.join(paths.projectDir(ctx.project.id), "reports", jiraKey(ctx.task) || ctx.task.source_ref || ctx.task.id, "screenshot-runs"));
-    for (const f of fs.readdirSync(runsDir)) fs.rmSync(path.join(runsDir, f), { force: true, recursive: true });
+    keepPreviousRuns(runsDir);
     let evidence = "";
     let probeOutput = "";
     const app = webApp(ctx.project)!;
@@ -664,9 +678,25 @@ export async function screenshotsForPr(ctx: StepCtx, part?: Task, project?: Proj
     return { status: "pause", reason: `${waits}: ${why}.\n${retryAfter ? `I try again by myself after ${new Date(retryAfter).toLocaleTimeString()}. ` : ""}Nothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again now, or "skip screenshots ${ref}" ${skipText} (or "use test data for the screenshots of ${ref}").` };
   }
   const why = truncate([s?.reason, ...(s?.problems ?? [])].filter(Boolean).join(" · ") || "no page could be captured", 400);
-  mergeData(t.id, { blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
-  if (part) ctx.save({ blocked: { reason: "screenshots", why, at: new Date().toISOString() } });
+  // 3.5.3 (L39): any screenshot pause names the backend's SSO profile when its sign-in is not working now, so
+  // "aws sso login" resumes the work by itself – not only the pause that asked for keys
+  const sso = await expiredSsoProfile(p);
+  const fallback = { reason: "screenshots", why, at: new Date().toISOString(), ...(sso ? { ssoProfile: sso } : {}) };
+  mergeData(t.id, { blocked: fallback });
+  if (part) ctx.save({ blocked: fallback });
   return { status: "pause", reason: `${waits}, which could not be taken: ${why}\nNothing is pushed yet. Reply "resume ${ctx.task.source_ref ?? ref}" to try again, or "skip screenshots ${ref}" ${skipText}.` };
+}
+
+/** 3.5.3 (L39): the frontend's backend SSO profile when its sign-in does not work right now, else undefined. Never throws. */
+export async function expiredSsoProfile(frontend: ProjectConfig): Promise<string | undefined> {
+  try {
+    const { backendOf, backendEnv } = await import("./localStack.js");
+    const { ssoProfileOf } = await import("./ssoKeys.js");
+    const { ssoSignedInNow } = await import("./autoResume.js");
+    const backend = backendOf(frontend);
+    const profile = backend ? ssoProfileOf(backendEnv(backend)) : undefined;
+    return profile && !ssoSignedInNow(profile) ? profile : undefined;
+  } catch { return undefined; }
 }
 
 /**

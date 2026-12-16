@@ -216,6 +216,20 @@ export function wholeSuiteRun(words0: string[]): string {
     return !pos.length || pos.some((a) => a.endsWith("/...")) ? "the whole test suite" : "";
   }
   if (c === "cargo" && w[1] === "test") return w.slice(2).some((a) => !a.startsWith("-")) ? "" : "the whole test suite";
+  // 3.6.0-A (gap 19): the other common runners – whole suite unless the command names files / tests / a filter
+  const rest = (from: number) => w.slice(from);
+  const named = (args: string[]) => args.some((a) => !a.startsWith("-") && !/^[A-Z_]+=$/.test(a));
+  if (c === "make" && /^(test|tests|check|unit|unittest|test-all|testall|ci)$/.test(w[1] ?? "")) return rest(2).some((a) => /^(TEST|TESTS|FILE|FILES|K|ARGS|PYTEST_ARGS)=./i.test(a)) ? "" : "the whole test suite";
+  if (c === "tox" || c === "nox") { const dd = w.indexOf("--"); return dd >= 0 && named(w.slice(dd + 1)) ? "" : "the whole test suite"; }
+  const pyIdx = w.findIndex((x) => base(x) === "manage.py");
+  if (pyIdx >= 0 && w[pyIdx + 1] === "test") return named(rest(pyIdx + 2)) ? "" : "the whole test suite";
+  if ((c === "mvn" || c === "mvnw" || c === "./mvnw") && w.some((a) => /^(test|verify)$/.test(a))) return w.some((a) => /^-Dtest=|^-Dit\.test=/.test(a)) ? "" : "the whole test suite";
+  if ((c === "gradle" || c === "gradlew") && w.some((a) => /(^|:)(test|check)$/.test(a))) return w.includes("--tests") ? "" : "the whole test suite";
+  if (c === "dotnet" && w[1] === "test") return w.includes("--filter") ? "" : "the whole test suite";
+  const rspecAt = w.findIndex((x) => base(x) === "rspec");
+  if (rspecAt >= 0) return named(rest(rspecAt + 1)) || w.includes("-e") ? "" : "the whole test suite";
+  const phpAt = w.findIndex((x) => base(x) === "phpunit" || base(x) === "pest");
+  if (phpAt >= 0) return named(rest(phpAt + 1)) || w.includes("--filter") ? "" : "the whole test suite";
   return "";
 }
 

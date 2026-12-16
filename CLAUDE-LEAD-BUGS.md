@@ -426,7 +426,7 @@ Each bug lists:
 - **Cause:** `screenshotNeeds` marks the sign-in as needed when any sign-in file changes in any repository (here `mfa_reset_service.py`), so the real sign-in path with cloud keys is used instead of local sessions.
 - **Impact:** medium. A pause every time the SSO sign-in has expired (it lasts hours).
 - **Fix (proposed):** the real sign-in only when the frontend's sign-in screens changed; otherwise local sessions from the backend's own code.
-- **Status:** open (L37's fallback makes the run work once the keys are there).
+- **Status:** open (L37's fallback makes the run work once the keys are there). Planned for 3.6: Claude decides from the change (skill aiw-screenshot-plan).
 
 ## L37. Admin-page screenshots taken as a buyer
 - **Seen (14 Dec, KAN-141):** all 3 pages (`/admin/staff-roles`, the access banner, `/admin/review-workbench`) showed "Not found – it may have been deleted"; 0 screenshots.
@@ -436,17 +436,19 @@ Each bug lists:
 
 ## L38. A screenshot run "passes" with no pictures, and its folder is deleted
 - **Seen (14 Dec):** `capture.spec.ts` logged MISSING for all 3 pictures and still passed; the copy with its results was deleted before anyone could look.
-- **Fix (proposed):** a missing picture fails the test; keep the failing run's page text and network 404s in the run report.
-- **Status:** open.
+- **Fix:** the plugin already refuses a run without pictures ("reported passed, but no PNG files exist"); a new capture now moves the last attempts' logs and failure pictures to `screenshot-runs/previous-<time>/` (newest 3 kept) instead of deleting them (`keepPreviousRuns`).
+- **Status:** fixed in 3.5.3.
 
 ## L39. Auto-resume missed the AWS sign-in
 - **Seen (14 Dec):** after `aws sso login --profile nue-dev` succeeded, KAN-141 was still paused 8 minutes later; it was resumed by hand.
-- **Status:** open – to investigate (`engine/autoResume.ts:75`).
+- **Cause:** only the pause that asked for keys stored the SSO profile; the general "screenshots could not be taken" pause did not, so autoResume had nothing to check.
+- **Fix:** every screenshot pause stores the backend's SSO profile when its sign-in does not work now (`expiredSsoProfile`).
+- **Status:** fixed in 3.5.3.
 
 ## L40. "Design changed" on the first attach of a frame
 - **Seen (11 Dec):** attaching the Figma frame for the first time sent "FR-242 design changed – could not compare it with the earlier copy".
-- **Fix (proposed):** no "changed" message when there was no earlier copy.
-- **Status:** open.
+- **Fix:** no earlier copy = first sighting: the copy is cached and nothing is said (`watchVersions`).
+- **Status:** fixed in 3.5.3.
 
 ## L41. A conditional answer stops counting after a new check
 - **Seen (11 Dec):** the user said "if it's not ours, accept it"; the lead re-ran ci_checks, and `accept_failures` then refused because the answer was older than the check, so the user was asked again.
@@ -457,3 +459,25 @@ Each bug lists:
 - **Seen (11 Dec):** `test_hard_fail_list_isolation.py::…lists_and_searches_nothing_of_ours` errors at setup in the quick check (even alone) and passes in `run_tests` in the same order; the check's log cut off the exception.
 - **Fix (proposed):** keep the full setup error in the failure file; compare both commands' env names and working folder.
 - **Status:** open.
+
+## L43. A stale GitHub login refused the owner's own PR
+- **Seen (14 Dec, KAN-141):** "fix the CI on PR #303" paused: "PR #303 is SnehaS-Softsuave's – only its author pushes fixes", though that is the owner.
+- **Cause:** `myLogin` kept the first login it ever read (`Arun-softsuave`) forever and ignored `team.me.github`; four places read the cache directly.
+- **Fix:** one `myLogin`: `team.me.github`, then a cache of at most 1 h, then GitHub; a GitHub reconnect forgets the cache. Guard tests (`release353.test.ts`).
+- **Status:** fixed in 3.5.3.
+
+## L44. PRs raised outside the plugin left a stale "raise the PRs?"
+- **Seen (14 Dec, KAN-141):** PRs #303 and #249 were open on the ticket's branches while the plugin still asked whether to raise them.
+- **Fix:** the PR watcher finds open PRs on a waiting ticket's branches and says so once, with the links; "yes" links them (the PR step already updates an existing PR). Nothing is approved without the owner.
+- **Status:** fixed in 3.5.3.
+
+## L45. "Disconnected" notices outlived the outage
+- **Seen (14 Dec):** the session summary showed GitHub, Jira and Figma disconnected while all three health checks were up.
+- **Fix:** a connector that is up again marks its old disconnect notices read (`closeDownNotices`).
+- **Status:** fixed in 3.5.3.
+
+## L46. Context that never reached the Claude sessions (audit 14 Dec, 19 gaps)
+- **Seen:** the Claude-led flow was added beside the step pipeline; rules, criteria, answers and accepted failures the pipeline passed on were missing, and Jira / Figma / link updates only landed between steps (the lead is one long step). A major Jira edit restarted the ticket from setup.
+- **Fix:** standing area rules, accepted failures and the other repositories' instruction files in every lead context; parts carry criteria and answers; the fix session gets CI facts, Brain and machine limits; live context updates (`engine/contextUpdates.ts`) pushed into the running session or kept for its next start, decided by the skill `aiw-context-update` – no restart; acceptance-criteria edits detected; every new Jira comment passed on; Figma retried on reconnect; Jira account refreshed on reconnect; full documents kept in a context file; `doc_get_page` lookup; a failed chat turn keeps the message; Jira status on start / PR (opt-in `jira.moveOnStart` / `jira.moveOnPr`); whole-suite guard for make, tox, nox, manage.py, mvn, gradle, dotnet, rspec, phpunit; reviewer and ci-fixer get the rules card.
+- **Guard:** `release360a.test.ts` – a CONTRACT of what every lead prompt carries; a new context item or session is added there.
+- **Status:** fixed in 3.6.0-A.

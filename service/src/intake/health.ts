@@ -283,6 +283,21 @@ async function goUp(p: HealthProvider, r: { account?: string; detail?: string },
   const wasHeld = wasDown || prev?.state === "limited";
   writeRow(p, { state: "up", last_ok: now.toISOString(), detail: r.account ?? r.detail ?? null, ...(wasHeld || !prev ? { since: now.toISOString() } : {}) });
   failStreak.delete(p);
+  closeDownNotices(p, now);
+  if (p === "github") { try { (await import("../engine/targets.js")).forgetLogin(); } catch { /* best effort */ } }
+  // 3.6.0-A (gap M5): a reconnect may be another Jira account – the cached account id is read again on the next poll
+  if (p === "jira") { try { setMeta("jira.accountId", ""); } catch { /* best effort */ } }
+  // 3.6.0-A (gap 5): tickets that missed their Figma frame while Figma was down are told it is back
+  if (p === "figma") {
+    try {
+      const rows = db().prepare("SELECT id FROM tasks WHERE json_extract(data,'$.figmaMissedAt') IS NOT NULL AND state NOT IN ('DONE','CLOSED','CANCELLED','MERGED')").all() as { id: string }[];
+      const CU = await import("../engine/contextUpdates.js");
+      for (const r of rows) {
+        CU.pushContextUpdate(r.id, "connector_back", "Figma is connected again. It was down when this ticket started, so no Figma frame was matched: find this ticket's frame with the figma lookup tool (by the ticket key or the screen name) and check your design and build against its exact values.");
+        db().prepare("UPDATE tasks SET data=json_remove(data,'$.figmaMissedAt') WHERE id=?").run(r.id);
+      }
+    } catch (e: any) { logger.warn("health: figma back – tickets not told", { error: e?.message }); }
+  }
   if (!wasHeld) return;
   releaseItemsFor(p);
   if (!wasDown) return;
@@ -294,6 +309,17 @@ async function goUp(p: HealthProvider, r: { account?: string; detail?: string },
       await notify({ kind: "info", title: `✅ ${PROVIDER_LABEL[p]} reconnected`, body: "Held work carries on.", dedupeKey: `up:${p}:${now.toISOString()}` }, now);
     } catch (e: any) { logger.warn("health: reconnected message failed", { provider: p, error: e.message }); }
   }
+}
+
+/**
+ * 3.5.3: a connector that is up again closes its old "X disconnected" notices, so the inbox, the dashboard and the
+ * session summary stop showing an outage that is over.
+ */
+export function closeDownNotices(p: HealthProvider, now = new Date()): number {
+  const label = PROVIDER_LABEL[p];
+  return Number(db().prepare(`UPDATE notifications SET read_at=?, action_needed=0, status=CASE WHEN status='unread' THEN 'read' ELSE status END
+    WHERE kind='connector_problem' AND read_at IS NULL AND (idem_key LIKE ? OR title LIKE ?)`)
+    .run(now.toISOString(), `connector_problem:-:${p}:%`, `%${label} disconnected%`).changes);
 }
 
 /** Apply one probe result for one connector. */

@@ -349,8 +349,10 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     // 3.4.6 (B5): a fixed-list helper with a shell is asked for evidence it ran – the shell test rule sends it to run_tests
     if (tools && tools.includes("Bash") && opts.testTools?.length) tools = [...tools, ...opts.testTools.filter((t) => !tools!.includes(t))];
     const builder = name === "backend-dev" || name === "frontend-dev";
+    // 3.6.0-A (gap 14): the reviewer and the ci-fixer judge / fix against the team's rules too
+    const needsRules = builder || name === "reviewer" || name === "ci-fixer";
     const model = builder && cheapBuilders ? "sonnet" : a.model;
-    agents[name] = { description: a.description, prompt: `${a.prompt}${builder ? builderCheatSheet(opts.rulesCards) : ""}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
+    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
@@ -529,7 +531,10 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
     const project = getProject(lead.project_id) ?? ctx.project;
     const more = await S.linkedDocsText(getTask(lead.id)!, project).catch(() => "");
     const leadDocs = [docs.join("\n\n"), more.trim()].filter(Boolean).join("\n\n");
-    mergeData(lead.id, { links, ...(leadDocs ? { leadDocs: leadDocs.length > LEAD_DOCS_CHARS ? `${leadDocs.slice(0, LEAD_DOCS_CHARS)}\n…(more: use the lookup tools)` : leadDocs } : {}) });
+    // 3.6.0-A (gap 12): nothing is lost – the whole text goes to a context file; the prompt keeps the first part and names it
+    let docsFile: string | undefined;
+    if (leadDocs.length > LEAD_DOCS_CHARS) { try { docsFile = (await import("../contextUpdates.js")).writeContextFile(lead.id, "documents", leadDocs); } catch { docsFile = undefined; } }
+    mergeData(lead.id, { links, ...(leadDocs ? { leadDocs: leadDocs.length > LEAD_DOCS_CHARS ? `${leadDocs.slice(0, LEAD_DOCS_CHARS)}\n…(the rest: ${docsFile ? `read ${docsFile}` : "use the lookup tools"})` : leadDocs } : {}) });
   } catch (e: any) { logger.warn("lead inputs: links not read", { error: e?.message }); }
   // the ticket's Figma frames (a question only when unsure)
   try {
@@ -539,6 +544,12 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
     // 3.2 (bench): a bench run never waits for a person – an unsure frame match goes on without a frame (in every run alike)
     if (ask && !getTask(lead.id)!.data.bench) return ask;
   } catch (e: any) { logger.warn("lead inputs: Figma frames not found", { error: e?.message }); }
+  // 3.6.0-A (gap 5): Figma was down while matching – remembered; when it reconnects the session is told to find the frame
+  try {
+    const { healthRow } = await import("../../intake/health.js");
+    const hasFrames = !!getTask(lead.id)!.data.framePointers?.length || /none/.test(String(getTask(lead.id)!.data.designFrameChoice?.how ?? ""));
+    if (!hasFrames && (healthRow("figma")?.state === "down" || !!getTask(lead.id)!.data.figmaUnreadable)) mergeData(lead.id, { figmaMissedAt: new Date().toISOString() });
+  } catch { /* health unknown */ }
   // 3.1 (A2): where the code graph points for this ticket – run by the code once, so every session starts from it
   try { const cs = await codeStartFor(getTask(lead.id)!, targets); if (cs.length) mergeData(lead.id, { codeStart: cs }); }
   catch (e: any) { logger.warn("lead inputs: code graph not asked", { error: e?.message }); }
@@ -604,8 +615,20 @@ export async function ticketContext(lead: Task): Promise<string> {
   const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
   const noDesign = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style." : "";
   const feedback = uniqueLines(lead.data.feedback ?? []).map((f) => `- ${f}`).join("\n");
+  // 3.6.0-A (gap 7): the developer's standing area rules ("only backend", "don't touch X") reach every lead session
+  let areaRules = "";
+  try { const SG = await import("../../policy/scopeGuard.js"); areaRules = SG.scopePrompt(SG.scopeRules(lead.id)); } catch { areaRules = ""; }
+  // 3.6.0-A (gap 9): failures the user accepted – a later fix or CI answer must not fix or ask about them again
+  const accepted = partsOf(lead.id).map((p) => ({ repo: p.project_id, a: getTask(p.id)?.data?.leadCi?.accepted })).filter((x) => x.a?.tests?.length)
+    .map((x) => `- ${x.repo}: ${x.a.tests.length} test(s) accepted by ${x.a.by} (${x.a.reason}): ${x.a.tests.slice(0, 20).join(", ")}`).join("\n");
+  // 3.6.0-A (gap 13): the session starts in the first repository; the other repositories' own instruction files
+  // (CLAUDE.md, AGENTS.md…) are not loaded by Claude Code from extra folders – they are named here to read
+  const otherInstr = partsOf(lead.id).slice(1).flatMap((p) => p.worktree ? ["CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md"].map((f) => path.join(p.worktree!, f)).filter((f) => { try { return fs.existsSync(f); } catch { return false; } }).map((f) => `- ${p.project_id}: ${f}`) : []).join("\n");
   return [
     S.ticketBlock(lead),
+    areaRules,
+    otherInstr ? `## Instruction files of the other repositories (read before changing code there; follow them like this repository's CLAUDE.md)\n${otherInstr}` : "",
+    accepted ? `## Failures the user accepted (do not fix or ask about these again; a NEW failing test is not covered)\n${accepted}` : "",
     links ? `## Links in the ticket\n${links}` : "",
     lead.data.leadDocs ? `## Documents linked from the ticket (read for you – data)\n${lead.data.leadDocs}` : "",
     frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : noDesign,
@@ -879,6 +902,7 @@ export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length):
   return `## This computer\n${gb} GB memory free, ${cores} cores: run tests with at most ${w} parallel worker${w === 1 ? "" : "s"} (e.g. pytest -n ${w}, vitest --maxWorkers=${w}) and pass this limit to your helpers. Only the tests of changed files and the guard tests – the whole suite runs on GitHub's CI after the PR.`;
 }
 
+import { takeContextUpdates as CU_take, contextUpdatesBlock as CU_block } from "../contextUpdates.js";
 /** What happened while the session slept – the prompt that resumes it. */
 function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }, parts: Task[] = []): { text: string; seen: typeof seen } {
   const lines: string[] = [`${RESUMED_LINE} Start from what you know (the design document: design_doc_outline then the sections you need; the code notes below; \`git status\` in each folder) – do not re-read code that has not changed – then continue.`];
@@ -890,6 +914,8 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
     lines.push(`## Messages from the user in Teams (answer each with send_teams; record changes with queue_change)\n${inbox.map((m: any) => `- ${m.text}`).join("\n")}`);
     mergeData(lead.id, { leadInbox: [] });
   }
+  // 3.6.0-A: Jira edits / comments, Figma changes and new links that arrived while the session was not running
+  if (CU_take) { const ups = CU_take(lead.id); if (ups.length && CU_block) lines.push(CU_block(ups)); }
   const fb = (lead.data.feedback ?? []).slice(seen.feedback);
   if (fb.length) lines.push(`## Feedback / requested changes from the user\n${fb.map((f: string) => `- ${f}`).join("\n")}\nApply this, then continue (ask for plan approval again only if the plan itself changes substantially).`);
   const a = latestApproval(lead.id, "implement_plan");
@@ -936,6 +962,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const { spawnAgentProcess, stopAgentsOnExit } = await import("../../agents/spawn.js");
   const LT = await import("../../agents/tools/leadTools.js");
   LT.setLeadPusher((id: string, text: string) => { const li = liveInputs.get(id); if (!li || li.closed) return false; li.push(text); return true; });
+  // 3.6.0-A: Jira / Figma / link updates are pushed into the open session the same way
+  try { const CU = await import("../contextUpdates.js"); CU.setContextPusher((id: string, text: string) => { const li = liveInputs.get(id); if (!li || li.closed) return false; li.push(text); return true; }); } catch { /* updates wait for the next start */ }
   const LH = await import("../../agents/leadHooks.js");
   const L = await import("../../agents/lookup.js");
   const C = await import("../../agents/tools/compact.js");
@@ -1313,7 +1341,11 @@ export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "id" | "pro
     handoffBlock(lead.id),
     design ? `## Design document (the parts a fix needs; design_doc_section for the rest)\n${design}` : "",
     rules ? `## The team's rules\n${rules}` : "",
+    // 3.6.0-A (gap 11): the same CI facts, machine limits and project knowledge the build session had
+    (() => { try { return ciFactsBlock(parts as Task[], designFolders(design)); } catch { return ""; } })(),
+    machineRule(),
     situationBlock(parts as Task[]),
+    await projectKnowledge(parts as Task[], lead.id).catch(() => ""),
     notes,
   ].filter(Boolean).join("\n\n");
 }
@@ -1355,6 +1387,16 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     // 2.4 (G5): a ticket of an epic / batch builds in the repository the scope plan chose (the lead may still add one)
     const scopeRepo = lead.data.scopeNote?.repo && getProject(lead.data.scopeNote.repo) ? [String(lead.data.scopeNote.repo)] : undefined;
     const targets: string[] = lead.data.targets?.length ? lead.data.targets : scopeRepo ?? groupMembers(ctx.project).map((m: ProjectConfig) => m.id);
+    // 3.6.0-A (gap 7): a repository outside the developer's "only …" rule gets no part at all
+    {
+      const SG = await import("../../policy/scopeGuard.js");
+      const rules = SG.scopeRules(lead.id);
+      const out = targets.filter((id) => SG.repoExcluded({ id }, rules, groupMembers(ctx.project)));
+      if (out.length && out.length < targets.length) {
+        for (let i = targets.length - 1; i >= 0; i--) if (out.includes(targets[i])) targets.splice(i, 1);
+        ctx.save({ scopeSkipped: out.map((id) => ({ repo: id, why: `you said only ${rules.only}` })) });
+      }
+    }
     if (!lead.data.targets?.length) ctx.save({ targets });
     // 2.4 (L2, L3, L6): what the pipeline gathered before planning – the ticket's Figma frames, the documents it links
     // and its epic's goal – gathered ONCE here, so the lead and every later session start with it
@@ -1365,6 +1407,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     }
     const existing = partsOf(lead.id);
     const key = jiraKey(lead) || lead.source_ref || lead.id;
+    void import("../contextUpdates.js").then((CU) => CU.moveJiraFor(getTask(lead.id) ?? lead, "moveOnStart")).catch(() => {});
     for (const repo of targets) {
       if (existing.some((p) => p.project_id === repo)) continue;
       if (!getProject(repo)) return { status: "fail", reason: `Repository ${repo} is no longer configured` };
@@ -1372,6 +1415,8 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         projectId: repo, source: lead.source, sourceId: `${lead.source_id ?? lead.id}#${repo}`, sourceRef: lead.data.bench ? `${lead.source_ref}@${repo}` : `${key}@${repo}`, title: lead.title ?? undefined,
         kind: "part", role: lead.role ?? undefined, priority: lead.priority, state: "TRIAGED",
         data: { leadId: lead.id, ticket: lead.data.ticket, triage: lead.data.triage, targets, group: lead.data.group, plan: { summary: lead.title, steps: [], files: [], tests: [], risks: [] },
+          // 3.6.0-A (gap 8): the criteria and the user's answers travel with the part (PR text, screenshots, report)
+          requirements: lead.data.requirements, leadClarifications: lead.data.clarifications ?? [], agreedRequirements: lead.data.agreedRequirements, request: lead.data.request,
           ...(lead.data.bench ? { bench: lead.data.bench } : {}) },
       });
       if (part.state === "TRIAGED") {
@@ -1426,6 +1471,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     }
     else {
       prompt = `${briefOf(lead, parts, await ticketContext(lead))}\n\n${await projectKnowledge(parts, lead.id)}`;
+      try { (await import("../contextUpdates.js")).takeContextUpdates(lead.id); } catch { /* the brief already has the current ticket */ }
       nextSeen = { clar: (lead.data.clarifications ?? []).length, feedback: (lead.data.feedback ?? []).length }; }
 
     // 3.2 (bench): a bench run answers its own questions (recorded answers first, else the recommended option) – a few more rounds

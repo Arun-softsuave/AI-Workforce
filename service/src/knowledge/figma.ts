@@ -449,7 +449,9 @@ export async function watchVersions(entries: WatchEntry[], deps?: FigmaDeps): Pr
       catch { continue; }
       const old = cachedFrame(e.fileKey, f.nodeId, before, deps);
       const changes = old ? diffValues(old.layers, fresh.layers) : [];
-      if (old && !changes.length) continue;
+      // 3.5.3 (L40): no earlier copy = the first sighting of this frame (e.g. just attached) – the fresh copy is now
+      // cached for the next change; there is no evidence of a change, so nothing is said
+      if (!old || !changes.length) continue;
       events.push({
         type: "design_changed", itemId: e.itemId, fileKey: e.fileKey, nodeId: fresh.nodeId, frameName: f.name ?? fresh.name,
         oldVersion: before, newVersion: now, changes, compared: !!old,
@@ -606,6 +608,16 @@ export async function watchActiveFrames(deps?: FigmaDeps & {
     });
     if (out) emitted++;
     forgetVersions(ev.fileKey);
+    // 3.6.0-A (gap 5): a Claude-led ticket's running session hears about it now (not only after it finishes)
+    if (out && ev.itemId && !deps?.emit) {
+      try {
+        const CU = await import("../engine/contextUpdates.js");
+        const { getTask } = await import("../engine/tasks.js");
+        const t = getTask(ev.itemId);
+        const lead = t?.data?.leadId ? getTask(t.data.leadId) : t;
+        if (lead && CU.isClaudeLed(lead)) CU.pushContextUpdate(lead.id, "design_changed", `Figma frame "${ev.frameName ?? ev.nodeId}" (file ${ev.fileKey}, node ${ev.nodeId}) changed: ${designChangedMessage(ev, false).replace(/\s+/g, " ").slice(0, 400)} – read the frame again with the figma lookup tool`);
+      } catch { /* the kernel reaction still notes it */ }
+    }
   }
   // every watched item has now seen the current version of its files
   const seen = watchedVersions(deps);

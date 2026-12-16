@@ -105,9 +105,9 @@ function iReviewed(repo: string, num: number): boolean {
 
 async function whoAmI(gh: GitHubClient, deps: GitHubPollDeps, s: Settings): Promise<string | undefined> {
   if (deps.me) return deps.me;
-  const known = s.team?.me?.github || getMeta("github.login");
-  if (known) return known;
-  try { const u = await gh.user(); setMeta("github.login", u.login); return u.login; } catch { return undefined; }
+  if (s.team?.me?.github) return s.team.me.github;
+  const { myLogin } = await import("../engine/targets.js");
+  return myLogin(gh as any);
 }
 
 /** Repositories to watch: each configured project's github.repo (not paused), with the projects that use it. */

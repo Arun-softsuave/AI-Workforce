@@ -8,7 +8,7 @@ import { PRIORITY_RANK, type WorkItem } from "../connectors/types.js";
 import { figmaKeyFromText } from "../connectors/docs.js";
 import { createTask, activeTasksForIssue, transition, mergeData, canTransition, getTask, jiraKey, type Task } from "../engine/tasks.js";
 import { groupMembers, isGroupLead } from "../engine/routing.js";
-import { pollPrActivity, pollReviewedPrs } from "./prActivity.js";
+import { pollPrActivity, pollReviewedPrs, noticeOutsidePrs } from "./prActivity.js";
 import { cancelTask } from "../engine/engine.js";
 import { notify } from "../notify/router.js";
 import { runTimed } from "../core/timers.js";
@@ -22,7 +22,8 @@ export interface GateEvent { type: EventType; item: WorkItem; idemKey: string }
 
 interface Snapshot { issue_id: string; desc_hash: string; fields_hash: string; assignee: string | null; status: string | null; issue_key: string; summary: string; updated_at?: string | null }
 
-const descHash = (i: WorkItem) => sha256(i.description.trim());
+// 3.6.0-A (gap 3): an edit of the acceptance-criteria field is a ticket change too (unchanged hash when there is none)
+const descHash = (i: WorkItem) => sha256(i.description.trim() + (i.acceptanceCriteria ? `\n\n#AC\n${String(i.acceptanceCriteria).trim()}` : ""));
 const fieldsHash = (i: WorkItem) => sha256(JSON.stringify([i.title, i.description.trim(), i.priority, i.labels, i.status, i.assignee]));
 
 /** Pure diff: snapshot + current item -> events. Exported for unit tests. */
@@ -125,6 +126,17 @@ async function newJiraComments(i: WorkItem, me: string): Promise<void> {
   if (!fresh.length) return;
   for (const t of activeTasksForIssue(i.id)) {
     const c = fresh.at(-1)!;
+    // 3.6.0-A (gap 4): a Claude-led ticket gets EVERY new comment, in its running session (or at its next start)
+    const CU = await import("../engine/contextUpdates.js");
+    if (CU.isClaudeLed(t)) {
+      const ticket = { ...(t.data.ticket ?? {}), comments: list };
+      mergeData(t.id, { ticket });
+      const file = CU.writeContextFile(t.id, "ticket", CU.ticketFileText(ticket));
+      CU.pushContextUpdate(t.id, "jira_comments", `${fresh.length} new Jira comment${fresh.length === 1 ? "" : "s"}: ${fresh.map((x) => `${x.author || "someone"}: "${String(x.body ?? "").replace(/\s+/g, " ").slice(0, 160)}"`).join(" | ")}`, file);
+      await notify({ kind: "info", taskId: t.id, taskRef: i.key, dedupeKey: `jira-comment:${i.id}:${c.created}`, title: `💬 ${c.author || "Someone"} commented on ${i.key}`,
+        body: `"${String(c.body ?? "").replace(/\s+/g, " ").slice(0, 220)}"\n\nPassed to the ticket's session now – it tells you if this changes the work.` });
+      continue;
+    }
     mergeData(t.id, { ticket: { ...(t.data.ticket ?? {}), comments: list }, lastJiraComment: { author: c.author, body: String(c.body ?? "").slice(0, 1500), created: c.created } });
     await notify({ kind: "info", taskId: t.id, taskRef: i.key, dedupeKey: `jira-comment:${i.id}:${c.created}`, title: `💬 ${c.author || "Someone"} commented on ${i.key}`,
       body: `"${String(c.body ?? "").replace(/\s+/g, " ").slice(0, 220)}"\n\nI'll take it into account from the next step. If it changes what to build, say "adapt ${i.key}".` });
@@ -221,7 +233,11 @@ async function applyDescriptionChange(t: Task, i: WorkItem, major: boolean, idem
         transition(t.id, "STALE", "ticket changed after approval request");
         await notify({ kind: "stale", taskId: t.id, taskRef: t.source_ref ?? i.key, dedupeKey: idemKey, title: `${i.key}: ticket changed after approval was requested`, body: "The prepared change may no longer match. Run `/aiw resume` to re-run from analysis or `/aiw cancel`." });
       } else {
-        mergeData(t.id, { ticketChange: major ? "major" : "minor", pendingTicket: ticketData(i) });
+        // 3.6.0-A (gaps 1–2): a Claude-led ticket takes the new text AT ONCE and its session decides what it means
+        // (never a silent restart from the first step)
+        const CU = await import("../engine/contextUpdates.js");
+        const acChanged = String(t.data.ticket?.acceptanceCriteria ?? "").trim() !== String(i.acceptanceCriteria ?? "").trim();
+        if (!CU.ticketEdited(t, ticketData(i), major, acChanged)) mergeData(t.id, { ticketChange: major ? "major" : "minor", pendingTicket: ticketData(i) });
       }
     }
   }
@@ -231,9 +247,9 @@ async function applyDescriptionChange(t: Task, i: WorkItem, major: boolean, idem
 export function isMajorChange(prev: Snapshot | undefined, i: WorkItem): boolean {
   if (!prev) return false;
   const oldTask = getTask(i.key);
-  const before: string = oldTask?.data.ticket?.description ?? "";
+  const before: string = `${oldTask?.data.ticket?.description ?? ""} ${oldTask?.data.ticket?.acceptanceCriteria ?? ""}`.trim();
   const words = (s: string) => new Set(s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []);
-  const a = words(before), b = words(i.description);
+  const a = words(before), b = words(`${i.description} ${i.acceptanceCriteria ?? ""}`);
   if (!a.size) return b.size > 5;
   let same = 0; for (const w of b) if (a.has(w)) same++;
   const jaccard = same / (a.size + b.size - same);
@@ -255,7 +271,7 @@ export async function pollJira(): Promise<{ items: number; tasks: Task[] }> {
   if (!jira || !projects.length) return { items: 0, tasks: [] };
   let me: string;
   try {
-    const cached = getMeta("jira.accountId");
+    const cached = getMeta("jira.accountId") || undefined;   // "" = cleared on reconnect (3.6.0-A)
     me = cached ?? (await jira.myself()).accountId;
     if (!cached) setMeta("jira.accountId", me);
   } catch (e: any) {
@@ -468,6 +484,7 @@ export async function pollAll(): Promise<{ items: number; tasks: number; errors:
     await runTimed("PR watcher", async () => {
       try { tasks += (await pollCi()).length; } catch (e: any) { noteRateLimited("github", e); errors.push(`github: ${e.message}`); logger.warn("ci poll failed", { error: e.message }); }
       if (backingOff("github")) return;
+      try { await noticeOutsidePrs(); } catch (e: any) { logger.warn("outside PR check failed", { error: e.message }); }
       try { await pollPrActivity(); } catch (e: any) { noteRateLimited("github", e); logger.warn("PR activity poll failed", { error: e.message }); }
       try { await pollReviewedPrs(); } catch (e: any) { noteRateLimited("github", e); logger.warn("reviewed PR poll failed", { error: e.message }); }
     }).catch(() => {});

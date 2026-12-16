@@ -29,11 +29,46 @@ export function producerCovers(repo: string | undefined): boolean {
   return !!repo && engineVersion() === "v2" && !!getMeta(`gh.since:${repo.toLowerCase()}`);
 }
 
+/**
+ * 3.5.3 (L44): a ticket waiting for "raise the PRs?" whose branches already have open PRs (raised outside the
+ * plugin) – tell the user once, with the PR links, instead of leaving a stale question. Nothing is approved here:
+ * "yes" then links those PRs (the PR step updates an existing PR instead of opening a new one).
+ */
+export async function noticeOutsidePrs(gh = clients.github()): Promise<number> {
+  if (!gh?.findOpenPr) return 0;
+  const pending = db().prepare(`SELECT id, task_id FROM approvals WHERE action='create_pr' AND state='pending'`).all() as { id: string; task_id: string }[];
+  let sent = 0;
+  for (const a of pending) {
+    const lead = getTask(a.task_id);
+    if (!lead || getMeta(`outside.prs:${a.id}`)) continue;
+    const parts = db().prepare(`SELECT id FROM tasks WHERE json_extract(data,'$.leadId')=? AND state <> 'CANCELLED'`).all(lead.id) as { id: string }[];
+    const found: string[] = [];
+    for (const { id } of parts) {
+      const t = getTask(id);
+      const repo = t && getProject(t.project_id)?.github?.repo;
+      const branch = t?.data.branchName;
+      if (!repo || !branch) continue;
+      try { const pr = await gh.findOpenPr(repo, branch); if (pr) found.push(`${repo.split("/").pop()} #${pr.number}: ${pr.url}`); } catch { /* next poll */ }
+    }
+    if (!found.length) continue;
+    setMeta(`outside.prs:${a.id}`, nowIso());
+    const key = lead.source_ref ?? lead.id;
+    await notify({
+      kind: "approval_needed", taskId: lead.id, taskRef: key, dedupeKey: `outside-prs:${a.id}`,
+      title: `${key} – the PRs are already open`,
+      body: `These pull requests already exist for the ticket's branches (raised outside AI Workforce):\n${found.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nSay "yes" and I link them to ${key}: I update their description with the report and watch their CI. Say "no" to leave them alone.`,
+    });
+    sent++;
+  }
+  return sent;
+}
+
 export async function pollPrActivity(): Promise<number> {
   const gh = clients.github();
   if (!gh) return 0;
-  let me = getMeta("github.login");
-  if (!me) { try { me = (await gh.user()).login; setMeta("github.login", me); } catch { return 0; } }
+  const { myLogin } = await import("../engine/targets.js");
+  const me = await myLogin(gh as any);
+  if (!me) return 0;
   let sent = 0;
   for (const t of watchedTasks()) {
     const p = getProject(t.project_id);
@@ -99,7 +134,7 @@ export async function pollReviewedPrs(): Promise<number> {
       if (getMeta(`reviewed.told:${k}`) === pr.headSha) continue;
       setMeta(`reviewed.told:${k}`, pr.headSha);
       let counts = "";
-      try { const c = resolvedCounts((await gh.reviewThreads?.(t.data.review.repo, t.data.review.num)) ?? [], getMeta("github.login") ?? ""); if (c.total) counts = `Resolved ${c.resolved} of ${c.total} of your threads. `; } catch { /* optional */ }
+      try { const c = resolvedCounts((await gh.reviewThreads?.(t.data.review.repo, t.data.review.num)) ?? [], (await (await import("../engine/targets.js")).myLogin(gh as any)) ?? ""); if (c.total) counts = `Resolved ${c.resolved} of ${c.total} of your threads. `; } catch { /* optional */ }
       await notify({
         kind: "pr_comment", taskId: t.id, taskRef: t.source_ref ?? undefined, dedupeKey: `reviewed:${k}:${pr.headSha}`,
         title: `🔁 ${pr.author} pushed new commits to PR #${pr.number} you reviewed`,

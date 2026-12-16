@@ -1,4 +1,4 @@
-import { loadProjects, type ProjectConfig } from "../core/config.js";
+import { loadProjects, loadSettings, type ProjectConfig } from "../core/config.js";
 import { getMeta, setMeta } from "../core/db.js";
 import { clients } from "../connectors/registry.js";
 import { listTasks } from "./tasks.js";
@@ -13,11 +13,34 @@ import { listTasks } from "./tasks.js";
 
 export interface PrTarget { project: ProjectConfig; repo: string; num: number; author?: string; title?: string; url?: string }
 
-/** The GitHub login of the developer running this copy of the plugin. */
-export async function myLogin(): Promise<string | undefined> {
-  const cached = getMeta("github.login");
-  if (cached) return cached;
-  try { const me = (await clients.github()?.user())?.login; if (me) setMeta("github.login", me); return me; } catch { return undefined; }
+/** L43: how long a GitHub login read from GitHub is trusted before it is asked again. */
+export const LOGIN_TTL_MS = 60 * 60_000;
+
+/** The cached login, only while it is fresh (an old cache once named a former account and refused the user's own PR). */
+export function cachedLogin(now = Date.now()): string | undefined {
+  const login = getMeta("github.login");
+  const at = Date.parse(getMeta("github.login_at") ?? "");
+  return login && Number.isFinite(at) && now - at < LOGIN_TTL_MS ? login : undefined;
+}
+
+export function rememberLogin(login: string): void {
+  setMeta("github.login", login);
+  setMeta("github.login_at", new Date().toISOString());
+}
+
+/** Forget the cached login (called when GitHub is reconnected – the account may have changed). */
+export function forgetLogin(): void { setMeta("github.login_at", ""); }
+
+/**
+ * L43: the GitHub login of the developer running this copy of the plugin – ONE source for every caller:
+ * the configured team.me.github first, then a fresh cache (1 h), then GitHub itself.
+ */
+export async function myLogin(gh: { user(): Promise<{ login: string }> } | undefined = clients.github() as any): Promise<string | undefined> {
+  const set = loadSettings().team?.me?.github;
+  if (set) return set;
+  const fresh = cachedLogin();
+  if (fresh) return fresh;
+  try { const me = (await gh?.user())?.login; if (me) rememberLogin(me); return me ?? getMeta("github.login") ?? undefined; } catch { return getMeta("github.login") ?? undefined; }
 }
 
 export const projectForRepo = (repo: string): ProjectConfig | undefined =>

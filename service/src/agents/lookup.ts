@@ -146,6 +146,23 @@ export const LOOKUP_TOOLS: LookupTool[] = [
     available: () => isConnected("notion"),
     async run({ url }) { return notionPageText(String(url)); },
   },
+  // 3.6.0-A (gap 12): a Confluence page or a public web page by its URL – the ticket's documents beyond the ones read up
+  // front, or a link added later (the same reader the start of the ticket uses; Confluence through the Jira sign-in)
+  {
+    name: "doc_get_page",
+    description: "Read a Confluence page or a public web page (spec, requirements, decision) by its URL. Read-only. Use for links in the ticket, its comments or the user's messages that were not read for you yet.",
+    shape: { url: z.string() },
+    available: () => true,
+    async run({ url }) {
+      const L = await import("../intake/links.js");
+      const ref = L.classifyLink(String(url));
+      if (ref.kind !== "confluence" && ref.kind !== "web") return `Not a Confluence or web page (${ref.kind}) – use the tool for that kind of link.`;
+      const got = await L.resolveLinks([ref], { timeoutMs: 20_000 });
+      const r = got.get(ref.url ?? String(url)) ?? [...got.values()][0];
+      return r?.ok && r.text ? `# ${r.title ?? url}
+${r.text}` : `Could not read ${url}: ${r?.error ?? "no answer"}`;
+    },
+  },
   // ----- the context broker (W12): only for runs that belong to an item
   ...BROKER_TOOLS.map((b): LookupTool => ({
     name: b.name, description: b.description, shape: b.shape, raw: true,

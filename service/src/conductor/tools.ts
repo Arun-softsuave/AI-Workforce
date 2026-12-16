@@ -485,6 +485,9 @@ export async function toolSetDirective(args: ToolArgs, ctx: ToolCtx): Promise<To
 
 const PREFS: Record<string, { path: string[]; kind: "bool" | "enum" | "text" | "number"; values?: string[]; min?: number; max?: number; text: (v: any) => string }> = {
   "jira.moveOnMerge": { path: ["jira", "moveOnMerge"], kind: "text", text: (v) => (v && v !== "off" ? `move the Jira ticket to "${v}" when its PR is merged` : "leave the Jira status alone when a PR is merged") },
+  // 3.6.0-A (gap 18): the ticket's Jira status follows the work when you set these (off by default – your team's board)
+  "jira.moveOnStart": { path: ["jira", "moveOnStart"], kind: "text", text: (v) => (v && v !== "off" ? `move the Jira ticket to "${v}" when work on it starts` : "leave the Jira status alone when work starts") },
+  "jira.moveOnPr": { path: ["jira", "moveOnPr"], kind: "text", text: (v) => (v && v !== "off" ? `move the Jira ticket to "${v}" when its PR is raised` : "leave the Jira status alone when a PR is raised") },
   "limits.maxParallel": { path: ["limits", "maxParallel"], kind: "number", min: 1, max: 16, text: (v) => `at most ${v} AI jobs at once (fewer when the budget, a rate limit or this computer needs it)` },
   "pr.draft": { path: ["pr", "draft"], kind: "bool", text: (v) => v ? "raise draft PRs" : "raise normal (ready for review) PRs" },
   "pr.autoFixCi": { path: ["pr", "autoFixCi"], kind: "bool", text: (v) => v ? "fix failing CI without asking" : "show CI fixes before pushing" },
@@ -508,7 +511,7 @@ const PREFS: Record<string, { path: string[]; kind: "bool" | "enum" | "text" | "
 };
 const PREF_ALIASES: Record<string, string> = { draft: "pr.draft", draft_pr: "pr.draft", draft_prs: "pr.draft", quiet_hours: "notifications.quietHours", digest: "notifications.digestTime", working_hours: "profile.workingHours",
   plan_approval: "workflow.planApproval", pr_approval: "workflow.prApproval", auto_fix_ci: "pr.autoFixCi", auto_review: "pr.autoReview", report: "workflow.ticketReport",
-  slots: "limits.maxParallel", mode: "workflow.mode", auto_mode: "workflow.mode", auto: "workflow.mode", autopilot: "workflow.mode", jira_status: "jira.moveOnMerge", move_on_merge: "jira.moveOnMerge", jira_move: "jira.moveOnMerge", max_parallel: "limits.maxParallel", parallel: "limits.maxParallel", agents: "limits.maxParallel" };
+  slots: "limits.maxParallel", mode: "workflow.mode", auto_mode: "workflow.mode", auto: "workflow.mode", autopilot: "workflow.mode", jira_status: "jira.moveOnMerge", move_on_start: "jira.moveOnStart", move_on_pr: "jira.moveOnPr", move_on_merge: "jira.moveOnMerge", jira_move: "jira.moveOnMerge", max_parallel: "limits.maxParallel", parallel: "limits.maxParallel", agents: "limits.maxParallel" };
 
 function boolOf(v: unknown): boolean | undefined {
   const s = String(v ?? "").trim().toLowerCase();
@@ -535,7 +538,7 @@ export function toolPrefs(args: ToolArgs, ctx: ToolCtx): ToolResult {
   }
   if (spec.kind === "text") {
     value = String(value ?? "").trim();
-    if (k === "jira.moveOnMerge") { if (!value || value.length > 40) return said("Which Jira status? e.g. Done, Ready for QA – or off.", false); if (/^off$/i.test(value)) value = undefined; }
+    if (k === "jira.moveOnMerge" || k === "jira.moveOnStart" || k === "jira.moveOnPr") { if (!value || value.length > 40) return said("Which Jira status? e.g. Done, Ready for QA – or off.", false); if (/^off$/i.test(value)) value = undefined; }
     else if (!/^(off|\d{1,2}:\d{2}(-\d{1,2}:\d{2})?)$/.test(value)) return said(`Please give a time like 09:00 or a range like 22:00-07:00${k === "notifications.quietHours" ? ", or off" : ""}.`, false);
   }
   let old: unknown;

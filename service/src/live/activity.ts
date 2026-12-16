@@ -89,6 +89,7 @@ function lookupLine(name: string, input: Record<string, any>): string | undefine
       return node ? `Reading Figma frame ${decodeURIComponent(node[1]).replace("-", ":")}` : "Reading a Figma design";
     }
     case "notion_get_page": return "Reading a Notion page";
+    case "doc_get_page": return "Reading a linked document";
     case "code_query": return input.question ? `Searching the code map for "${clip(str(input.question), 50)}"` : "Searching the code map";
     case "code_explain": return input.symbol ? `Looking up ${clip(str(input.symbol), 50)} in the code map` : "Looking something up in the code map";
     case "code_affected": return input.symbol ? `Checking what a change to ${clip(str(input.symbol), 40)} affects` : "Checking what a change affects";
