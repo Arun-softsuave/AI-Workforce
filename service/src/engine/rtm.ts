@@ -8,6 +8,8 @@
  * raw ticket text, so a row the lead forgot is found by someone who never saw the lead's reasoning.
  */
 import { getTask, mergeData } from "./tasks.js";
+import { v37On } from "../core/config.js";
+import { parseFramePointers } from "../knowledge/figma.js";
 
 export type RtmKind = "use_case" | "ui" | "edge_case" | "rule" | "design" | "data" | "other";
 export interface RtmRow {
@@ -67,7 +69,23 @@ export function rtmGaps(rtm: Rtm | undefined, taskData: any): string[] {
     if (r.outOfScope) { if (!ok.has(r.id)) gaps.push(`${r.id} "${short(r.text)}" is left out, but the user has not accepted that – ask_user with an option marked [drops: ${r.id}]`); continue; }
     if (!r.criteria.length) gaps.push(`${r.id} "${short(r.text)}" has no acceptance criterion`);
   }
+  // 3.7 (G-27): every Figma frame of the ticket is a design row (named or by node id) – coverage per frame, not per file
+  for (const f of framesOf(taskData)) {
+    const hit = rtm.rows.some((r) => r.text.includes(f.nodeId) || r.text.includes(f.nodeId.replace(":", "-")) || (f.name.length > 2 && r.text.toLowerCase().includes(f.name.toLowerCase())));
+    if (!hit) gaps.push(`the Figma frame "${short(f.name)}" (node ${f.nodeId}) has no design row – add one (or ask_user to leave it out)`);
+  }
   return gaps;
+}
+
+/** The ticket's Figma frames from its stored pointers ("- name → node (link)" lines or objects). */
+function framesOf(taskData: any): { name: string; nodeId: string }[] {
+  if (!v37On("figmaFull")) return [];
+  const out: { name: string; nodeId: string }[] = [];
+  for (const p of Array.isArray(taskData?.framePointers) ? taskData.framePointers : []) {
+    if (p && typeof p === "object" && p.nodeId) out.push({ name: String(p.name ?? p.nodeId), nodeId: String(p.nodeId) });
+    else for (const x of parseFramePointers(String(p ?? ""))) out.push({ name: x.name, nodeId: x.nodeId });
+  }
+  return out;
 }
 
 /** Criteria of the map that finish's criteria don't cover (matched loosely: same words, case and spaces ignored). */

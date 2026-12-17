@@ -128,7 +128,7 @@ export const LEAD_SUBAGENTS: Record<string, LeadSubagent> = {
       "List each real difference: area (the part of the page, e.g. 'Reply chips › Chip'), expected (the Figma value, exact, e.g. 'padding 12, gap 8, #10B981'), actual (what the screenshot or code shows, with file:line when from code), severity.",
       "Severity: blocker = an element of the design is missing, wrong or the layout is broken; major = a visible difference in spacing, size, colour, font, radius, shadow or a missing state; minor = within a pixel or two, anti-aliasing, or text that only differs because the app shows test data.",
       "Do not report differences caused by fake or test data (names, numbers, dates, avatars), by the browser's font rendering, or by parts of the page the design does not cover. Compare a phone screenshot only with a mobile frame, when there is one.",
-      "Responsive: a control present on desktop that is missing on tablet or phone, and any sideways scroll or clipped content, is a blocker – unless the plan's risks say so. Screen sizes and breakpoints: skill aiw-design-check §3–4.",
+      "Responsive: a control present on desktop that is missing on tablet or phone, and any sideways scroll or clipped content, is a blocker – unless the user accepted it (the lead cannot excuse a difference). Screen sizes and breakpoints: skill aiw-design-check §3–4.",
       "Report an empty list when the page matches. Keep every field short.",
     ].join("\n"),
     tools: [...READ_ONLY, "Bash"],

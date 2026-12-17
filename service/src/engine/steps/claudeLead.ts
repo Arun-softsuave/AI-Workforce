@@ -353,6 +353,8 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     let tools = a.tools && opts.eff?.readGuard ? [...a.tools, ...HELPER_READ_TOOLS] : a.tools;
     // 3.4.6 (B5): a fixed-list helper with a shell is asked for evidence it ran – the shell test rule sends it to run_tests
     if (tools && tools.includes("Bash") && opts.testTools?.length) tools = [...tools, ...opts.testTools.filter((t) => !tools!.includes(t))];
+    // 3.7 (G-16 / G-27): whoever builds or checks the UI reads the same Figma design (the checker had none before)
+    if (tools && figma && FIGMA_USERS.has(name) && v37On("figmaFull") && !tools.includes(FIGMA_TOOL)) tools = [...tools, FIGMA_TOOL];
     const builder = name === "backend-dev" || name === "frontend-dev";
     // 3.6.0-A (gap 14): the reviewer and the ci-fixer judge / fix against the team's rules too
     const needsRules = builder || name === "reviewer" || name === "ci-fixer";
@@ -380,6 +382,10 @@ export function builderCheatSheet(cards?: { repo: string; card: string }[]): str
     "Read related files in ONE call (several Read calls in one message), and make all edits to one file before moving on – every extra call re-reads your whole conversation.",
   ].join("\n");
 }
+
+/** 3.7 (G-16 / G-27): the Figma read tool and the helpers that build or check UI. */
+export const FIGMA_TOOL = "mcp__lookup__figma_get_design";
+const FIGMA_USERS = new Set(["design-checker", "frontend-dev", "frontend-dev-strong", "explorer", "qa-verifier", "reviewer"]);
 
 /** 3.2 (Step 2): the graph and section tools helpers read code and documents with (lookup + lead tools servers). */
 export const HELPER_READ_TOOLS = ["mcp__lookup__code_query", "mcp__lookup__code_affected", "mcp__lookup__code_path", "mcp__lookup__code_read",
@@ -644,7 +650,30 @@ export async function ticketContext(lead: Task): Promise<string> {
     feedback ? `## Feedback from the user (all of it – apply every point)\n${feedback}` : "",
     infoBlock(lead.data),
     (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (put the ones still open after reading the code in your ONE ask_user batch)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
+    await siblingsFor(lead),
+    await manifestFor(lead, frames ? frames.split("\n").length : 0),
   ].filter(Boolean).join("\n\n");
+}
+
+/** 3.7 (G-34): open tickets in the same area – their files, migrations and conflicts with this one. */
+async function siblingsFor(lead: Task): Promise<string> {
+  if (!v37On("siblings")) return "";
+  try { const SB = await import("../siblings.js"); return SB.siblingBlock(SB.siblingReport(lead)); } catch { return ""; }
+}
+
+/** 3.7 (G-06): the context manifest at the end of the brief – nothing the lead didn't get is silent. */
+async function manifestFor(lead: Task, frames: number): Promise<string> {
+  if (!v37On("manifest")) return "";
+  try {
+    const S = await import("../steps.js");
+    const M = await import("../../knowledge/manifest.js");
+    const { listDocuments } = await import("../../brain/docs.js");
+    const docs = (() => { try { return listDocuments(lead.project_id).map((d) => d.title); } catch { return []; } })();
+    return M.manifestBlock(M.contextManifest(lead, {
+      ticketFull: S.ticketText(lead), ticketShown: S.ticketText(lead, S.TICKET_BLOCK_CHARS), frames, productDocs: docs,
+      leadDocsCut: /…\(the rest: /.test(String(lead.data.leadDocs ?? "")),
+    }));
+  } catch { return ""; }
 }
 
 function briefOf(lead: Task, parts: Task[], context: string): string {

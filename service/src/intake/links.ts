@@ -1,5 +1,6 @@
 import { clients, isConnected, connectionMeta } from "../connectors/registry.js";
-import { figmaKeyFromText, notionPageText } from "../connectors/docs.js";
+import { figmaKeyFromText, notionPageText, figmaFrameIndex, type FigmaFrameRef } from "../connectors/docs.js";
+import { v37On } from "../core/config.js";
 import { figmaNodeFromText } from "../connectors/figmaDesktop.js";
 import { framePointer, figmaReady, getFrame, fileVersion, type FramePointer, type FigmaDeps } from "../knowledge/figma.js";
 import { jiraLinkKeys, keysIn, knownPrefixes } from "../conductor/find.js";
@@ -44,6 +45,8 @@ export interface ResolvedLink extends LinkRef {
   error?: string;
   /** figma: the frame pointer (also when it could not be read now – the link itself names the frame). */
   frame?: FramePointer;
+  /** figma (3.7): a section's every frame – all become the ticket's frame pointers */
+  frames?: FramePointer[];
   /** jira: the ticket's assignee name, when it is someone else's. */
   assignee?: string;
   assigneeId?: string;
@@ -209,11 +212,28 @@ async function readLink(l: LinkRef, deps: ResolveDeps): Promise<ResolvedLink> {
       }
       if (!l.nodeId) {
         const v = await fileVersion(l.fileKey!, deps.figma);
+        // 3.7 (G-36): a whole file – its frames are listed so the right one is CHOSEN (by you when unclear), never guessed
+        const index = v37On("figmaFull") ? await figmaFrameIndex(l.fileKey!).catch(() => []) : [];
+        const list = index.filter((x) => x.type !== "SECTION").map((x) => `- ${x.path} (node ${x.id})`);
         return { ...l, ok: true, title: v.name ? `Figma file "${v.name}" (no frame in the link)` : "Figma file (no frame in the link)", via: "Figma (connected token)",
-          text: `A whole Figma file was linked, not one frame: ${l.url}` };
+          text: `A whole Figma file was linked, not one frame: ${l.url}${list.length ? `\nIts ${list.length} frames (choose by the ticket; ask the user when none clearly fits or the subject differs):\n${list.join("\n")}` : ""}` };
       }
       const f = await getFrame(l.fileKey!, l.nodeId, "values", deps.figma);
-      return { ...l, ok: true, title: f.name, text: truncate(f.text, 8000), via: "Figma (connected token)", frame: framePointer(f.name, f.nodeId, f.fileKey) };
+      // 3.7 (G-01 / G-36): a section (or a frame holding screens) is every frame inside it – each read whole, each a pointer
+      const inner = v37On("figmaFull") && /^(SECTION|CANVAS|GROUP)$/.test(f.type) ? await sectionFrames(l.fileKey!, f.nodeId, undefined, f.type === "CANVAS" ? f.name : undefined).catch(() => []) : [];
+      if (inner.length) {
+        const parts: string[] = [], frames: FramePointer[] = [];
+        for (const x of inner) {
+          frames.push(framePointer(x.name, x.id, l.fileKey!));
+          try { const g = await getFrame(l.fileKey!, x.id, "visual", deps.figma); parts.push(`${g.text}${g.image ? `\n(image: ${g.image})` : ""}`); }
+          catch (e: any) { parts.push(`# Figma frame "${x.name}" (${x.id}) – NOT read: ${truncate(String(e?.message ?? e), 160)}`); }
+        }
+        return { ...l, ok: true, title: `${f.name} (${inner.length} frames)`, via: "Figma (connected token)", frame: frames[0], frames,
+          text: `Figma section "${f.name}" holds ${inner.length} frames – every one is part of the design:\n${inner.map((x) => `- ${x.path} (node ${x.id})`).join("\n")}\n\n${parts.join("\n\n")}` };
+      }
+      const full = v37On("figmaFull");
+      if (full) { try { await getFrame(l.fileKey!, l.nodeId, "visual", deps.figma); } catch { /* the image is a bonus (G-03) */ } }
+      return { ...l, ok: true, title: f.name, text: full ? f.text : truncate(f.text, 8000), via: "Figma (connected token)", frame: framePointer(f.name, f.nodeId, f.fileKey) };
     }
     case "notion": {
       if (!isConnected("notion")) return { ...l, ok: false, error: "Notion isn't connected – run `aiw connect notion`" };
@@ -273,4 +293,13 @@ export async function resolveLinks(links: LinkRef[], deps: ResolveDeps = {}): Pr
 export function linkLine(r: ResolvedLink): string {
   const what = r.kind === "figma" ? "Figma" : r.kind === "notion" ? "Notion" : r.kind === "confluence" ? "Confluence" : r.kind === "github-pr" ? "GitHub" : r.kind.startsWith("jira") ? "Jira" : "Page";
   return r.ok ? `${what}: ${truncate(r.title ?? r.url, 70)} ✅` : `${what}: ⚠️ ${truncate(r.error ?? "could not read it", 160)}`;
+}
+
+/**
+ * 3.7 (G-01 / G-36): the frames inside a section (any depth of sections), from the file's frame index – never the
+ * first few by layer order. Sections themselves are not frames.
+ */
+export async function sectionFrames(fileKey: string, sectionId: string, index?: FigmaFrameRef[], page?: string): Promise<FigmaFrameRef[]> {
+  const all = index ?? await figmaFrameIndex(fileKey);
+  return all.filter((x) => x.type !== "SECTION" && (x.ancestors.includes(sectionId) || (!!page && x.page === page && !x.ancestors.length)));
 }

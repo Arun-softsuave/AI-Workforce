@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../core/db.js";
+import { v37On } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { readHandbook } from "./handbook.js";
 import { loadCodeMap } from "./codemap.js";
@@ -73,11 +74,24 @@ export function indexDiaryEntry(projectId: string, file: string, title: string, 
 
 const STOP = new Set("the a an and or to of in on for with is are be this that it as at by from should must can will user users when then into not no all any".split(" "));
 
+/** 3.7 (G-05): requirement-style ids in a text ("FR-212", "BR_7", "US 14") as the index tokenises them ("fr 212"). */
+export function idPhrases(text: string): string[] {
+  const out: string[] = [];
+  for (const m of String(text ?? "").matchAll(/\b([A-Za-z]{1,8})[-_ ]?(\d{1,6})\b/g)) {
+    if (!/[A-Z]/.test(m[1]) && !/[-_]/.test(m[0])) continue;            // "fr-212" or "FR212", not "page 3"
+    const p = `${m[1].toLowerCase()} ${m[2]}`;
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
 export function queryTerms(text: string, max = 12): string[] {
   const words = (text.toLowerCase().match(/[a-z][a-z0-9_]{2,}/g) ?? []).filter((w) => !STOP.has(w));
   const freq = new Map<string, number>();
   for (const w of words) freq.set(w, (freq.get(w) ?? 0) + 1);
-  return [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, max).map(([w]) => w);
+  // 3.7 (G-05): ids first – before, "FR-212" became nothing ("fr" too short, "212" not a word) and was unsearchable
+  const ids = v37On("research") ? idPhrases(text) : [];
+  return [...ids, ...[...freq.entries()].sort((a, b) => b[1] - a[1]).map(([w]) => w)].slice(0, max);
 }
 
 export function searchBrain(projectId: string, text: string, limit = 10, kinds?: Hit["kind"][]): Hit[] {

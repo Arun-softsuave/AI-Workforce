@@ -3523,6 +3523,17 @@ export const STEPS: Record<string, StepFn> = {
       for (const p of ps) if (p.data.designAccepted?.blockers?.length) acc.push(`${p.data.designAccepted.blockers.length} design difference(s) in ${p.project_id}`);
       if (acc.length) facts.push(["Accepted by you", acc.join("; ")]);
     }
+    // 3.7 (G-34): other open tickets in the same area – migration clashes, merge conflicts and the merge order
+    if (action === "create_pr" && v37On("siblings", ctx.settings)) {
+      try {
+        const SB = await import("./siblings.js");
+        const r = SB.siblingReport(getTask(ctx.task.id) ?? ctx.task);
+        if (r.migrations.length) facts.push(["Migration clash", r.migrations.map((m) => `${m.ours} vs ${m.sibling}'s ${m.theirs} (${m.why})`).join("; ")]);
+        if (r.conflicts.length) facts.push(["Conflicts with", r.conflicts.map((c) => `${c.sibling}: ${c.files.length} file(s) (${c.files.slice(0, 4).join(", ")})`).join("; ")]);
+        if (r.order.length > 1) facts.push(["Merge order", r.order.join(" → ")]);
+        ctx.save({ siblings: { at: new Date().toISOString(), refs: r.siblings.map((s) => s.ref), migrations: r.migrations, conflicts: r.conflicts, order: r.order } });
+      } catch { /* the sibling check never blocks the question */ }
+    }
     if (binding.headSha) facts.push(["Commit", binding.headSha.slice(0, 7)]);
     if (d.unresolvedIssues?.length) facts.push(["Needs attention", `${d.unresolvedIssues.length} unresolved review findings`]);
     const hold = action === "create_pr" ? reviewHold(getTask(ctx.task.id) ?? ctx.task) : undefined;

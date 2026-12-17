@@ -210,6 +210,8 @@ function graphVersion(ctx: LookupScope, repo?: string): string | undefined {
 export async function runLookup(name: string, args: any, ctx: LookupScope = {}): Promise<{ text: string; isError: boolean }> {
   const t = LOOKUP_TOOLS.find((x) => x.name === name);
   if (!t || !t.available(ctx)) return { text: `${name} is not available (the service is not connected).`, isError: true };
+  // 3.7 (G-26): what this item's agents looked up is recorded – the plan gate names what nobody opened
+  if (ctx.itemId) { try { (await import("../knowledge/research.js")).recordLookup(ctx.itemId, name, args); } catch { /* best effort */ } }
   if (t.raw) {
     // broker tools: the broker counts, caches and answers repeats itself
     try { return { text: await t.run(args ?? {}, ctx), isError: false }; }

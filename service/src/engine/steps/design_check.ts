@@ -128,7 +128,7 @@ function framesBlock(frames: Frame[]): string {
     `### Figma frame "${f.name}" (node ${f.nodeId}, file version ${f.version})`,
     f.image ? `Frame image: ${f.image}` : "(no frame image – compare with the exact values only)",
     // exact values are never condensed (W12); only an extremely large frame is cut, and that is said
-    untrusted(`figma:${f.fileKey}`, f.text.length > 24_000 ? `${f.text.slice(0, 24_000)}\n… (the frame has more layers – compare the parts shown)` : f.text),
+    untrusted(`figma:${f.fileKey}`, !v37On("figmaFull") && f.text.length > 24_000 ? `${f.text.slice(0, 24_000)}\n… (the frame has more layers – compare the parts shown)` : f.text),
   ].join("\n")).join("\n\n");
 }
 
@@ -451,7 +451,7 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
     await ctx.agent("implementer", [
       ticket,
       `## Make the UI match the Figma design (keep the change minimal, change only the UI code)\n${JSON.stringify(findings, null, 1)}`,
-      `## Exact values from Figma (use these values and tokens as they are)\n${input.frames.map((f) => untrusted(`figma:${f.fileKey}`, truncate(f.text, 12_000))).join("\n\n")}`,
+      `## Exact values from Figma (use these values and tokens as they are)\n${input.frames.map((f) => untrusted(`figma:${f.fileKey}`, v37On("figmaFull") ? f.text : truncate(f.text, 12_000))).join("\n\n")}`,
     ].join("\n\n"), { cwd: wt, allow: ["Read", "Edit", "Write", "Glob", "Grep"], maxTurns: 40 });
     rounds++;
     if (!commitFix(ctx, wt)) { problems.push("the fix changed nothing"); break; }

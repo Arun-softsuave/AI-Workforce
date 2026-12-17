@@ -285,6 +285,8 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       // 3.7 (G-07): every line of the ticket is in the plan, or the user accepted leaving it out
       const rg = o.requireRtm ? rtmGate(taskId) : undefined;
       if (rg) return reply(rg);
+      // 3.7 (G-04 / G-26): linked tickets and the requirement ids the ticket names were actually read
+      if (o.requireRtm && v37On("research")) { const r = (await import("../../knowledge/research.js")).researchGate(itemId); if (r) return reply(r); }
       let docNote = "";
       try { updateSection(itemId, PLAN_SECTION, plan, "plan sent for approval"); }
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }

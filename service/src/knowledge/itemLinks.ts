@@ -54,7 +54,8 @@ export function attachLinks(taskId: string, links: ResolvedLink[], opts: { noDes
     try { DD.addInput(t.id, `${opts.label ? `${opts.label}: ` : ""}${summary}`); } catch { /* the document is optional */ }
   }
   // the design frames you named win over any search (and over an earlier choice)
-  const frames = links.map((l) => l.frame).filter((f): f is FramePointer => !!f);
+  // 3.7: a section link brings every frame in it
+  const frames = links.flatMap((l) => (l.frames?.length ? l.frames : l.frame ? [l.frame] : [])).filter((f): f is FramePointer => !!f);
   const data: Record<string, unknown> = {};
   if (frames.length) {
     const have = (Array.isArray(t.data.framePointers) ? t.data.framePointers : []).flatMap((p: any) => typeof p === "string" ? parseFramePointers(p) : []);

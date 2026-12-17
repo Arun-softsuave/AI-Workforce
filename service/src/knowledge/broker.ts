@@ -11,7 +11,7 @@ import { getFrame, fileVersion, parseFramePointers, type FigmaDeps, type FrameNe
 import { readDoc, summary as docSummary } from "./designDoc.js";
 import { decisionsBlock } from "./decisions.js";
 import { hasGraph, graphQuery } from "../brain/graph.js";
-import { searchBrain, queryTerms } from "../brain/index.js";
+import { searchBrain, queryTerms, idPhrases } from "../brain/index.js";
 import { loadCodeMap, findInMap, mapSummary } from "../brain/codemap.js";
 
 /**
@@ -353,7 +353,11 @@ export async function prd(args: { query: string }, ctx: BrokerCtx, deps: BrokerD
   if (!pid) return fail("prd", "No project for this lookup.");
   const q = String(args.query ?? "").trim();
   if (!q) return fail("prd", "Pass what you are looking for.");
-  const hits = searchBrain(pid, q, 12, ["knowledge"]).filter((h) => h.ref.startsWith("docs/")).slice(0, 3);
+  // 3.7 (G-05): a requirement id in the query ("FR-212") – the sections that name exactly that id come first
+  const ids = idPhrases(q).map((p) => new RegExp(`\\b${p.replace(" ", "[-_ ]?")}\\b`, "i"));
+  const all = searchBrain(pid, q, 12, ["knowledge"]).filter((h) => h.ref.startsWith("docs/"));
+  const exact = ids.length ? all.filter((h) => ids.some((r) => r.test(`${h.title}\n${h.body}`))) : [];
+  const hits = [...exact, ...all.filter((h) => !exact.includes(h))].slice(0, 3);
   if (!hits.length) return fail("prd", `No product-document section matches "${q}".`);
   const raw = hits.map((h) => `### ${h.title} (${h.ref})\n${h.body}`).join("\n\n");
   const version = sha256(raw).slice(0, 16);

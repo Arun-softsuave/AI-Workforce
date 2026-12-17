@@ -4,6 +4,7 @@ import { aiwHome, ensureDir } from "../core/paths.js";
 import { getSecret } from "../core/secrets.js";
 import { db } from "../core/db.js";
 import { safeJson, sha256, sleep, truncate } from "../core/util.js";
+import { v37On } from "../core/config.js";
 
 /**
  * Figma accuracy (W12, W13, module 5.11a).
@@ -266,6 +267,17 @@ export interface Frame {
   /** PNG on disk (need = "visual") */
   image?: string;
   fromCache: boolean;
+  /** 3.7 (G-02): visible layers left out of `layers` (0 = the whole frame) – said in `text`, never silent */
+  cutLayers?: number;
+}
+
+/** 3.7 (G-01): the layer cap of one frame – the whole frame unless the switch is off (then the old 400). */
+export const frameLayerCap = (): number => (v37On("figmaFull") ? 5000 : 400);
+
+/** Visible layers of a node (to say how many a capped read left out). */
+export function visibleLayerCount(n: any): number {
+  if (!n || n.visible === false) return 0;
+  return 1 + (Array.isArray(n.children) ? n.children.reduce((s: number, c: any) => s + visibleLayerCount(c), 0) : 0);
 }
 
 const entryFile = (d: FigmaDeps | undefined, fileKey: string, nodeId: string, version: string) =>
@@ -313,11 +325,12 @@ export async function getFrame(fileKey: string, nodeId: string, need: FrameNeed 
     const doc = r?.nodes?.[id]?.document;
     if (!doc) throw new Error(`Figma frame ${id} not found in file ${fileKey}`);
     const names = await namesFor(fileKey, r, deps);
-    const layers = exactValues(doc, names);
+    const layers = exactValues(doc, names, frameLayerCap());
+    const cut = Math.max(0, visibleLayerCount(doc) - layers.length);
     frame = {
       fileKey, nodeId: id, name: String(doc.name ?? id), type: String(doc.type ?? ""), version, layers,
-      text: `# Figma frame "${doc.name}" (${id}, file version ${version})\n${formatExact(layers)}`,
-      pointer: framePointer(String(doc.name ?? id), id, fileKey), fromCache: false,
+      text: `# Figma frame "${doc.name}" (${id}, file version ${version})\n${formatExact(layers)}${cut ? `\n… ${cut} more visible layers NOT shown (cut at ${layers.length}) – read the sub-frames by their node ids` : ""}`,
+      pointer: framePointer(String(doc.name ?? id), id, fileKey), fromCache: false, cutLayers: cut,
     };
     writeJson(entryFile(deps, fileKey, id, version), { ...frame, image: undefined, fromCache: undefined });
   }
@@ -551,7 +564,7 @@ export async function figmaAgain(ref: string, need: FrameNeed, opts: { pointers?
  * The design check input: for each frame pointer (at most `max`), the exact values and the frame image. One version
  * call per file; frames and images come from the version cache. A frame that cannot be read is listed in `problems`.
  */
-export async function designCheckInput(pointers: FramePointer[], deps?: FigmaDeps, max = 4): Promise<{ frames: Frame[]; problems: string[] }> {
+export async function designCheckInput(pointers: FramePointer[], deps?: FigmaDeps, max = v37On("figmaFull") ? 16 : 4): Promise<{ frames: Frame[]; problems: string[] }> {
   const frames: Frame[] = [];
   const problems: string[] = [];
   const versions = new Map<string, string>();

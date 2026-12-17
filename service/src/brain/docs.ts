@@ -47,7 +47,8 @@ export interface DocSection { heading: string; body: string }
 
 /** Split markdown/plain text into sections of at most ~1800 chars, keeping headings with their text. */
 export function splitSections(text: string, maxChars = 1800): DocSection[] {
-  const lines = text.replace(/\r/g, "").split("\n");
+  // 3.7 (G-05): markdown escapes from converters ("FR\-212") are undone, so ids read and index as written
+  const lines = unescapeMarkdown(text.replace(/\r/g, "")).split("\n");
   const raw: DocSection[] = [];
   let heading = "Introduction", buf: string[] = [];
   const flush = () => { const b = buf.join("\n").trim(); if (b) raw.push({ heading, body: b }); buf = []; };
@@ -155,4 +156,9 @@ async function extractFacts(title: string, text: string): Promise<{ file: string
   });
   recordUsage("brain:documents", r, { agent: "doc-reader" });
   return r.ok ? (r.data?.facts ?? []) : [];
+}
+
+/** "FR\-212", "a\_b", "1\." → "FR-212", "a_b", "1." (markdown converters escape these; ids must stay findable). */
+export function unescapeMarkdown(text: string): string {
+  return String(text ?? "").replace(/\\([-_.*#()[\]+!|`>])/g, "$1");
 }
