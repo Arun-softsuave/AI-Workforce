@@ -419,6 +419,9 @@ export const AGENTS: Record<string, AgentDef> = {
     schema: obj({
       summary: str,
       asked: str,
+      // 3.7.2 (G-22): the options considered and why; the use case step by step per ticket-map row
+      approach: str,
+      walkthrough: { type: "array", items: obj({ row: str, step: str }) },
       outcome: str,
       changes: { type: "array", items: obj({ repo: str, what: str, files: { type: "array", items: obj({ file: str, why: str }) } }) },
       flow: obj({

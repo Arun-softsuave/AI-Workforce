@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { paths, ensureDir } from "../core/paths.js";
+import { paths, ensureDir, serviceRoot, aiwHome } from "../core/paths.js";
 import { truncate, sha256 } from "../core/util.js";
 import { db, audit } from "../core/db.js";
 import { stripAttribution } from "../core/attribution.js";
 import { getTask, jiraKey, partsOf, stepsFor, listTasks, mergeData, addUsage, type Task } from "../engine/tasks.js";
-import { getProject, loadSettings } from "../core/config.js";
+import { getProject, loadSettings, v37On } from "../core/config.js";
+import * as N from "./narrative.js";
+import { itemFramePointers } from "../knowledge/figma.js";
 import { phaseCost } from "../engine/budget.js";
 import { getRunner } from "../agents/runner.js";
 import { notify } from "../notify/router.js";
@@ -196,7 +198,11 @@ export function reportHtml(lead: Task, w: any, parts: Task[]): string {
   const changeBlocks = repos.map((p) => {
     const ai = (w.changes ?? []).find((c: any) => c.repo === p.project_id) ?? (repos.length === 1 ? (w.changes ?? [])[0] : undefined);
     const files: { file: string; why: string }[] = ai?.files?.length ? ai.files : (p.data.changedFiles ?? []).map((f: string) => ({ file: f, why: "" }));
-    const reviews = Object.entries(p.data.reviews ?? {}).map(([k, v]: any) => `${k}: ${v.pass ? "passed" : "issues"}`).join(" · ") || "–";
+    // 3.7.2 (G-23): a Claude-led repository is reviewed by the ticket's independent checks – never an empty "–"
+    const reviews = Object.entries(p.data.reviews && !Array.isArray(p.data.reviews) ? p.data.reviews : {}).map(([k, v]: any) => `${k}: ${v.pass ? "passed" : "issues"}`).join(" · ")
+      || N.checkVerdicts(d).map((c) => `${c.checker}: ${c.verdict}`).join(" · ") || "no review recorded";
+    // a file with no recorded reason says so (G-23: the "Why" column was left empty)
+    for (const f of files) if (!String(f.why ?? "").trim()) f.why = "no reason recorded";
     // 3.3 (C5): only the pictures that prove a criterion (at most 6, desktop unless the change is for small screens) –
     // each captioned with the criterion it proves; how the app was signed in is said once
     const ss = p.data.screenshots;
@@ -225,7 +231,8 @@ ${shots ? `<h4>Screenshots</h4>${shots}` : p.data.screenshots && !p.data.screens
     : "";
   const evidence: { criterion: string; evidence: string }[] = d.criteriaEvidence ?? d.leadResult?.criteria ?? [];
   const gaps: string[] = d.leadResult?.gaps ?? [];
-  const evidenceHtml = evidence.length
+  const story = v37On("report") ? narrativeHtml(lead, w, parts, design) : undefined;
+  const evidenceHtml = story?.proof ? story.proof : evidence.length
     ? `<h2>Acceptance criteria – proof</h2><table><thead><tr><th>Criterion</th><th>Evidence</th></tr></thead><tbody>${evidence.map((e) => `<tr><td>${md(e.criterion)}</td><td>${md(e.evidence)}</td></tr>`).join("")}</tbody></table>${gaps.length ? `<p class="warn">Not done or not proven: ${gaps.map((g) => md(g)).join("; ")}</p>` : ""}`
     : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(key)} – ${esc(lead.title ?? "")}</title><style>
@@ -256,14 +263,19 @@ ul { margin: 4px 0 4px 18px; padding: 0; } li { margin: 2px 0; }
 <p class="summary">${md(w.summary ?? d.plan?.summary ?? "")}</p>
 <h2>What was asked</h2><p>${esc(w.asked ?? d.ticket?.title ?? "")}</p>
 ${criteria.length ? `<h4>Done when</h4><ul>${criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
-${decisions.length ? `<h2>Decisions</h2><ul>${decisions.slice(0, 20).map((x) => `<li>${md(x)}</li>`).join("")}</ul>` : ""}
+${story ? story.approach : ""}
+${story?.decisions ? story.decisions : decisions.length ? `<h2>Decisions</h2><ul>${decisions.slice(0, 20).map((x) => `<li>${md(x)}</li>`).join("")}</ul>` : ""}
 ${designHtml}
+${story ? story.walkthrough : ""}
 <h2>How the change works</h2>${flow ? `<div class="diagram">${flow}</div><p class="muted">Highlighted boxes were added or changed by this ticket.</p>` : ""}
 <p>${md(w.outcome ?? "")}</p>
 ${contract ? `<h3>Between the repositories</h3><div class="diagram">${contract}</div>` : ""}
 <h2>What changed</h2>${changeBlocks}
 ${evidenceHtml}
+${story ? story.checks : ""}
 ${integ}
+${story ? story.deploy : ""}
+${story ? story.warnings : ""}
 <h2>Pull requests</h2><ul>${prs.map((p) => `<li>${esc(p.repo)} – <a href="${esc(p.url)}">PR #${esc(p.number)}</a> (not merged)</li>`).join("") || "<li>Raised after your OK – this report was made before the PR question, with the screenshots above.</li>"}</ul>
 ${(w.followUps ?? []).length ? `<h2>Follow-ups</h2><ul>${w.followUps.map((x: string) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
 <h2>What happened</h2><div class="diagram">${tl}</div>
@@ -314,6 +326,57 @@ export function designOf(itemId: string): { approach: string; today: string; con
 }
 
 /** Build the report of a finished ticket (lead or single-repository task). Returns the PDF (or HTML) file. */
+/**
+ * 3.7.2 (G-22, G-23, G-31, G-37, G-38): the story sections, built from recorded data (report/narrative.ts) plus the
+ * writer's approach and walkthrough. The data wins over the writer: proof, decisions, verdicts and deploy changes are
+ * never the writer's words.
+ */
+export function narrativeHtml(lead: Task, w: any, parts: Task[], design?: { decisions: string }): { approach: string; walkthrough: string; decisions: string; proof: string; checks: string; deploy: string; warnings: string } {
+  const d = lead.data;
+  const repos = parts.length ? parts : [lead];
+  const approach = String(w.approach ?? "").trim() ? `<h2>How we approached it</h2><p>${md(w.approach)}</p>` : "";
+  // the walkthrough: each use-case / screen row with its screenshot and, when cached, its Figma frame side by side
+  const cover = N.screenshotCoverage(d, repos);
+  const steps: { row: string; step: string }[] = Array.isArray(w.walkthrough) ? w.walkthrough : [];
+  const figmaFor = (row: string) => {
+    const r = (d.rtm?.rows ?? []).find((x: any) => x.id === row);
+    if (!r) return undefined;
+    try {
+      const dir = path.join(aiwHome(), "cache", "figma", "images");
+      const ids = (String(r.text).match(/\b\d+[:-]\d+\b/g) ?? []).map((x) => x.replace(":", "-"));
+      const f = ids.length ? fs.readdirSync(dir).find((n) => ids.some((id) => n.includes(`_${id}_`))) : undefined;
+      return f ? path.join(dir, f) : undefined;
+    } catch { return undefined; }
+  };
+  const walk = cover.length ? `<h2>Walkthrough</h2>${cover.map((c) => {
+    const s = steps.find((x) => x.row === c.row)?.step ?? c.text;
+    const fig = figmaFor(c.row);
+    const pics = [c.image ? `<img src="${imgData(c.image)}" class="${fig ? "desk" : "only"}">` : "", fig ? `<img src="${imgData(fig)}" class="mob">` : ""].join("");
+    return `<figure><figcaption><b>${esc(c.row)}</b> – ${md(s)}</figcaption>${pics ? `<div class="shots">${pics}</div>${fig ? `<p class="muted">Left: the app · right: the Figma design</p>` : ""}` : `<p class="warn">No screenshot – ${esc(c.reason ?? "not captured")}</p>`}</figure>`;
+  }).join("")}` : "";
+  const dec = N.decisionsOf(design?.decisions ?? "", d);
+  const decisions = dec.length ? `<h2>Decisions</h2><table><thead><tr><th>Question</th><th>Decision</th><th>Who decided</th></tr></thead><tbody>${dec.slice(0, 40).map((x) => `<tr><td>${md(x.question)}</td><td>${md(x.answer)}</td><td>${esc(x.who)}</td></tr>`).join("")}</tbody></table>` : "";
+  const rows = N.proofRows(d);
+  const proof = rows.length ? `<h2>Proof per requirement</h2><table><thead><tr><th>Id</th><th>Requirement</th><th>Proven by</th><th>Status</th></tr></thead><tbody>${rows.map((r) => `<tr><td><b>${esc(r.id)}</b></td><td>${md(r.text)}${r.criteria.length ? `<br><span class="muted">${esc(r.criteria.join(" · "))}</span>` : ""}</td><td>${r.evidence.length ? r.evidence.map((e) => md(e)).join("<br>") : "–"}</td><td class="${r.status === "proven" ? "" : "warn"}">${esc(r.status)}</td></tr>`).join("")}</tbody></table>` : "";
+  const v = N.checkVerdicts(d);
+  const checks = v.length ? `<h2>Independent checks</h2><table><thead><tr><th>Checker</th><th>Verdict</th><th>Findings</th><th>Judged commit</th></tr></thead><tbody>${v.map((c) => `<tr><td>${esc(c.checker)}</td><td class="${c.verdict === "pass" ? "" : "warn"}">${esc(c.verdict)}</td><td>${c.findings}</td><td><code>${esc(c.commit)}</code></td></tr>`).join("")}</tbody></table>${d.verifyAccepted?.findings?.length ? `<p class="warn">Accepted by ${esc(d.verifyAccepted.by ?? "you")}: ${esc(d.verifyAccepted.findings.map((f: any) => f.description).join("; "))}</p>` : ""}` : "";
+  const dc = N.deployChanges(repos);
+  const deploy = `<h2>What changes on deploy</h2>${dc.length ? `<ul>${dc.map((x) => `<li><b>${esc(x.repo)}</b> · ${esc(x.kind)}: ${md(x.what)}</li>`).join("")}</ul>` : `<p>Nothing beyond the code itself (no migration, configuration, dependency, schedule or permission change found in the diff).</p>`}`;
+  const sib = d.siblings;
+  const sibLines = sib ? [...(sib.migrations ?? []).map((m: any) => `Migration clash with ${m.sibling}: ${m.ours} vs ${m.theirs} (${m.why})`), ...(sib.conflicts ?? []).map((c: any) => `Merge conflict with ${c.sibling}: ${c.files.join(", ")}`), ...((sib.order ?? []).length > 1 ? [`Merge order: ${sib.order.join(" → ")}`] : [])] : [];
+  const keys = [...new Set(itemFramePointers(lead).map((p) => p.fileKey))];
+  const sus = N.suspiciousContent([{ where: "the ticket", text: `${d.ticket?.description ?? ""}\n${(d.ticket?.comments ?? []).map((c: any) => c.body).join("\n")}` }, ...N.figmaTexts(path.join(aiwHome(), "cache", "figma"), keys)]);
+  const warn = [...sibLines, ...sus];
+  const warnings = warn.length ? `<h2>Warnings</h2><ul>${warn.map((x) => `<li class="warn">${md(x)}</li>`).join("")}</ul>` : "";
+  return { approach, walkthrough: walk, decisions, proof, checks, deploy, warnings };
+}
+
+/** The aiw-report skill text (front matter removed); "" when the lead kit is not found. */
+export function reportSkill(): string {
+  const dir = process.env.AIW_LEAD_KIT ?? path.join(serviceRoot(), "..", "lead-kit");
+  try { return fs.readFileSync(path.join(dir, "skills", "aiw-report", "SKILL.md"), "utf8").replace(/^---[\s\S]*?---\s*/, "").trim(); } catch { return ""; }
+}
+
 export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; pdf: boolean; summary: string; error?: string; writer?: any; inputHash?: string }> {
   const lead = getTask(ctx.task.id) ?? ctx.task;
   // a two-repository ticket – the fixed lead or the Claude session (23 Nov: dev-claude parts were left out)
@@ -334,6 +397,12 @@ export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; p
     // 2.6 (C3): each repository's PR text is its real description (a Claude-led part's plan summary is only the title)
     repositories: repos.map((p) => ({ repo: p.project_id, summary: p.data.implementation?.summary ?? p.data.plan?.summary, prTitle: p.data.report?.title, prText: p.data.report?.body ? truncate(String(p.data.report.body), 2500) : undefined, files: (p.data.changedFiles ?? []).slice(0, 40), planFiles: p.data.plan?.files ?? [], tests: testsText(p) })),
     prs: d.prs ?? (d.pr ? [d.pr] : []),
+    // 3.7.2: the ticket map (ids kept – G-31), who decided what (G-22), and the use-case rows the walkthrough follows
+    ...(v37On("report") ? {
+      ticketMap: (d.rtm?.rows ?? []).map((r: any) => ({ id: r.id, kind: r.kind, text: r.text, criteria: r.criteria, leftOut: !!r.outOfScope })),
+      decisionsWithWho: N.decisionsOf(design?.decisions ?? "", d),
+      deploy: N.deployChanges(repos),
+    } : {}),
   };
   let w: any = {};
   // 2.8: the report made before the PR question is re-rendered after the PR with its links – the writer is called again
@@ -343,7 +412,8 @@ export async function buildTicketReport(ctx: StepCtx): Promise<{ file: string; p
   const prev = d.ticketReport;
   if (prev?.inputHash === inputHash && prev?.writer && typeof prev.writer === "object") w = prev.writer;
   else try {
-    w = (await ctx.agent("report-writer", `## The finished ticket\n${JSON.stringify(input, null, 1)}`, { maxTurns: 3 })).data ?? {};
+    const guide = v37On("report") ? reportSkill() : "";
+    w = (await ctx.agent("report-writer", `${guide ? `## How to write it (skill aiw-report)\n${guide}\n\n` : ""}## The finished ticket\n${JSON.stringify(input, null, 1)}`, { maxTurns: 3 })).data ?? {};
   } catch (e: any) {
     w = { summary: d.plan?.summary ?? "", asked: d.ticket?.title ?? "", outcome: "", changes: [], flow: { nodes: [], edges: [] }, followUps: [], error: e.message };
   }

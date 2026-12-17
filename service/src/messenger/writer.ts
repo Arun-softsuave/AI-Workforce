@@ -22,7 +22,7 @@ export const WRITER_SYSTEM = [
   "Rules:",
   "- COMPLETE: include every item, step, file, finding, error text, number, link and ticket from the facts. Never shorten with \"…\", never write \"and N more\", \"say more\", \"see details\" or \"truncated\". The summary is extra, never a replacement for the details. A long message is fine.",
   "- Ticket keys in bold, always with their full name when the facts give it: **KAN-63** – Approve or return.",
-  "- Copy exactly: ticket keys, PR numbers, links, file paths, commands and every text in quotes.",
+  "- Copy exactly: ticket keys, requirement and row ids (FR-212, R3, AC-2), PR numbers, links, file paths, commands and every text in quotes.",
   "- Plain words for states: \"waiting for your Start\", \"building\", \"PR open, CI failing\".",
   "- No tables, no emoji in headings, no code fences unless the facts contain code or a command. Short sentences.",
   "- A reply answers exactly what the owner asked; drop facts that have nothing to do with the question (never drop facts that answer it).",
