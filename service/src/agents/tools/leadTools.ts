@@ -6,6 +6,7 @@ import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } fro
 import { getTask, mergeData, type Task } from "../../engine/tasks.js";
 import { truncate } from "../../core/util.js";
 import { loadSettings, judgmentOn, getProject, v37On, type Settings } from "../../core/config.js";
+import { diskWatch } from "../../engine/preflight.js";
 import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engine/rtm.js";
 
 /**
@@ -600,8 +601,11 @@ export const HELPER_SHARED_TOOLS = new Set(["design_doc_outline", "design_doc_se
 function withInbox(taskId: string, r: Reply): Reply {
   let inbox: InboxItem[] = [];
   try { inbox = takeLeadInbox(taskId); } catch { /* the inbox is best effort */ }
-  if (!inbox.length) return r;
-  const extra = inbox.map((m) => inboxText(m)).join("");
+  // 3.7 (G-30): the disk watch – below the floor the lead is told to stop and ask the user, before ENOSPC
+  let disk: string | undefined;
+  try { if (v37On("preflight")) disk = diskWatch(); } catch { /* best effort */ }
+  if (!inbox.length && !disk) return r;
+  const extra = inbox.map((m) => inboxText(m)).join("") + (disk ? `\n\n${disk}` : "");
   return { content: [...r.content.slice(0, -1), { type: "text", text: `${r.content[r.content.length - 1]?.text ?? ""}${extra}` }] };
 }
 

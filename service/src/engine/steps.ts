@@ -1034,7 +1034,20 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
     if (dirty) { out.push(`## ${p.project_id}\nNot run: uncommitted changes – commit first (CI runs the committed code):\n${truncate(dirty, 800)}`); allOk = false; continue; }
     const ctx = { task: p, project, settings: loadSettings(), params: {}, save: (x: Record<string, any>) => { mergeData(p.id, x); ctx.task = getTask(p.id)!; return ctx.task; } } as unknown as StepCtx;
     // 3.5 (11 Dec): workflow.localCi "quick" – the quick check (minutes); the full CI runs on GitHub after the PR
-    if (localCiMode(ctx.settings) === "quick") { const q = await quickLeadCheck(ctx, wt, lead); out.push(q.text); allOk &&= q.ok; continue; }
+    if (localCiMode(ctx.settings) === "quick") {
+      // 3.7 (G-24): the quick check also checks what the PR will be – the latest base first (it was only done in full mode,
+      // so a branch could fall days behind and conflict only on GitHub)
+      if (v37On("preflight", ctx.settings)) {
+        const sync = await syncBaseForLead(ctx, wt);
+        if (sync.conflict?.length || sync.why) {
+          out.push(`## ${p.project_id}\nNot run: the latest ${sync.baseBranch} ${sync.conflict?.length ? `conflicts with this branch in ${sync.conflict.slice(0, 10).join(", ")}${sync.conflict.length > 10 ? ", …" : ""}` : `could not be merged in (${sync.why})`}. Merge origin/${sync.baseBranch} into the branch yourself, resolve it (keep both sides' intent; a migration goes after the base's newest), run the affected tests, commit, then call ci_checks.`);
+          allOk = false; continue;
+        }
+        if (sync.moved) out.push(`## ${p.project_id}\nBrought in the latest ${sync.baseBranch} first (it had moved).`);
+        if (sync.fetchFailed) out.push(`## ${p.project_id}\nCould not fetch the latest ${sync.baseBranch} (${truncate(sync.fetchFailed, 120)}) – checked against this computer's copy.`);
+      }
+      const q = await quickLeadCheck(ctx, wt, lead); out.push(q.text); allOk &&= q.ok; continue;
+    }
     const before = (p.data.leadCi ?? {}) as { ok?: boolean; head?: string; failures?: CiFailure[]; failedJobs?: string[]; failedOnly?: { ok?: boolean; head?: string }; fullRefused?: string };
     const fixable = (before.failures ?? []).filter((f) => !f.person);
     const notes: string[] = [];

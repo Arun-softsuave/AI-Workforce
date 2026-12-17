@@ -359,7 +359,8 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     // 3.6.0-A (gap 14): the reviewer and the ci-fixer judge / fix against the team's rules too
     const needsRules = builder || name === "reviewer" || name === "ci-fixer";
     const model = builder && cheapBuilders ? "sonnet" : a.model;
-    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
+    const budget = mode !== "chat" && (builder || name === "ci-fixer") && v37On("preflight") ? `\n\n${HELPER_BUDGET_RULE}` : "";
+    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
@@ -382,6 +383,21 @@ export function builderCheatSheet(cards?: { repo: string; card: string }[]): str
     "Read related files in ONE call (several Read calls in one message), and make all edits to one file before moving on – every extra call re-reads your whole conversation.",
   ].join("\n");
 }
+
+/**
+ * 3.7 (G-29): a helper's context is its cost – every call re-reads all of it (KAN-127: 155M tokens, mostly long-lived
+ * helpers). One layer per task, and a hand-back instead of growing past the budget; the lead relaunches from the note.
+ */
+export const HELPER_BUDGET_RULE = [
+  "## Budget (keep your context small)",
+  "- Work on ONE layer of ONE repository (e.g. the model + migration, or the API, or one screen). If the task spans more, do the first layer and hand back the rest.",
+  "- About 60,000 tokens of context is your budget (roughly 40 tool calls, or 25 file reads). Before you pass it: commit what works, then STOP and return a hand-back:",
+  "  HANDBACK: done=<what is finished>; commit=<sha>; next=<the exact next step>; files=<files the next helper must read>; open=<anything unsure>.",
+  "- Never re-read a file you already read in this task; read related files in one message.",
+].join("\n");
+
+/** 3.7 (G-29): the lead's rule for helpers that handed back – a fresh helper resumes from the note, never re-does the work. */
+export const HELPER_RESUME_RULE = "Helpers: give each one ONE layer of ONE repository. When a helper returns a HANDBACK, start a FRESH helper with only that note (done, commit, next, files) – it continues from the commit; never resume or repeat the old helper's whole task.";
 
 /** 3.7 (G-16 / G-27): the Figma read tool and the helpers that build or check UI. */
 export const FIGMA_TOOL = "mcp__lookup__figma_get_design";
@@ -918,6 +934,7 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
     machineRule(),
+    v37On("preflight") ? HELPER_RESUME_RULE : "",
     ciFactsBlock(parts, designFolders(design)),
     news,
     handoffBlock(lead.id),
@@ -1435,6 +1452,13 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       }
     }
     if (!lead.data.targets?.length) ctx.save({ targets });
+    // 3.7 (G-30): room on disk for this ticket next to the running ones, and git present – before any workspace is made
+    if (v37On("preflight", ctx.settings) && !partsOf(lead.id).length) {
+      const { preflight } = await import("../preflight.js");
+      const pf = preflight(targets);
+      ctx.save({ preflight: { at: new Date().toISOString(), freeBytes: pf.freeBytes, needBytes: pf.needBytes, running: pf.running, problems: pf.problems } });
+      if (!pf.ok) return { status: "pause", reason: `Can't start this ticket on this computer yet: ${pf.problems.join("; ")}. Then reply \`resume ${lead.source_ref ?? lead.id}\`.` };
+    }
     // 2.4 (L2, L3, L6): what the pipeline gathered before planning – the ticket's Figma frames, the documents it links
     // and its epic's goal – gathered ONCE here, so the lead and every later session start with it
     if (!lead.data.leadInputsAt) {
