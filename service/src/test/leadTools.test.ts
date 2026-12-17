@@ -18,7 +18,7 @@ const mk = (itemId = "LEAD-1", taskId = "task-lead-1") => {
 test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
-  assert.equal(names.length, 19);   // 2.6.7: + ci_checks; 3.1: + request_info, flag_situation; 3.3.3: + ci_checks_result; 3.5.1: + accept_failures
+  assert.equal(names.length, 20);   // 2.6.7: + ci_checks; 3.1: + request_info, flag_situation; 3.3.3: + ci_checks_result; 3.5.1: + accept_failures; 3.7: + requirements_map
   for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "finish", "send_teams", "queue_change"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
   assert.match(LEAD_TOOLS_RULE, /END YOUR TURN/);
@@ -145,5 +145,7 @@ test("messages sent while the session works reach it in the next tool reply, onc
   await h.queue_change({ text: "add a CSV export" });
   assert.deepEqual(getTask(t.id)!.data.leadInbox, []);
   queueLeadMessage(t.id, "status?");
-  assert.match(text(await h.finish({ summary: "done", criteria: [] })), /^Recorded\. End your turn now\.\n\nNew message from the user .*: status\?$/);
+  process.env.AIW_V37_OFF = "rtm";   // this test is about the inbox, not the ticket map (release370.test.ts covers the map)
+  try { assert.match(text(await h.finish({ summary: "done", criteria: [] })), /^Recorded\. End your turn now\.\n\nNew message from the user .*: status\?$/); }
+  finally { delete process.env.AIW_V37_OFF; }
 });

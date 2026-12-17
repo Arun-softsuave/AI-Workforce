@@ -456,7 +456,7 @@ export function parseGeneric(raw: string, code?: number): Compact {
   const c = { tool: "command", ok, passed: 0, failed: ok ? 0 : 1, skipped: 0, failures: [] as CompactFailure[] };
   // 3.5.1 (L31): a summary line with counts ("12 passed, 1 skipped in 3.2s", "Tests: 4 passed") is shown on OK too
   const summary = [...lines].reverse().find((l) => /\b\d+\s+(passed|failed|errors?|skipped|tests?)\b/i.test(l))?.replace(/^[=\-\s]+|[=\-\s]+$/g, "").slice(0, 200);
-  return { ...c, text: `${ok ? `command: OK${summary ? ` – ${summary}` : ""}` : `command: failed${code !== undefined ? ` (exit code ${code})` : ""}`}${extra ? `\n${extra}` : ""}`.slice(0, TEXT_MAX) };
+  return { ...c, text: `${ok ? `command: OK${summary ? ` – ${summary}` : " – no test counts in the output: exit code 0 only, not proof of which tests ran"}` : `command: failed${code !== undefined ? ` (exit code ${code})` : ""}`}${extra ? `\n${extra}` : ""}`.slice(0, TEXT_MAX) };
 }
 
 /** Pick the parser for this output, or undefined when none recognises it. */

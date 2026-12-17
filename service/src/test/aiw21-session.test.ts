@@ -87,6 +87,7 @@ test("§3 the plan is refused until fresh reviewers read the design document; th
     await h.goldfish_review({});
     assert.equal(getTask(t.id)!.data.goldfishReview.rounds, GOLDFISH_MAX_ROUNDS);
     assert.match(text(await h.goldfish_review({})), /Round limit reached/);
+    await h.requirements_map({ rows: [{ id: "R1", text: "Large refunds need a manager", kind: "rule", criteria: ["A refund over the limit waits for a manager"] }] });
     const ok = text(await h.request_plan_approval({ summary: "Refund limit", plan: "1. Check the limit in refund.ts" }));
     assert.match(ok, /Plan sent for approval/);
     assert.equal((holder as LeadHolder).outcome?.kind, "plan");

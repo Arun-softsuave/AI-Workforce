@@ -157,8 +157,8 @@ test("3.5.1 (L33): the loop guard counts the same failing tests, not the same wo
   set("job one"); assert.ok(finishGate(lead.id, [getTask(part.id)!]).refuse);
   set("job two – other words"); assert.ok(finishGate(lead.id, [getTask(part.id)!]).refuse);
   set("job three"); const g = finishGate(lead.id, [getTask(part.id)!]);
-  assert.equal(g.refuse, undefined, "third time the same tests: recorded as NOT PROVEN instead of a fourth loop");
-  assert.ok(g.gaps.some((x) => /NOT PROVEN/.test(x)));
+  // 3.7 (G-21): the third time the same tests fail, the lead is told to ask the person instead of being let through
+  assert.match(g.refuse ?? "", /Still not proven after 3 tries/, "counted by the failing tests, not the wording");
 });
 
 test("3.5.1 (L31): failing ids are unique, sorted and skip people's checks", () => {

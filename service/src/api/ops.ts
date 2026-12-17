@@ -48,7 +48,7 @@ const STEP_LABEL: Record<string, string> = {
   requirements_interview: "asking you about the requirements", requirements_confirm: "waiting for you to confirm the requirements",
   requirements_handoff: "handing over to planning",
   understand: "reading the ticket and the code of every repository", contract: "agreeing how the repositories connect",
-  lead_plan: "planning every repository", run_parts: "building the repositories", integration_check: "checking the repositories fit together",
+  lead_plan: "planning every repository", run_parts: "building the repositories", integration_check: "checking the repositories fit together", ticket_verify: "independent checks of the ticket",
   publish_parts: "raising the PRs", part_ready: "done – waiting for the other repositories",
   existing_work: "checking whether it is already in the code",
   self_review: "writing the self-review report",
@@ -138,7 +138,7 @@ const STEP_MINUTES: Record<string, [number, number]> = {
   run_parts: [15, 45], implement_test: [10, 30], reviews: [3, 8], prepublish: [1, 3], report: [1, 2],
   integration_check: [3, 8], requirements_interview: [1, 3],
   // Claude-led tickets: the lead's turns (understand + plan, or build + review + verify) and the parts' final checks
-  claude_setup: [1, 3], claude_lead: [10, 60], claude_handback: [3, 10],
+  claude_setup: [1, 3], claude_lead: [10, 60], claude_handback: [3, 10], ticket_verify: [5, 20],
 };
 
 /** "Plan in about 5–12 min" while it is working; nothing when it is waiting for you. */

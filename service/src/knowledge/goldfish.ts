@@ -225,12 +225,33 @@ export function goldfishPrompt(itemId: string, check: GoldfishCheck, roots: { id
   const ask = check === "readiness"
     ? "Could you build this right the first time from only this document and these files? Restate it, then list your questions (empty when ready)."
     : "What will go wrong if this is built exactly as written? List the real problems (empty when it passes).";
+  // 3.7 (G-07, G-14): the ORIGINAL ticket and the lead's ticket map – so a line the plan dropped is found by someone who
+  // never saw the lead's reasoning. A dropped line is a question the USER answers, never one the lead settles alone.
+  const ticket = ticketAndMap(itemId, d);
   return [
-    `Design document v${doc.version}. It is everything you know about this work.`,
+    `Design document v${doc.version}. It is everything you know about this work${ticket ? ", together with the original ticket below" : ""}.`,
     untrusted(`design-doc:${itemId}`, sections),
+    ...(ticket ? [ticket] : []),
     `## Files the document names\n${fileText}`,
-    `## Your check\n${ask}`,
+    `## Your check\n${ask}${ticket ? "\nAlso compare the ORIGINAL ticket with the ticket map: every use-case step, UI expectation, edge case and rule of the ticket must be a row with a criterion, or a row marked LEFT OUT. A ticket line that is missing, or a criterion that doesn't really prove its row, is a finding (kind \"product\" when leaving it out changes what the user gets)." : ""}`,
   ].join("\n\n");
+}
+
+/** The original ticket text (title, description, acceptance criteria) and the ticket map, for the fresh reviewers. */
+export function ticketAndMap(itemId: string, d: DatabaseSync = db()): string {
+  try {
+    const row = d.prepare("SELECT title, data FROM tasks WHERE id=?").get(itemId) as { title?: string; data?: string } | undefined;
+    if (!row) return "";
+    const data = JSON.parse(row.data || "{}");
+    const k = data.ticket ?? {};
+    const crit = Array.isArray(k.criteria) ? k.criteria.join("\n") : String(k.criteria ?? k.acceptance ?? "");
+    const text = [row.title ?? k.title ?? "", String(k.description ?? ""), crit].filter((x) => String(x).trim()).join("\n\n");
+    if (!text.trim()) return "";
+    const map = data.rtm?.rows?.length
+      ? data.rtm.rows.map((r: any) => `- ${r.id} [${r.kind}] ${r.text}${r.outOfScope ? " – LEFT OUT" : ""}${r.criteria?.length ? ` → ${r.criteria.join(" | ")}` : " → (no criterion)"}`).join("\n")
+      : "(the lead has not written a ticket map)";
+    return `## The original ticket\n${untrusted(`ticket:${itemId}`, truncate(text, 12_000))}\n\n## The lead's ticket map\n${map}`;
+  } catch { return ""; }
 }
 
 // ------------------------------------------------------------------ goldfish answers → questions

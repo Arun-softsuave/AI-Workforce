@@ -188,19 +188,24 @@ test("handoff gate: with one session per phase the plan and the finish wait for 
   try {
     const { lead: t } = lead("N-4");
     const holder: LeadHolder = {};
-    const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder, requireHandoff: true });
+    const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder, requireHandoff: true, requireRtm: true });
     assert.match(handoffGate(t.id, "plan") ?? "", /write the handoff note first/);
     assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /Not recorded: write the handoff note first/);
     assert.equal(holder.outcome, undefined);
     assert.match(text(await h.handoff_note({ text: "- Chose a column. Rejected JSON (no index)." })), /plan phase saved/);
+    // 3.7: the plan also needs a complete ticket map
+    assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /ticket map is not complete/);
+    await h.requirements_map({ rows: [{ id: "R1", text: "Orders keep a note", kind: "data", criteria: ["A note is saved with the order"] }] });
     assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /Plan sent for approval/);
     // build phase: finish waits for the build note
     mergeData(t.id, { lead: { phase: "build" } });
-    const h2 = leadToolHandlers({ taskId: t.id, itemId: t.id, holder: {}, requireHandoff: true });
+    const h2 = leadToolHandlers({ taskId: t.id, itemId: t.id, holder: {}, requireHandoff: true, requireRtm: true });
     assert.match(text(await h2.finish({ summary: "done", criteria: [] })), /Not recorded/);
     await h2.handoff_note({ text: "- PR fixes: the 500-char limit is enforced in the schema and the DB." });
     assert.equal(latestHandoff(t.id, "build")?.phase, "build", "the phase comes from the ticket");
-    assert.match(text(await h2.finish({ summary: "done", criteria: [] })), /Recorded/);
+    // 3.7: every criterion of the map needs evidence
+    assert.match(text(await h2.finish({ summary: "done", criteria: [] })), /A note is saved with the order/);
+    assert.match(text(await h2.finish({ summary: "done", criteria: [{ criterion: "A note is saved with the order", evidence: "tests/test_notes.py::test_saved passed" }] })), /Recorded/);
     // without the switch (single session, fix turns, tests of other behaviour) nothing is gated
     const free: LeadHolder = {};
     const { lead: u } = lead("N-5");

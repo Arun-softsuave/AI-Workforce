@@ -4,7 +4,7 @@ import { getRunner, type Runner } from "../agents/runner.js";
 import { wrapUntrusted } from "../policy/untrusted.js";
 import { effective } from "../policy/directives.js";
 import { decide } from "../policy/gate.js";
-import { resolveReply, type Question } from "../core/questions.js";
+import { resolveReply, dropsOf, type Question } from "../core/questions.js";
 import { searchBrain, queryTerms } from "../brain/index.js";
 import { readRulesCard } from "../brain/rulesCard.js";
 import { loadCodeMap, findInMap } from "../brain/codemap.js";
@@ -297,7 +297,8 @@ export function recordAnswers(itemId: string, asked: Array<Question & { recommen
   if (!qs.length) return { ok: true, decisions: [] };
   if (isDelegation(reply)) {
     const decisions = qs.map((q) => {
-      const pick = q.recommended || q.options[0];
+      // 3.7 (G-10): never an option that drops part of the ticket
+      const pick = q.recommended || q.options.find((o) => !dropsOf(o).length);
       return pick
         ? recordFor(itemId, scope, { question: q.question, answer: pick, source: "delegated", confidence: "high", evidence: [{ source: "user", quote: truncate(reply, 120) }] })
         : recordFor(itemId, scope, { question: q.question, answer: "Decided by the agent from the code (you said: you decide).", source: "delegated", confidence: "medium", evidence: [{ source: "user", quote: truncate(reply, 120) }] });
@@ -315,6 +316,17 @@ export function recordAnswers(itemId: string, asked: Array<Question & { recommen
     question: q.question, answer: byQ.get(q.question.trim()) ?? reply.trim(), source: "user", confidence: "high", evidence: [{ source: "user", quote: truncate(reply, 120) }],
   })).filter((d): d is Decision => !!d);
   return { ok: true, decisions };
+}
+
+/**
+ * 3.7 (G-12): record answers that are already one per question, each with its true source – "user" (the user chose or
+ * wrote it) or "delegated" (the user said "you decide" and the plugin took the scope-keeping recommendation). Never the
+ * same reply string under every question.
+ */
+export function recordAnswerList(itemId: string, list: { question: string; answer: string; source: "user" | "delegated" }[], reply: string, scope: DecisionScope = "item"): Decision[] {
+  return list.filter((x) => x.question?.trim() && x.answer?.trim()).map((x) => recordFor(itemId, scope, {
+    question: x.question, answer: x.answer, source: x.source, confidence: "high", evidence: [{ source: "user", quote: truncate(reply, 120) }],
+  })).filter((d): d is Decision => !!d);
 }
 
 // ------------------------------------------------------------------ C5: ticket, PRD and Figma disagree

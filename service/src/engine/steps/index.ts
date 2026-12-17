@@ -27,6 +27,7 @@ import { SELF_REVIEW_STEPS } from "./selfReview.js";
 import { CLAUDE_STEPS } from "./claudeLead.js";
 import { CLAUDE_FIX_STEPS } from "./claudeFix.js";
 import { CRITERIA_VERIFY_STEPS } from "./criteriaVerify.js";
+import { TICKET_VERIFY_STEPS, TICKET_CHECKER_AGENT } from "./ticketVerify.js";
 import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
 import { GOLDFISH_AGENTS } from "../../knowledge/goldfish.js";
 import { KNOWLEDGE_AGENT } from "../../knowledge/askDesk.js";
@@ -43,6 +44,8 @@ export const WAVE4_AGENTS: Record<string, AgentDef> = {
   auditor: AUDITOR_AGENT,
   "gap-analyst": GAP_ANALYST_AGENT,
   "review-learner": REVIEW_LEARNER,
+  // 3.7: the independent checkers of a finished Claude-led ticket (instructions from the lead-kit skill aiw-verify)
+  "ticket-checker": TICKET_CHECKER_AGENT,
   knowledge: { ...KNOWLEDGE_AGENT, tools: [] },
   distiller: { ...DISTILLER, effort: "low", maxTurns: 1, tools: [] },
 };
@@ -69,6 +72,8 @@ export const AFTER_PR_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
   // 2.0 slice: the Ticket Lead (one Claude session per ticket) – playbooks/dev-claude.yaml
   ...CLAUDE_STEPS,
   ...CLAUDE_FIX_STEPS,
+  // 3.7: independent checkers after the build (G-15 / G-25)
+  ...TICKET_VERIFY_STEPS,
 };
 
 export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS, EXISTING_WORK_STEPS, CROSS_CONTRACT_STEPS, LIVE_VERIFY_STEPS, CRITERIA_VERIFY_STEPS, SELF_REVIEW_STEPS };

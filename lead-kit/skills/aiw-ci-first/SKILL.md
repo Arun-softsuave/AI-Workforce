@@ -46,3 +46,8 @@ TESTS. Read it before you plan or write code. Never guess what CI runs; it is th
 ## 4. Evidence
 Every claim of "passes" is a command that ran, its result, and the commit it ran on (the head sha). finish is refused
 until ci_checks passed on every changed repository's current commit; what only GitHub's CI checks is named as such.
+
+## 5. Repo-wide rules
+- Quick CI runs every guard test found and every test importing a module you changed. Read what the guard tests
+  enforce before coding (enum mappings, component boundaries, registries).
+- Say "quick CI passed (n of N test files)", never "CI passed". "Pre-existing" needs the base-commit run.

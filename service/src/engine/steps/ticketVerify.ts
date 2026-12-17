@@ -1,0 +1,176 @@
+/**
+ * 3.7 (G-15, G-19, G-25, G-21, G-13, G-20, G-35) – the independent verify step of a Claude-led ticket.
+ *
+ * The session that built the work no longer grades it. After the handback, FRESH checker sessions – reviewer,
+ * reachability, criteria – get the ORIGINAL ticket, the ticket map, the design document, the Figma pointers and every
+ * repository's diff (never the lead's opinion), and can read the code. Their instructions live in the lead-kit skill
+ * aiw-verify (an .md file – changed without a release). Code only:
+ *  - stores each verdict as data (data.reviews: checker, verdict, findings, the commits it judged),
+ *  - sends a `fail` or an open major / blocker finding back to the ticket's session, then runs the checkers again on
+ *    the new commits (a pass counts only for the commits it judged),
+ *  - after two rounds asks the user: fix once more, or accept the findings (listed in the PR).
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { StepCtx, StepResult } from "../steps.js";
+import type { AgentDef } from "../../agents/catalog.js";
+import { untrusted } from "../../agents/runner.js";
+import { truncate } from "../../core/util.js";
+import { serviceRoot } from "../../core/paths.js";
+
+export const CHECKERS = ["reviewer", "reachability", "criteria"] as const;
+export type Checker = (typeof CHECKERS)[number];
+export interface Finding { severity: "blocker" | "major" | "minor"; repo?: string; row?: string; description: string; fix?: string; evidence?: string }
+export interface Review { checker: Checker; verdict: "pass" | "fail"; findings: Finding[]; evidence: string[]; commits: Record<string, string>; round: number; at: string }
+
+export const VERIFY_ROUNDS = 2;
+
+const str = { type: "string" };
+const obj = (properties: Record<string, unknown>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+export const TICKET_CHECKER_AGENT: AgentDef = {
+  tier: "large",
+  system: "You are an independent checker of a finished ticket. Follow the instructions in the prompt exactly.",
+  schema: obj({
+    verdict: { type: "string", enum: ["pass", "fail"] },
+    summary: str,
+    findings: { type: "array", items: obj({ severity: { type: "string", enum: ["blocker", "major", "minor"] }, repo: str, row: str, description: str, fix: str, evidence: str }) },
+    evidence: { type: "array", items: str },
+  }),
+  tools: ["Read", "Grep", "Glob"],
+  maxTurns: 40,
+  effort: "high",
+};
+
+/** The checker's instructions from the lead-kit skill aiw-verify: the shared severity part plus its own section. */
+export function checkerInstructions(checker: Checker, file = skillFile()): string {
+  let text = "";
+  try { text = fs.readFileSync(file, "utf8").replace(/^---[\s\S]*?---\s*/, ""); } catch { /* fallback below */ }
+  const section = (name: string) => {
+    const m = new RegExp(`^## ${name}\\s*$([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, "mi").exec(text);
+    return m ? m[1].trim() : "";
+  };
+  const severity = section("Severity \\(all checkers\\)") || "blocker/major block; minor never blocks; \"could not check\" is major.";
+  const own = section(checker) || `Check the change as the ${checker} checker against the ORIGINAL ticket and its map.`;
+  return `# Severity\n${severity}\n\n# Your job (${checker})\n${own}\n\nverdict = "fail" when any finding is blocker or major. row = the ticket-map row id it concerns, or "". Never modify files.`;
+}
+
+function skillFile(): string {
+  const dir = process.env.AIW_LEAD_KIT ?? path.join(serviceRoot(), "..", "lead-kit");
+  return path.join(dir, "skills", "aiw-verify", "SKILL.md");
+}
+
+/** Findings that block: blocker / major, or any finding of a "fail" verdict with no severity given. */
+export function blockingFindings(reviews: Review[]): (Finding & { checker: Checker })[] {
+  const out: (Finding & { checker: Checker })[] = [];
+  for (const r of reviews) {
+    const real = r.findings.filter((f) => f.severity !== "minor");
+    for (const f of real) out.push({ ...f, checker: r.checker });
+    if (r.verdict === "fail" && !real.length) out.push({ severity: "major", description: `${r.checker} said "fail" without a specific finding`, checker: r.checker });
+  }
+  return out;
+}
+
+/** Did every checker pass on exactly these commits? (G-25: a pass on an older commit does not count) */
+export function passedAt(reviews: Review[] | undefined, heads: Record<string, string>): boolean {
+  if (!reviews?.length) return false;
+  const latest = CHECKERS.map((c) => [...reviews].reverse().find((r) => r.checker === c));
+  return latest.every((r) => !!r && r.verdict === "pass" && !blockingFindings([r]).length && Object.entries(heads).every(([k, v]) => r.commits[k] === v));
+}
+
+function cleanReview(checker: Checker, data: any, commits: Record<string, string>, round: number): Review {
+  const findings: Finding[] = (Array.isArray(data?.findings) ? data.findings : []).map((f: any) => ({
+    severity: ["blocker", "major", "minor"].includes(f?.severity) ? f.severity : "major",
+    repo: String(f?.repo ?? "").trim() || undefined, row: String(f?.row ?? "").trim() || undefined,
+    description: String(f?.description ?? "").trim(), fix: String(f?.fix ?? "").trim() || undefined, evidence: String(f?.evidence ?? "").trim() || undefined,
+  })).filter((f: Finding) => f.description);
+  return { checker, verdict: data?.verdict === "pass" ? "pass" : "fail", findings, evidence: (Array.isArray(data?.evidence) ? data.evidence : []).map(String).slice(0, 40), commits, round, at: new Date().toISOString() };
+}
+
+/** What the lead claims as evidence, and what the quick CI really ran (ids, counts) – the criteria checker verifies it. */
+function evidenceBlock(d: any, parts: { project_id: string; data: any }[]): string {
+  const claimed = (d.criteriaEvidence ?? []).map((c: any) => `- ${c.criterion}\n  evidence claimed: ${c.evidence}`).join("\n") || "(the lead gave none)";
+  const ci = parts.map((p) => {
+    const lc = p.data.leadCi ?? {};
+    return `- ${p.project_id}: ${lc.ok ? "quick CI passed" : lc.ok === false ? "quick CI FAILED" : "no quick CI result"}${lc.head ? ` at ${String(lc.head).slice(0, 8)}` : ""}${lc.counts ? ` – ${JSON.stringify(lc.counts)}` : ""}${lc.passedIds?.length ? `\n  passed test ids (sample): ${lc.passedIds.slice(0, 40).join(", ")}` : ""}`;
+  }).join("\n");
+  return `## The lead's claimed evidence (verify it – read each named test and check it really proves its criterion)\n${claimed}\n\n## What the quick CI ran\n${ci}`;
+}
+
+export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
+  const { v37On } = await import("../../core/config.js");
+  if (!v37On("verify", ctx.settings)) return { status: "ok", note: "independent verify switched off (workflow.v37.verify)" };
+  const S = await import("../steps.js");
+  const sup = await S.superviseParts(ctx);
+  if (sup.status !== "ok") return sup;
+  const { partsOf, getTask } = await import("../tasks.js");
+  const G = await import("../../git/git.js");
+  const parts = partsOf(ctx.task.id).filter((p) => p.state === "PART_READY" && p.worktree);
+  if (!parts.length) return { status: "ok", note: "no repository to verify" };
+  const heads = Object.fromEntries(parts.map((p) => [p.project_id, G.headSha(p.worktree!)]));
+  const d = ctx.task.data;
+  const rounds: number = d.verifyRounds ?? 0;
+
+  // the user's answer to "fix once more or accept?" (asked after VERIFY_ROUNDS)
+  if (d.verifyAsked) {
+    const last = (d.clarifications ?? []).at(-1);
+    const accept = last && /accept/i.test(String(last.answer ?? last.reply ?? "")) && !last.delegated;
+    if (accept) {
+      ctx.save({ verifyAsked: null, verifyAccepted: { at: new Date().toISOString(), by: last.by, findings: d.verifyOpen ?? [] } });
+      return { status: "ok", note: "the user accepted the open verify findings (listed in the PR)" };
+    }
+    ctx.save({ verifyAsked: null, verifyRounds: 0 });
+  }
+  if (passedAt(d.reviews, heads)) return { status: "ok", note: "verified on these commits" };
+
+  const R = await import("../rtm.js");
+  const figma = (d.framePointers ?? []).map((f: any) => `- ${f.name ?? ""} (file ${f.fileKey}, node ${f.nodeId})`).join("\n");
+  const diffs = parts.map((p) => `### ${p.project_id} (folder ${p.worktree}, branch ${p.branch})\n${untrusted(`diff:${p.project_id}`, truncate(G.diffAgainst(p.worktree!, p.data.baseSha), 40_000))}`).join("\n\n");
+  const shared = [
+    "## The original ticket",
+    S.ticketBlock(ctx.task),
+    `## The ticket map (every line of the ticket → the criteria that prove it)\n${R.rtmBlock(d.rtm, d)}`,
+    S.designDocFor(ctx.task, "integration_check"),
+    figma ? `## Figma frames of this ticket (read them with the figma lookup when you need values)\n${figma}` : "",
+    `## Repositories\n${parts.map((p) => `- ${p.project_id}: ${p.worktree}`).join("\n")}`,
+    `## The changes\n${diffs}`,
+  ].filter(Boolean).join("\n\n");
+
+  const runOne = async (c: Checker): Promise<Review> => {
+    const extra = c === "criteria" ? `\n\n${evidenceBlock(d, parts)}` : "";
+    const r = await ctx.agent("ticket-checker", `${shared}${extra}\n\n${checkerInstructions(c)}`, {
+      cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 40,
+      softMaxTurns: true,
+    });
+    if (!r.ok) return cleanReview(c, { verdict: "fail", findings: [{ severity: "major", description: `the ${c} checker could not finish (${String((r as any).error ?? "out of turns")}) – not verified` }] }, heads, rounds + 1);
+    return cleanReview(c, r.data, heads, rounds + 1);
+  };
+  const reviews = await Promise.all(CHECKERS.map(runOne));
+  const all = [...(getTask(ctx.task.id)?.data.reviews ?? []), ...reviews].slice(-30);
+  const blocking = blockingFindings(reviews);
+  if (!blocking.length) {
+    ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: null });
+    return { status: "ok", note: `independent checks passed (${CHECKERS.join(", ")})` };
+  }
+  const lines = blocking.map((f) => `- [${f.checker}${f.repo ? ` · ${f.repo}` : ""}${f.row ? ` · ${f.row}` : ""} · ${f.severity}] ${f.description}${f.fix ? ` → fix: ${f.fix}` : ""}`);
+  if (rounds + 1 >= VERIFY_ROUNDS) {
+    ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true });
+    return { status: "need_info", context: "Independent checks after the build", questions: [{
+      question: `After ${rounds + 1} rounds the independent checkers still find ${blocking.length} problem${blocking.length === 1 ? "" : "s"}:\n${lines.slice(0, 12).join("\n")}\nWhat should happen?`,
+      options: ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"],
+    }] };
+  }
+  // the ticket's own session fixes (it wrote the code); the repositories it moved run their final checks again,
+  // then this step runs again on the new commits
+  const { fixWithSession } = await import("./claudeLead.js");
+  const r = await fixWithSession(ctx.task.id, undefined, `## The independent checkers found problems (round ${rounds + 1})\nThey read the ORIGINAL ticket, the ticket map and your diff. Fix each one (or, for a ticket line you cannot deliver, ask_user whether to leave its row out – never drop it yourself). Run the affected tests, commit, update the ticket map if it changed, then finish.\n${untrusted("verify", lines.join("\n"))}`).catch(() => ({ handled: false } as any));
+  ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: blocking });
+  if (!r?.handled) return { status: "pause", reason: `The independent checks found ${blocking.length} problem(s) and the ticket's session could not take the fix:\n${lines.slice(0, 8).join("\n")}` };
+  for (const p of parts) {
+    const fc = getTask(p.id)?.data.finalChecks;
+    const moved = !fc?.head || G.headSha(p.worktree!) !== fc.head || G.git(p.worktree!, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+    if (moved) S.reworkPart(p, "Re-check after the session fixed the independent checkers' findings", "prepublish");
+  }
+  return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${blocking.length} verify finding(s) – final checks, then the checkers again (round ${rounds + 1})` };
+}
+
+export const TICKET_VERIFY_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = { ticket_verify };

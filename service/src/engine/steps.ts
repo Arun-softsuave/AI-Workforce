@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardTests } from "../brain/guardTests.js";
 import { detectCiPipeline as detectCiPipelineSync } from "../brain/ciPipeline.js";
-import { loadSettings, getProject, engineVersion, judgmentOn, localCiMode, type ProjectConfig, type Settings } from "../core/config.js";
+import { loadSettings, getProject, engineVersion, judgmentOn, localCiMode, v37On, type ProjectConfig, type Settings } from "../core/config.js";
 import { normaliseQuestions, questionTexts, type Question } from "../core/questions.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate, truncateMiddle, slugify, sha256 } from "../core/util.js";
@@ -1176,10 +1176,10 @@ export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Prom
   if (stoppedMeanwhile(lead)) return { ok: false, text: `ci_checks for ${p.project_id} was stopped (the ticket was paused or cancelled) – nothing recorded.` };
   const prevAccepted = p.data.leadCi?.accepted;
   mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), quick: true, minutes: Math.round((Date.now() - started) / 60_000), failures, failedJobs: [...new Set(failures.map((f) => f.job))],
-    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, githubOnly, preexisting, ...(untested ? { untested } : {}), ...(report ? { report } : {}), ...(prevAccepted ? { accepted: prevAccepted } : {}) } });
+    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, totalTestFiles: repoTestFiles(wt).length, githubOnly, preexisting, ...(untested ? { untested } : {}), ...(report ? { report } : {}), ...(prevAccepted ? { accepted: prevAccepted } : {}) } });
   audit("service", "lead.ci_checks", p.id, { ok, quick: true, ran: ran.length, githubOnly: githubOnly.length, failingJobs: failures.length, failingTests: failures.reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), lead: lead.id });
   const text = [
-    `## ${p.project_id}: ${ok ? "the quick checks PASS (lint / format / types, the change's tests and the guard tests)" : "the quick checks FAIL"} – the full CI runs on GitHub after the PR`,
+    `## ${p.project_id}: ${ok ? `the quick checks PASS – ${files.length} of ${repoTestFiles(wt).length} test files ran (the change's tests, every guard test, tests importing changed code), plus lint / format / types. This is NOT the full CI` : "the quick checks FAIL"} – the full CI runs on GitHub after the PR`,
     ok ? "" : `${ciFailuresText(failures, 6000)}\n\nFix ALL of it in ONE round (group by root cause), commit, then call ci_checks again – it takes minutes.${report ? `\nFailure details (command, environment names, full failing output): ${report} – give this path to the helper that fixes it; it reproduces with run_tests({ failed: true }) first.` : ""}`,
     ran.length ? `Ran:\n${ran.map((x) => `- ${x}`).join("\n")}` : "",
     untested ? `Tests not run on this computer: ${untested}` : "",
@@ -1843,10 +1843,44 @@ export function quickTestFiles(ctx: StepCtx, wt: string, cmd: string): string[] 
   let guards: string[] = [];
   try {
     const near = [...new Set(changed.map((f) => f.split("/").slice(0, -1).join("/")).filter(Boolean))];
-    guards = guardTests(wt, ctx.project.id, { nearFolders: near }).map((g) => g.file).filter((f) => fs.existsSync(path.join(wt, f)));
+    // 3.7 (G-32): every guard test the scorer qualifies – no cap of 8 (repo-wide rules a change breaks are rarely "near")
+    const honest = v37On("honestCi", ctx.settings);
+    guards = guardTests(wt, ctx.project.id, { nearFolders: near, ...(honest ? { max: Number.MAX_SAFE_INTEGER } : {}) }).map((g) => g.file).filter((f) => fs.existsSync(path.join(wt, f)));
+    // …and every test that imports a module the change touched (a new enum value, a renamed function)
+    if (honest) guards.push(...testsImporting(wt, changed));
   } catch { /* no guard tests */ }
   const all = [...new Set([...own, ...guards, ...ciLogTestFiles(wt, ctx.task.data.fixItems)])];
   return all.length ? testFilesForRunner(wt, all, cmd) : [];
+}
+
+/** Test files of a repository (by the usual naming of pytest, jest/vitest, go, junit, rspec), repository-relative. */
+export function repoTestFiles(wt: string): string[] {
+  const out = G.git(wt, ["ls-files"], { allowFail: true }).split(/\r?\n/).filter(Boolean);
+  return out.filter((f) => /(^|\/)(test_[^/]+\.py|[^/]+_test\.(py|go)|[^/]+\.(test|spec)\.[cm]?[jt]sx?|[^/]+Tests?\.(java|kt|cs)|[^/]+_spec\.rb)$/i.test(f));
+}
+
+/**
+ * 3.7 (G-32): the test files that import a module the change touched – found by the module's dotted path (Python),
+ * its import path without extension (JS/TS), or its package name (Go/Java). A test that uses a changed enum or registry
+ * is run even when it lives far from the change.
+ */
+export function testsImporting(wt: string, changed: string[]): string[] {
+  const src = changed.filter((f) => !/(^|\/)(tests?|__tests__|spec)\//i.test(f) && /\.(py|[cm]?[jt]sx?|go|java|kt|rb|cs)$/.test(f));
+  if (!src.length) return [];
+  const keys = new Set<string>();
+  for (const f of src) {
+    const noExt = f.replace(/\.[^./]+$/, "");
+    if (f.endsWith(".py")) { keys.add(noExt.replace(/\//g, ".").replace(/\.__init__$/, "")); }
+    else { const parts = noExt.split("/"); keys.add(parts.slice(-2).join("/")); }
+  }
+  const hits: string[] = [];
+  for (const t of repoTestFiles(wt)) {
+    let text = "";
+    try { text = fs.readFileSync(path.join(wt, t), "utf8"); } catch { continue; }
+    if (text.length > 400_000) continue;
+    for (const k of keys) if (k.length > 3 && text.includes(k)) { hits.push(t); break; }
+  }
+  return hits;
 }
 
 /**

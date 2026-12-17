@@ -80,6 +80,13 @@ export interface Settings {
     /** "claude": new development tickets are led by one Claude session (playbooks/dev-claude.yaml); default "pipeline". */
     orchestrator?: "pipeline" | "claude";
     /**
+     * 3.7: the reviewer-gap fixes, each with its own switch (all on by default): scopeGuard – "you decide" never picks an
+     * option that drops part of the ticket; rtm – the ticket map must cover every ticket line before plan / finish;
+     * verify – independent checker sessions after the build, stored verdicts block; honestCi – every guard test in quick
+     * CI, test counts and ids, "quick CI passed (n of N)" wording.
+     */
+    v37?: { scopeGuard?: boolean; rtm?: boolean; verify?: boolean; honestCi?: boolean };
+    /**
      * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
      */
@@ -253,6 +260,14 @@ export const INSTALL_DEFAULTS: { workflow: Partial<Settings["workflow"]> } = {
 
 /** 3.5: how many rounds of fixes a PR's red GitHub CI gets before you are asked (one number for every path). */
 export const CI_FIX_ROUNDS = 3;
+
+/** 3.7: is one reviewer-gap fix on (workflow.v37.<key>, default true; AIW_V37_OFF=key1,key2 turns some off for tests)? */
+export function v37On(key: "scopeGuard" | "rtm" | "verify" | "honestCi", s?: { workflow?: { v37?: Record<string, boolean | undefined> } }): boolean {
+  if ((process.env.AIW_V37_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  return w?.v37?.[key] !== false;
+}
 
 /** 3.5: "quick" (default) or "full" – see workflow.localCi. */
 export function localCiMode(s?: { workflow?: { localCi?: string } }): "quick" | "full" {

@@ -129,7 +129,7 @@ test("3.4.0: ci_checks records which test jobs passed (by job kind, any runner) 
   assert.equal(ciJobMinutes("pass340")["Lint"].test, false);
 });
 
-test("3.4.0: finish is refused until ci_checks passed on every changed repository's current commit – a third refusal lets it through with the gap named", async () => {
+test("3.4.0: finish is refused until ci_checks passed on every changed repository's current commit – a third refusal asks the person (3.7)", async () => {
   const ok = repoWithCi("gateok340");
   const bad = repoWithCi("gatebad340", { failing: true });
   const lead = createTask({ projectId: "gateok340", source: "jira", sourceId: "r340-lead", sourceRef: "KAN-340", title: "KAN-340", kind: "assigned", state: "RUNNING" as any, data: {} });
@@ -148,9 +148,11 @@ test("3.4.0: finish is refused until ci_checks passed on every changed repositor
   const first = await h.finish({ summary: "done" });
   assert.match(JSON.stringify(first), /Not yet – the CI is not proven/);
   assert.match(JSON.stringify(await h.finish({ summary: "done" })), /Not yet/);
+  // 3.7 (G-21): the third identical refusal no longer lets the work through – the lead must ask the person
   const third = await h.finish({ summary: "done" });
-  assert.match(JSON.stringify(third), /Recorded/);
-  assert.ok(holder.outcome?.gaps?.some((x: string) => /NOT PROVEN – gatebad340/.test(x)), "the gap is named for the person");
+  assert.match(JSON.stringify(third), /Still not proven after 3 tries/);
+  assert.match(JSON.stringify(third), /ask_user/);
+  assert.equal(holder.outcome, undefined, "nothing recorded as finished");
   // a new commit after a pass: ci_checks must run again
   fs.writeFileSync(path.join(ok.repo, "more.txt"), "more\n"); sh(ok.repo, "add", "-A"); sh(ok.repo, "commit", "-q", "-m", "more");
   mergeData(bad.part.id, { leadCi: { ...getTask(bad.part.id)!.data.leadCi, ok: true, failures: [], testJobsPassed: ["Tests"] } });

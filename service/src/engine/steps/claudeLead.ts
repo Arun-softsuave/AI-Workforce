@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
@@ -205,7 +205,12 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
   const prev = (t?.data.finishGate ?? {}) as { sig?: string; n?: number };
   const n = prev.sig === sig ? (prev.n ?? 0) + 1 : 1;
   mergeData(leadId, { finishGate: { sig, n, at: new Date(now).toISOString() } });
-  if (n >= 3) return { gaps: [...gaps, ...missing.map((m) => `NOT PROVEN – ${m}`)] };
+  // 3.7 (G-21): a third identical refusal no longer lets the work through unproven – the person decides (ask_user:
+  // accept exactly these failures with accept_failures, or how to go on). Old behaviour with workflow.v37.honestCi=false.
+  if (n >= 3) {
+    if (!v37On("honestCi")) return { gaps: [...gaps, ...missing.map((m) => `NOT PROVEN – ${m}`)] };
+    return { refuse: `Still not proven after ${n} tries – do not call finish again with the same state. Ask the user (ask_user) with the exact failing ids and what you tried: accept these failures (then accept_failures), or how to go on. Missing:\n${missing.map((m) => `- ${m}`).join("\n")}`, gaps };
+  }
   return { refuse: `Not yet – the CI is not proven in every changed repository:\n${missing.map((m) => `- ${m}`).join("\n")}`, gaps };
 }
 
@@ -456,8 +461,11 @@ export async function designToRequirements(lead: Task): Promise<void> {
     const { readDoc } = await import("../../knowledge/designDoc.js");
     const doc = readDoc(lead.id);
     if (!doc) return;
-    const criteria = doc.sections["Acceptance criteria"].split("\n").map((l) => /^\s*(?:[-*]|\d+[.)])\s+(.*\S)/.exec(l)?.[1]).filter((x): x is string => !!x);
     const cur = getTask(lead.id)?.data ?? lead.data;
+    // 3.7 (G-09): the ticket map's criteria are the structured source; the document's list only when there is no map –
+    // read as bullets, numbers or "AC1 …" lines
+    const criteria: string[] = cur.rtm?.criteria?.length ? cur.rtm.criteria
+      : doc.sections["Acceptance criteria"].split("\n").map((l) => /^\s*(?:[-*]|\d+[.)]|\**AC[-\s]?\d+\**[:.)\-–]?)\s+(.*\S)/i.exec(l)?.[1]).filter((x): x is string => !!x);
     const patch: Record<string, any> = {};
     if (criteria.length) patch.requirements = { ...(cur.requirements ?? {}), acceptanceCriteria: criteria };
     if (doc.sections.Contract.trim()) patch.contract = { ...(cur.contract ?? {}), summary: doc.sections.Contract.trim().slice(0, 4000), from: "design document" };
@@ -724,7 +732,7 @@ export function situationBlock(parts: Pick<Task, "id" | "project_id" | "worktree
       let ci: string;
       if (!lc.head) ci = "ci_checks not run yet";
       else if (lc.head !== head) ci = `ci_checks last ran on ${lc.head.slice(0, 8)}, not on the current commit ${head.slice(0, 8)}`;
-      else if (lc.ok && (lc as any).quick) ci = `ci_checks (quick) PASSED on the current commit (${(lc as any).testFiles ?? 0} test file${(lc as any).testFiles === 1 ? "" : "s"}) – the full CI runs on GitHub after the PR`;
+      else if (lc.ok && (lc as any).quick) ci = `quick CI passed on the current commit (${(lc as any).testFiles ?? 0}${(lc as any).totalTestFiles ? ` of ${(lc as any).totalTestFiles}` : ""} test files) – NOT the full CI; the full CI runs on GitHub after the PR`;
       else if (lc.ok) ci = `ci_checks PASSED on the current commit${lc.testJobsPassed?.length ? ` (${lc.testJobsPassed.length} test job${lc.testJobsPassed.length === 1 ? "" : "s"})` : " – no test job ran here"}`;
       else {
         const f = lc.failures ?? [];
@@ -995,7 +1003,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   };
   const mcpServers: Record<string, any> = {
     [LT.LEAD_SERVER]: await LT.createLeadToolsServer({
-      taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff,
+      taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff, requireRtm: mode === "work",
       // 2.6.7: the whole suite and every CI job, run ONCE by the plugin on the committed code (the final check reuses it)
       ciChecks: async (repo?: string, o: { failedOnly?: boolean; background?: boolean } = {}) => {
         const wts = ciWorktrees(parts, repo);

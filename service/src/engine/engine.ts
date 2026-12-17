@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { paths } from "../core/paths.js";
 import { loadSettings, getProject, loadProjects, requiredDecisionChannel, engineVersion, type ProjectConfig } from "../core/config.js";
-import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, type Question } from "../core/questions.js";
+import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, dropsOf, optionText, type Question } from "../core/questions.js";
 import { db, getMeta, setMeta, delMeta, audit } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { truncate } from "../core/util.js";
@@ -504,18 +504,41 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   }
   if (!answer.trim()) return { ok: false, message: "Please include your answer." };
   const asked = normaliseQuestions(t.data.questions, 10);
-  // "you decide" = the recommended option of each question (19 Nov); the agent decides only where there were no options
-  const rec = opts.delegated ? recommendedAnswer(asked, DELEGATED_ANSWER) : undefined;
+  // "you decide" = the recommended option of each question (19 Nov); the agent decides only where there were no options.
+  // 3.7 (G-10): an option that drops part of the ticket is never picked for the user – a question whose every option
+  // drops something stays open for the user (held)
+  const { v37On } = await import("../core/config.js");
+  const rec = opts.delegated ? recommendedAnswer(asked, DELEGATED_ANSWER, v37On("scopeGuard")) : undefined;
   const resolved = rec ? { ok: true as const, answer: rec.answer } : opts.perQuestion ? resolveEach(asked, opts.perQuestion, DELEGATED_ANSWER) : resolveReply(asked, answer);
   if (!resolved.ok) return { ok: false, message: `${t.source_ref}: ${resolved.message}` };
-  const clarifications = [...(t.data.clarifications ?? []), { questions: questionTexts(asked), answer: resolved.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }];
-  mergeData(t.id, { clarifications, questions: null });
+  const held = rec?.held ?? [];
+  const answeredQs = held.length ? asked.filter((q) => !held.includes(q)) : asked;
+  const clarifications = [...(t.data.clarifications ?? []), ...(answeredQs.length ? [{ questions: questionTexts(answeredQs), answer: resolved.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }] : [])];
+  // 3.7 (G-07/G-10): an option the USER chose (never a delegation) that drops ticket-map rows is the user's acceptance of
+  // that scope cut – recorded on the ticket so the plan and finish gates let exactly those rows through
+  const accepted: { row: string; by: string; at: string; option: string }[] = [];
+  if (!opts.delegated) {
+    for (const line of resolved.answer.split("\n")) {
+      const i = line.lastIndexOf(" → ");
+      const opt = i > 0 ? line.slice(i + 3).trim() : line.trim();
+      for (const row of dropsOf(opt)) accepted.push({ row, by, at: new Date().toISOString(), option: optionText(opt) });
+    }
+  }
+  mergeData(t.id, { clarifications, questions: held.length ? held : null, ...(accepted.length ? { rtmAccepted: [...(t.data.rtmAccepted ?? []), ...accepted] } : {}) });
   // O4: the answer goes into the decision log (and the design document) – never asked again in this item, batch, epic or sprint;
-  // "you decide" records the recommended option (C4)
+  // 3.7 (G-12): one answer per question, each with its true source (you / delegated)
   try {
-    const { recordAnswers } = await import("../knowledge/askDesk.js");
-    recordAnswers(t.id, asked, rec?.allChosen ? rec.picked.join(" · ") : opts.delegated ? "you decide" : answer, await answerScopeOf(t.id));
+    const { recordAnswerList } = await import("../knowledge/askDesk.js");
+    const list = rec ? rec.byQuestion.map((x) => ({ ...x, source: "delegated" as const })) : answersByQuestion(asked, resolved.answer).map((x) => ({ ...x, source: "user" as const }));
+    recordAnswerList(t.id, list, rec ? "you decide" : answer, await answerScopeOf(t.id));
   } catch (e: any) { logger.error("decision log write failed", { task: t.id, error: e.message }); }
+  if (held.length) {
+    // the delegated part is recorded; the questions that cut scope wait for the user (the task stays NEEDS_INFO)
+    audit(`user:${by}`, "task.clarified", t.id, { chars: answer.length, held: held.length });
+    return { ok: true, message: `👍 Decided ${answeredQs.length ? `${answeredQs.length} question${answeredQs.length === 1 ? "" : "s"}` : "nothing"} for ${t.source_ref}. ${held.length === 1 ? "This one" : `These ${held.length}`} I can't decide for you – every option leaves out part of the ticket:
+${held.map((q) => `• ${q.question}`).join("\n")}
+Please answer ${held.length === 1 ? "it" : "them"} (reply with the option number).` };
+  }
   audit(`user:${by}`, "task.clarified", t.id, { chars: answer.length });
   if (t.data.needInfoFrom === "triage" || !t.playbook) transition(t.id, "DETECTED", "answered – re-triage");
   else transition(t.id, "QUEUED", "answered – continue");               // step_index unchanged: the asking step runs again
@@ -526,6 +549,22 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
     : opts.delegated
     ? `👍 OK – I'll check the code and decide for ${t.source_ref}. You'll see my choice in the plan before anything is built.`
     : `👍 Thanks – ${t.source_ref} continues with your answer.` };
+}
+
+/**
+ * 3.7 (G-12): the resolved answer ("q → a" per line, or "q1 / q2 → text" for one free text) as one answer per question.
+ * A question the text doesn't name gets nothing (never another question's answer).
+ */
+export function answersByQuestion(asked: Question[], resolved: string): { question: string; answer: string }[] {
+  const norm = (x: string) => x.toLowerCase().replace(/\s+/g, " ").trim();
+  const out: { question: string; answer: string }[] = [];
+  const lines = String(resolved ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  for (const q of asked) {
+    const hit = lines.find((l) => { const i = l.lastIndexOf(" → "); return i > 0 && l.slice(0, i).split(" / ").some((x) => norm(x) === norm(q.question)); });
+    if (hit) out.push({ question: q.question, answer: hit.slice(hit.lastIndexOf(" → ") + 3).trim() });
+    else if (asked.length === 1 && lines.length) out.push({ question: q.question, answer: lines.join(" ") });
+  }
+  return out;
 }
 
 /** Items with a waiting job that asked a question (engine v2; none on v1). */

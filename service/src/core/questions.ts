@@ -66,7 +66,10 @@ export const plainNumbers = (text: string) => text.replace(/(\d)️?⃣/g, "$1")
 
 /** Options, one per block (a blank line between them gives a visible gap in Teams); the recommended one is marked. */
 function optionBlocks(options: string[]): string[] {
-  return options.map((o, i) => `${optionNumber(i)}  ${o}${i === 0 && options.length > 1 ? "   ⭐ recommended" : ""}`);
+  return options.map((o, i) => {
+    const drops = dropsOf(o);
+    return `${optionNumber(i)}  ${optionText(o)}${i === 0 && options.length > 1 && !drops.length ? "   ⭐ recommended" : ""}${drops.length ? `\n   ⚠ leaves out part of the ticket (${drops.join(", ")}) – only you can choose this` : ""}`;
+  });
 }
 
 export function formatQuestions(qs: Question[]): string {
@@ -130,6 +133,8 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
     if (bad >= 0) return { ok: false, message: `Question ${bad + 1} has options 1 to ${qs[bad].options.length}. Please reply again.` };
     return { ok: true, answer: qs.map((q, i) => `${q.question} → ${chosen[i]}`).join("\n") };
   }
+  const split = splitNumberedReply(text, qs.length);
+  if (split) return { ok: true, answer: qs.map((q, i) => `${q.question} → ${pick(q, split[i]) ?? split[i]}`).join("\n") };
   return { ok: true, answer: `${qs.map((q) => q.question).join(" / ")} → ${text}` };
 }
 
@@ -143,7 +148,12 @@ export function resolveEach(qs: Question[], answers: string[], fallback: string)
   const lines: string[] = [];
   for (const [i, q] of qs.entries()) {
     const raw = plainNumbers(String(answers[i] ?? "")).trim();
-    if (!raw) { lines.push(`${q.question} → ${q.options[0] ?? fallback}`); continue; }
+    if (!raw) {
+      // 3.7 (G-10): an empty box is "you decide" – never an option that drops part of the ticket
+      const keep = q.options.find((o) => !dropsOf(o).length);
+      if (!keep && q.options.length) return { ok: false, message: `Question ${i + 1}: every option leaves out part of the ticket – only you can choose; please pick one.` };
+      lines.push(`${q.question} → ${keep ?? fallback}`); continue;
+    }
     const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (Number.isFinite(n)) {
       if (n < 1 || n > q.options.length) return { ok: false, message: `Question ${i + 1} has ${q.options.length ? `options 1 to ${q.options.length}` : "no options – write your answer"}.` };
@@ -156,19 +166,59 @@ export function resolveEach(qs: Question[], answers: string[], fallback: string)
 }
 
 /**
+ * 3.7 (G-10): an option that leaves out part of the ticket says so – the lead writes "[drops: R3, R5]" (the ticket-map
+ * rows it drops) into the option text. The row ids it names; [] for an option that keeps the whole ticket.
+ */
+export function dropsOf(option: string): string[] {
+  const m = /\[\s*drops?\s*:\s*([^\]]*)\]/i.exec(String(option ?? ""));
+  return m ? m[1].split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean) : [];
+}
+/** The option text without its "[drops: …]" marker (what the user reads next to the ⚠ line). */
+export const optionText = (option: string) => String(option ?? "").replace(/\s*\[\s*drops?\s*:[^\]]*\]\s*/i, " ").trim();
+
+/**
  * "You decide": the plugin takes ITS OWN recommendation – the first option of every question (the one shown as
  * ⭐ recommended) – instead of sending the question back to an agent to think again (19 Nov: a click on "You decide"
  * started a new investigation that could end somewhere else than the outlined choice). A question without options
  * keeps `fallback` (the agent decides and says why). `picked` lists what was chosen, for the reply and the log.
+ * 3.7 (G-10): with scopeGuard on, an option that drops part of the ticket is NEVER picked for the user: the first option
+ * that keeps the whole ticket is taken instead, and a question whose every option drops something is `held` – only the
+ * user can answer it.
  */
-export function recommendedAnswer(qs: Question[], fallback: string): { answer: string; picked: string[]; allChosen: boolean } {
+export function recommendedAnswer(qs: Question[], fallback: string, scopeGuard = true): { answer: string; picked: string[]; allChosen: boolean; held: Question[]; byQuestion: { question: string; answer: string }[] } {
   const picked: string[] = [];
-  const parts = qs.map((q) => {
-    const opt = q.options?.[0];
-    if (opt) { picked.push(opt); return qs.length > 1 ? `${q.question} → ${opt}` : opt; }
-    return qs.length > 1 ? `${q.question} → ${fallback}` : fallback;
-  });
-  const allChosen = qs.length > 0 && picked.length === qs.length;
+  const held: Question[] = [];
+  const byQuestion: { question: string; answer: string }[] = [];
+  const parts: string[] = [];
+  for (const q of qs) {
+    const opt = scopeGuard ? q.options?.find((o) => !dropsOf(o).length) : q.options?.[0];
+    if (opt) { picked.push(opt); byQuestion.push({ question: q.question, answer: opt }); parts.push(qs.length > 1 ? `${q.question} → ${opt}` : opt); continue; }
+    if (q.options?.length) { held.push(q); continue; }                 // every option cuts scope – the user must choose
+    byQuestion.push({ question: q.question, answer: fallback });
+    parts.push(qs.length > 1 ? `${q.question} → ${fallback}` : fallback);
+  }
+  const answered = qs.length - held.length;
+  const allChosen = answered > 0 && picked.length === answered;
   const answer = parts.join("\n") + (allChosen ? "\n(The user left this to you; this is the option you recommended.)" : "");
-  return { answer, picked, allChosen };
+  return { answer, picked, allChosen, held, byQuestion };
+}
+
+/**
+ * 3.7 (G-12): one free-text reply that answers several questions by number ("Question 1: …  Question 2: …", "Q1 …",
+ * "1) …") is split per question. Undefined when the reply doesn't address every question by its number.
+ */
+export function splitNumberedReply(reply: string, n: number): string[] | undefined {
+  if (n < 2) return undefined;
+  const text = String(reply ?? "");
+  const re = /(?:^|\s)(?:question\s*|q\s*)?(\d{1,2})\s*(?:[:.)\-–]|\s*\(|\s+of\s+\d+)/gi;
+  const hits: { num: number; at: number; end: number }[] = [];
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const num = Number(m[1]);
+    if (num >= 1 && num <= n && !hits.some((h) => h.num === num)) hits.push({ num, at: m.index, end: m.index + m[0].length });
+  }
+  if (hits.length !== n) return undefined;
+  hits.sort((a, b) => a.at - b.at);
+  if (hits.some((h, i) => h.num !== i + 1)) return undefined;
+  const out = hits.map((h, i) => text.slice(h.end, i + 1 < hits.length ? hits[i + 1].at : undefined).trim().replace(/^[^\w"(]+/, "").trim());
+  return out.every(Boolean) ? out : undefined;
 }

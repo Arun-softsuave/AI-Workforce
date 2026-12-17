@@ -498,7 +498,7 @@ export const AGENTS: Record<string, AgentDef> = {
 export const AGENT_EFFORT: Record<string, Effort> = {
   triage: "low", intent: "low", "image-describer": "low", "repo-facts": "low", "failure-reader": "medium", "situation-reader": "medium", "rules-writer": "low", "memory-keeper": "low", "stack-profiler": "low",
   "doc-reader": "medium", onboarder: "medium", analyst: "medium", analyser: "medium", "plan-reviewer": "medium", reviewer: "medium",
-  "pr-reviewer": "medium", "integration-reviewer": "medium", "comment-resolver": "medium", coordinator: "medium", interviewer: "medium",
+  "pr-reviewer": "medium", "integration-reviewer": "medium", "ticket-checker": "high", "comment-resolver": "medium", coordinator: "medium", interviewer: "medium",
   "qa-planner": "medium", "qa-tester": "medium", "qa-triager": "medium", screenshotter: "medium", "ci-explainer": "medium", reporter: "medium", "report-writer": "medium",
   explorer: "high", lead: "high", planner: "high", "lead-planner": "high", contract: "high", implementer: "high",
   // the Teams Conductor (conductor/conductor.ts registers its definition in AGENTS) and its small history summariser
@@ -520,7 +520,7 @@ export const AGENT_MAX_TURNS: Record<string, number> = {
   conductor: 2, "chat-summary": 1, "teams-writer": 2,
   "goldfish-readiness": 2, "goldfish-critic": 2, "design-check": 8, "scope-planner": 1, "overlap-checker": 1, "scope-reviewer": 1, "epic-checker": 1,
   auditor: 12, "gap-analyst": 10, "review-learner": 1, knowledge: 6, distiller: 1,
-  "criteria-verifier": 15, "gap-classifier": 1, "criteria-writer": 1,
+  "criteria-verifier": 15, "gap-classifier": 1, "criteria-writer": 1, "ticket-checker": 40,
 };
 
 /** The effort for one agent call: your override (settings.cost.effort), else the table; the implementer works harder on M/L tickets. */

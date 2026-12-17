@@ -5,7 +5,8 @@ import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData, type Task } from "../../engine/tasks.js";
 import { truncate } from "../../core/util.js";
-import { loadSettings, judgmentOn, getProject, type Settings } from "../../core/config.js";
+import { loadSettings, judgmentOn, getProject, v37On, type Settings } from "../../core/config.js";
+import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engine/rtm.js";
 
 /**
  * Tools of the Ticket Lead – the one long-lived agent session per Jira ticket. Through them the lead asks the user,
@@ -32,6 +33,8 @@ export interface LeadToolsOpts {
    * until the phase's handoff note is written – the next phase starts a fresh session from it.
    */
   requireHandoff?: boolean;
+  /** 3.7 (G-07): the ticket-map gates on request_plan_approval and finish (the lead's plan / build turns; not fix turns) */
+  requireRtm?: boolean;
   /** 2.6.7: runs the repository's CI jobs (the whole suite included) on the committed code; the text for the lead. */
   ciChecks?: (repo?: string, opts?: { failedOnly?: boolean; background?: boolean }) => Promise<string>;
   /** 3.3.3: the result of a background ci_checks that has not been delivered as a message (and what still runs). */
@@ -49,7 +52,7 @@ export interface LeadToolsOpts {
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
+const TOOL_NAMES = ["ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
@@ -66,7 +69,7 @@ export const LEAD_TOOLS_RULE = [
   "# Your tools",
   "- ask_user, request_plan_approval and finish END YOUR TURN: after calling one, stop – no more tool calls or text. You are resumed with the answer, the approval or the next job.",
   "- Questions and approvals go through these tools only, never as plain text.",
-  "- goldfish_review before request_plan_approval (the plan is refused without it).",
+  "- requirements_map, then goldfish_review, before request_plan_approval (required).",
   "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify), rough progress.",
   "- design_doc_outline, then design_doc_section (design_doc_read only for all of it); design_doc_update keeps it current.",
   "- handoff_note before request_plan_approval and finish: the next phase starts FRESH from the design document and this note – only what neither the document nor the code says.",
@@ -195,6 +198,26 @@ export function goldfishGate(taskId: string): string | undefined {
   return "Not sent: run goldfish_review first. Fresh reviewers must read the design document (Approach, Files, Contract, Tests) before the plan goes to the user. Write the plan into the design document with design_doc_update, call goldfish_review, resolve what it finds, then call request_plan_approval again.";
 }
 
+/**
+ * 3.7 (G-07): the ticket-map gate – the plan and the finish are refused while a ticket line has no criterion or a left-out
+ * line was not accepted by the user. Off with workflow.v37.rtm=false. Returns the refusal, or undefined.
+ */
+export function rtmGate(taskId: string): string | undefined {
+  if (!v37On("rtm")) return undefined;
+  const t = getTask(taskId);
+  if (!t) return undefined;
+  const gaps = rtmGapsSync(t.data?.rtm, t.data);
+  if (!gaps.length) return undefined;
+  return `Not sent: the ticket map is not complete (skill aiw-requirements):\n${gaps.map((g) => `- ${g}`).join("\n")}\nFix it with requirements_map, then call this again.`;
+}
+
+async function scopeOf(taskId: string): Promise<string> {
+  if (!v37On("rtm")) return "";
+  const t = getTask(taskId);
+  const R = await import("../../engine/rtm.js");
+  return R.scopeLine(t?.data?.rtm, t?.data);
+}
+
 /** The model tier the goldfish reviewers run on: reading one document is a small job (S / M → small; L → medium). */
 export function goldfishTier(_size?: string | null): "small" | "medium" {
   // 2.4: quality first – fresh eyes are a check, so every size keeps the reviewers' medium tier (2.3 used small for S / M)
@@ -241,6 +264,16 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       return reply("Questions recorded. End your turn now; you will be resumed with the answers." + note);
     },
 
+    /** 3.7 (G-07): the ticket map – every line of the ORIGINAL ticket as a row, each linked to the criteria that prove it. */
+    async requirements_map(args: any) {
+      const { rows, errors } = cleanRtm(args?.rows);
+      if (!rows.length) return reply(`requirements_map needs the rows (one per line of the ticket: use-case steps, UI expectations, edge cases, rules, design frames).${errors.length ? ` Problems: ${errors.join("; ")}.` : ""} Nothing was recorded.`);
+      const rtm = saveRtm(taskId, rows);
+      const t = getTask(taskId);
+      const gaps = rtmGapsSync(rtm, t?.data);
+      return reply(`Ticket map v${rtm.version} saved: ${rows.length} rows, ${rtm.criteria.length} criteria.${errors.length ? ` Skipped: ${errors.join("; ")}.` : ""}${gaps.length ? `\nStill open (the plan and finish are refused until these are fixed):\n${gaps.map((g) => `- ${g}`).join("\n")}` : "\nComplete – every ticket line has a criterion or an accepted cut."}`);
+    },
+
     async request_plan_approval(args: any) {
       const summary = String(args?.summary ?? "").trim();
       const plan = String(args?.plan ?? "").trim();
@@ -249,10 +282,15 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const gate = goldfishGate(taskId);
       if (gate) return reply(gate);
       if (o.requireHandoff) { const h = handoffGate(itemId, "plan"); if (h) return reply(h); }
+      // 3.7 (G-07): every line of the ticket is in the plan, or the user accepted leaving it out
+      const rg = o.requireRtm ? rtmGate(taskId) : undefined;
+      if (rg) return reply(rg);
       let docNote = "";
       try { updateSection(itemId, PLAN_SECTION, plan, "plan sent for approval"); }
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }
-      const note = setOutcome(holder, { kind: "plan", summary, plan });
+      // 3.7 (G-11): the plan message says what it leaves out and whether the use case still works
+      const scope = o.requireRtm ? await scopeOf(taskId) : "";
+      const note = setOutcome(holder, { kind: "plan", summary, plan: scope ? `${plan}\n\n${scope}` : plan });
       return reply("Plan sent for approval. End your turn now." + note + docNote);
     },
 
@@ -461,6 +499,14 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       { const busy = o.ciRunning?.() ?? []; if (busy.length) return reply(`Not yet: ci_checks is still running on ${busy.join(", ")} – wait for its result, then finish.`); }
       const proof = o.ciProof?.();
       if (proof?.refuse) return reply(proof.refuse);
+      // 3.7 (G-07): the map is complete, and every criterion of it has evidence in finish
+      {
+        const rg = o.requireRtm ? rtmGate(taskId) : undefined;
+        if (rg) return reply(rg);
+        const R = await import("../../engine/rtm.js");
+        const missing = o.requireRtm && v37On("rtm") ? R.unprovenCriteria(getTask(taskId)?.data?.rtm, criteria) : [];
+        if (missing.length) return reply(`Not finished: these acceptance criteria of the ticket map have no evidence in finish:\n${missing.map((m) => `- ${m}`).join("\n")}\nProve each (a test id that ran, a screenshot, a file:line), or – if it can't be done – ask_user whether to leave its row out. Then call finish again with every criterion.`);
+      }
       for (const g of proof?.gaps ?? []) if (!gaps.includes(g)) gaps.push(g);
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });
       return reply("Recorded. End your turn now." + note);
@@ -562,6 +608,15 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
             question: z.string().describe("One short, self-contained question"),
             options: z.array(z.string()).max(4).optional().describe("2-4 answers to choose from, your recommended one FIRST"),
           })).min(1).max(8) }, h.ask_user),
+      tool("requirements_map", "The ticket map (skill aiw-requirements): every line of the ORIGINAL ticket – use-case steps, UI expectations, edge cases, rules, design frames – as a row with the acceptance criteria that prove it. Required before request_plan_approval and finish; call it again whenever the plan or the ticket changes. A row you propose to leave out gets out_of_scope:true and needs the user's answer (ask_user option marked [drops: <row id>]).",
+        { rows: z.array(z.object({
+            id: z.string().optional().describe("R1, R2 … (stable across updates)"),
+            text: z.string().describe("The ticket's own words for this line"),
+            kind: z.enum(["use_case", "ui", "edge_case", "rule", "design", "data", "other"]).describe("What kind of line it is"),
+            criteria: z.array(z.string()).describe("The acceptance criteria that prove it (exact text; the same criterion may serve several rows)"),
+            out_of_scope: z.boolean().optional().describe("true = you propose to leave it out (needs the user's acceptance)"),
+            why: z.string().optional().describe("Why it is left out"),
+          })).min(1) }, h.requirements_map),
       tool("request_plan_approval", "Send your plan for the user's approval (it is also written into the design document). Then END YOUR TURN.",
         { summary: z.string().describe("Two or three sentences: what you will change and why"), plan: z.string().describe("The plan: ordered steps, files, tests, risks") }, h.request_plan_approval),
       tool("report_progress", "Report what you are doing now in one short line, with the phase you are in (shown live on the dashboard).",
