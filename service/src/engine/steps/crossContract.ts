@@ -150,7 +150,7 @@ const OUR_ROUNDS = 2;
 
 /** The sides this item builds: its own folder, or (a lead) every ready part's folder. */
 function ourSides(t: Task): { sides: SideInput[]; parts: Task[] } {
-  if (t.playbook === "dev-lead") {
+  if (t.playbook === "dev-lead" || t.playbook === "dev-claude") {
     const parts = partsOf(t.id).filter((p) => p.worktree && fs.existsSync(p.worktree) && p.data.baseSha);
     return { sides: parts.map((p) => ({ dir: p.worktree!, label: p.project_id, baseSha: p.data.baseSha, projectId: p.project_id })), parts };
   }
@@ -168,7 +168,7 @@ export function answerChoice(answer: string): "ours" | "accept" | "wait" {
 export async function crossContractCheck(ctx: StepCtx): Promise<StepResult> {
   const t = ctx.task;
   if (t.kind === "part" || t.data.leadId) return ok("its lead checks the related tickets");
-  const lead = t.playbook === "dev-lead";
+  const lead = t.playbook === "dev-lead" || t.playbook === "dev-claude";
   if (lead) {
     const S = await import("../steps.js");
     const sup = await S.superviseParts(ctx);
@@ -227,14 +227,10 @@ export async function crossContractCheck(ctx: StepCtx): Promise<StepResult> {
       const lines = ours.map((x) => `${x.message} → ${fixHint(x)} (with ${x.with}; evidence: ${x.evidence.join(" | ")})`);
       ctx.save({ crossContract: { ...state, rounds: rounds + 1 } });
       if (lead) {
-        let sent = 0;
-        for (const p of parts) {
-          const mine = ours.filter((x) => x.repo === p.project_id);
-          if (!mine.length) continue;
-          S.reworkPart(p, `The contract check against related tickets found problems in this repository:\n${mine.map((x) => `- ${x.message} → ${fixHint(x)}`).join("\n")}`);
-          sent++;
-        }
-        return { status: "wait", state: "WAITING_PARTS", note: `sent contract fixes to ${sent} part(s), round ${rounds + 1}` };
+        const items = parts.map((p) => ({ part: p, mine: ours.filter((x) => x.repo === p.project_id) })).filter((x) => x.mine.length)
+          .map((x) => ({ part: x.part, msg: `The contract check against related tickets found problems in this repository:\n${x.mine.map((y) => `- ${y.message} → ${fixHint(y)}`).join("\n")}` }));
+        const sent = await S.sendFixes(t, items, `Contract check round ${rounds + 1}`);
+        if (sent) return sent;
       }
       const f = await S.fixFindings(ctx, sides[0].dir, `The contract with ${[...new Set(ours.map((x) => x.with))].join(", ")} does not match on this side – fix these`, lines, "contract fixes");
       if (!f.green) return S.stuckResult(ctx, { step: "cross_contract_check", failed: f.failure ?? "the checks fail after the contract fixes", tried: `round ${rounds + 1} of contract fixes` });

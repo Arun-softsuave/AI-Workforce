@@ -550,9 +550,13 @@ export async function runGoldfish(profile: GoldfishProfile, env: GoldfishEnv): P
 }
 
 /** Calls an agent straight through a runner (for code paths without a StepCtx, e.g. a scope document). */
-export function runnerCall(runner: Runner, sizeTier?: "small" | "medium" | "large") {
+export function runnerCall(runner: Runner, sizeTier?: "small" | "medium" | "large", look: string[] = []) {
+  // 3.7 (G-14): with repositories given, the fresh reviewers may LOOK (read-only search) to check the plan's claims –
+  // still never the lead's conversation
+  const dirs = look.filter(Boolean);
+  const tools = dirs.length ? ["Read", "Grep", "Glob"] : [];
   return (agent: string, prompt: string) => {
     const def = GOLDFISH_AGENTS[agent];
-    return runner.run({ agent, tier: sizeTier ?? def.tier, system: def.system, prompt, schema: def.schema, tools: [], effort: def.effort, maxTurns: def.maxTurns });
+    return runner.run({ agent, tier: sizeTier ?? def.tier, system: def.system, prompt, schema: def.schema, tools, allow: tools, ...(dirs.length ? { cwd: dirs[0], additionalDirectories: dirs.slice(1) } : {}), effort: def.effort, maxTurns: dirs.length ? Math.max(def.maxTurns ?? 2, 12) : def.maxTurns });
   };
 }

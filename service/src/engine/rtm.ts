@@ -110,3 +110,26 @@ export function saveRtm(taskId: string, rows: RtmRow[]): Rtm {
 }
 
 const short = (s: string) => (s.length > 90 ? `${s.slice(0, 87)}…` : s);
+
+/** "tests/a/test_x.py::TestA::test_b" and "tests.a.test_x::test_b" style ids made comparable. */
+const normId = (x: string): string => x.trim().replace(/\\/g, "/").replace(/\.(py|[cm]?[jt]sx?)(?=::|$)/, "").replace(/^\.\//, "").toLowerCase();
+
+/**
+ * 3.7 (G-33): the test ids named as evidence in finish that no recorded run passed. Only checked when the runner
+ * wrote a report (ids known); a repository without one is "exit code only" and said so elsewhere.
+ */
+export function unprovenTestIds(criteria: { criterion?: string; evidence?: string }[], passedIds: string[]): string[] {
+  if (!passedIds.length) return [];
+  const known = passedIds.map(normId);
+  const out: string[] = [];
+  for (const c of criteria) {
+    for (const tok of String(c?.evidence ?? "").match(/[\w./\-]+(?:::[\w\[\]\-.]+)+/g) ?? []) {
+      const t = normId(tok);
+      const file = t.split("::")[0].split("/").pop() ?? "";
+      const name = t.split("::").pop() ?? "";
+      const hit = known.some((k) => k === t || k.endsWith(t) || t.endsWith(k) || (k.endsWith(`::${name}`) && k.split("::")[0].endsWith(file)));
+      if (!hit && !out.includes(tok)) out.push(tok);
+    }
+  }
+  return out;
+}

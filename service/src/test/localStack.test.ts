@@ -177,7 +177,8 @@ test("exact pytest results from its result file – a coverage minimum alone nev
   const file = /--junitxml="([^"]+)"/.exec(r.cmd)![1];
   fs.writeFileSync(file, '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="0" skipped="1" tests="37" time="3.2"><testcase/></testsuite></testsuites>');
   const counts = r.read();
-  assert.deepEqual(counts, { tests: 37, failures: 0, errors: 0 });
+  assert.deepEqual({ tests: counts!.tests, failures: counts!.failures, errors: counts!.errors }, { tests: 37, failures: 0, errors: 0 });
+  assert.deepEqual(counts!.passed, [], "a nameless test case is no id (3.7: ids come from named test cases only)");
   const coverageOnly = { code: 1, output: ".....\nFAIL Required test coverage of 80% not reached. Total coverage: 43.21%" };
   assert.equal(testRunPassed(coverageOnly, counts), true);
   assert.equal(testRunPassed(coverageOnly, { tests: 37, failures: 1, errors: 0 }), false);

@@ -43,7 +43,7 @@ import { captureScreenshots, screenshotsLine, withScreenshots } from "./screensh
 import { scopeRules, scopePrompt, scopeViolations, repoExcluded } from "../policy/scopeGuard.js";
 import { classifyFile, docstringLine, NEVER_PUSH } from "../brain/standards.js";
 import { extraAgentCommands, dependencyFiles, addedDependencies, missingDocstrings } from "./standardsGuard.js";
-import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
+import { ensureLockedEnv, lockedPython, useLockedPython, isPythonBackend, findPython, profileTestCommand, suiteEnvironment, testsNeedDatabase, testsForChange, testFilesForRunner, NO_TESTS_FOUND, withResults, testRunPassed, withTestDbLock, type TestResults, testDbLockKey, startCiServices, withBrowserLock, isBrowserCommand, browserSpecsForChange } from "./localStack.js";
 import { cachedPass, commandKey, reusedLine, passedBeforeNonCodeChanges } from "../git/cmdCache.js";
 import { failingTests, ciFailuresText, ciFailuresDoc, failedOnlyCommand, type CiFailure } from "./ciFailures.js";
 import { ciJobMinutes, recordJobMinutes } from "./ciTimings.js";
@@ -359,7 +359,7 @@ export async function agentTestEnv(ctx: StepCtx, wt: string): Promise<{ ok: bool
  * Run the project's tests. For a Python backend every database variable points at a TEMPORARY database (local
  * PostgreSQL first, Docker second) that is dropped afterwards – never the .env one. envError: no safe database.
  */
-export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string; timedOut?: boolean; command?: string; envNames?: string[] }> {
+export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: string[] | "all", opts: { noFallback?: boolean } = {}): Promise<{ code: number; output: string; envError?: string; scope?: string; where?: string; timedOut?: boolean; command?: string; envNames?: string[]; results?: TestResults }> {
   // the tests for the change (changed test files + tests named after the changed modules); the whole suite only when none
   // match – a backend's full suite can take most of an hour, and CI runs it anyway. `only`: just these test files (the
   // re-run of the ones that failed).
@@ -377,10 +377,10 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
   const once = async (fs_: string[]) => {
     const scope = fs_.length ? `targeted: ${fs_.length} test file${fs_.length > 1 ? "s" : ""} for the change` : "the whole suite";
     // every test passed and only a whole-suite rule (coverage minimum) failed: that says nothing about the change
-    const res = withResults(commandFor(fs_));                       // exact pass / fail counts where the runner can give them
+    const res = withResults(commandFor(fs_), wt);                   // exact pass / fail counts (and 3.7: test ids) where the runner can give them
     // 3.4.0: a run stopped by its time limit is never a pass (nor a failure of the code – see timedOut)
     // 3.5.1: the exact command it ran (the failure report and run_tests({ failed: true }) repeat it)
-    const finish = (r: { code: number; output: string; timedOut?: boolean }) => ({ ...r, code: !r.timedOut && testRunPassed(r, res.read()) ? 0 : r.code || 1, scope, command: commandFor(fs_) });
+    const finish = (r: { code: number; output: string; timedOut?: boolean }) => { const results = res.read(); return { ...r, code: !r.timedOut && testRunPassed(r, results) ? 0 : r.code || 1, scope, command: commandFor(fs_), ...(results ? { results } : {}) }; };
     // 21 Nov (B4): the whole suite that already passed on exactly this code is not run again (a targeted run is cheap)
     const cache = fs_.length ? {} : { cacheKey: "tests", cacheCmd: commandFor(fs_), cacheEnv: {} };
     const limit = suiteTimeoutMs(ctx.project, !fs_.length);
@@ -1150,10 +1150,12 @@ export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Prom
   const files = testCmd ? quickTestFiles(ctx, wt, testCmd) : [];
   let untested: string | undefined;
   let lastTestCmd: string | undefined, lastTestOutput: string | undefined, lastTestEnvNames: string[] = [];
+  let results: TestResults | undefined;
   if (testCmd && files.length) {
     ran.push(`the change's tests and guard tests (${files.length} file${files.length === 1 ? "" : "s"}): ${files.slice(0, 6).join(", ")}${files.length > 6 ? ", …" : ""}`);
     const t = await runTests(ctx, testCmd, wt, files, { noFallback: true });
     lastTestCmd = t.command ?? testCmd; lastTestOutput = t.output; lastTestEnvNames = t.envNames ?? [];
+    results = t.results;
     const env = t.envError ? `no test database: ${t.envError}` : t.timedOut ? timedOutText("The change's tests", t.output) : t.code !== 0 ? environmentFailure(t.output) : undefined;
     if (env) untested = env;
     else if (t.code !== 0) {
@@ -1176,10 +1178,13 @@ export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Prom
   if (stoppedMeanwhile(lead)) return { ok: false, text: `ci_checks for ${p.project_id} was stopped (the ticket was paused or cancelled) – nothing recorded.` };
   const prevAccepted = p.data.leadCi?.accepted;
   mergeData(p.id, { leadCi: { ok, head, at: new Date().toISOString(), quick: true, minutes: Math.round((Date.now() - started) / 60_000), failures, failedJobs: [...new Set(failures.map((f) => f.job))],
-    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, totalTestFiles: repoTestFiles(wt).length, githubOnly, preexisting, ...(untested ? { untested } : {}), ...(report ? { report } : {}), ...(prevAccepted ? { accepted: prevAccepted } : {}) } });
+    testJobsPassed: [], testJobsTotal: 0, testFiles: files.length, totalTestFiles: repoTestFiles(wt).length, githubOnly,
+    // 3.7 (G-33): the runner's own report – counts and test ids – or nothing (then only the exit code is known, and said)
+    ...(results ? { tests: { passed: results.passed.length, failed: results.failures + results.errors, skipped: results.skipped, total: results.tests, ids: results.passed.slice(0, 1500), failedIds: results.failed.slice(0, 200) } } : { tests: null }), preexisting, ...(untested ? { untested } : {}), ...(report ? { report } : {}), ...(prevAccepted ? { accepted: prevAccepted } : {}) } });
   audit("service", "lead.ci_checks", p.id, { ok, quick: true, ran: ran.length, githubOnly: githubOnly.length, failingJobs: failures.length, failingTests: failures.reduce((n, f) => n + f.tests.length, 0), minutes: Math.round((Date.now() - started) / 60_000), lead: lead.id });
   const text = [
     `## ${p.project_id}: ${ok ? `the quick checks PASS – ${files.length} of ${repoTestFiles(wt).length} test files ran (the change's tests, every guard test, tests importing changed code), plus lint / format / types. This is NOT the full CI` : "the quick checks FAIL"} – the full CI runs on GitHub after the PR`,
+    results ? `Test results (the runner's own report): ${results.passed.length} passed, ${results.failures + results.errors} failed, ${results.skipped} skipped of ${results.tests}. Cite test ids from this run as evidence.` : testCmd && files.length ? "Test results: exit code only – this runner wrote no report, so test ids and counts are not proven." : "",
     ok ? "" : `${ciFailuresText(failures, 6000)}\n\nFix ALL of it in ONE round (group by root cause), commit, then call ci_checks again – it takes minutes.${report ? `\nFailure details (command, environment names, full failing output): ${report} – give this path to the helper that fixes it; it reproduces with run_tests({ failed: true }) first.` : ""}`,
     ran.length ? `Ran:\n${ran.map((x) => `- ${x}`).join("\n")}` : "",
     untested ? `Tests not run on this computer: ${untested}` : "",
@@ -2567,6 +2572,35 @@ function answerPart(part: Task, questions: string[], answer: string, by: string)
 }
 
 /** Send a part back to implementing with extra instructions (integration fixes, contract changes, PR feedback). */
+/** A ticket built in parts: the classic lead (dev-lead) or the Claude-led ticket (dev-claude). */
+export const isPartsLead = (t: Pick<Task, "playbook">): boolean => t.playbook === "dev-lead" || t.playbook === "dev-claude";
+
+/**
+ * 3.7 (G-08 / G-15): send fixes found after the build back to whoever wrote the code.
+ * dev-lead: each part rebuilds with its instruction. dev-claude: the ticket's own session fixes every repository at once,
+ * then the moved parts run their final checks again. Undefined when there was nothing to send.
+ */
+export async function sendFixes(lead: Task, items: { part: Task; msg: string }[], what: string): Promise<StepResult | undefined> {
+  const todo = items.filter((i) => i.msg.trim());
+  if (!todo.length) return undefined;
+  if (lead.playbook !== "dev-claude") {
+    for (const i of todo) reworkPart(i.part, i.msg);
+    return { status: "wait", state: "WAITING_PARTS", note: `${what}: sent to ${todo.length} part(s)` };
+  }
+  const { fixWithSession } = await import("./steps/claudeLead.js");
+  const brief = todo.map((i) => `### Repository ${i.part.project_id}\n${i.msg}`).join("\n\n");
+  const r = await fixWithSession(lead.id, undefined, `## ${what} – fix these, run the affected tests, commit, then finish\nFor a ticket line you cannot deliver: ask_user whether to leave its row out – never drop it yourself.\n${untrusted("checks", brief)}`).catch(() => ({ handled: false } as any));
+  if (!r?.handled) return { status: "pause", reason: `${what}: the ticket's session could not take the fix:\n${truncate(brief, 1200)}` };
+  let moved = 0;
+  for (const p of partsOf(lead.id)) {
+    if (!p.worktree || !fs.existsSync(p.worktree)) continue;
+    const fc = getTask(p.id)?.data.finalChecks;
+    const changed = !fc?.head || G.headSha(p.worktree) !== fc.head || G.git(p.worktree, ["status", "--porcelain"], { allowFail: true }).trim().length > 0;
+    if (changed) { reworkPart(p, `Re-check after the session's fix (${what})`, "prepublish"); moved++; }
+  }
+  return moved ? { status: "wait", state: "WAITING_PARTS", note: `${what}: fixed by the ticket's session – final checks again on ${moved} repositor${moved === 1 ? "y" : "ies"}` } : undefined;
+}
+
 export function reworkPart(part: Task, instruction: string, from = "implement_test"): void {
   const at = Math.max(0, stepIndex(getPlaybook(part.playbook ?? "dev-part"), from));
   mergeData(part.id, { feedback: [...(part.data.feedback ?? []), instruction] });
@@ -3470,7 +3504,25 @@ export const STEPS: Record<string, StepFn> = {
     const facts: [string, string][] = [];
     if (d.diffStat) facts.push(["Changes", `${d.diffStat.files} files, +${d.diffStat.added}/-${d.diffStat.removed}`]);
     if (d.tests) facts.push(["Tests", d.testsUnavailable ? "NOT run locally" : d.tests.ran ? (d.tests.passed ? "passed" : "failing") : "none"]);
-    if (d.reviews) facts.push(["Reviews", Object.entries(d.reviews).map(([k, v]: any) => `${k} ${v.pass ? "OK" : "issues"}`).join(", ")]);
+    // 3.7: a Claude-led ticket stores the independent checkers' verdicts as a list – the latest verdict of each, with its commit
+    if (Array.isArray(d.verifyReviews)) {
+      const latest = new Map<string, any>();
+      for (const r of d.verifyReviews) if (r?.checker) latest.set(r.checker, r);
+      if (latest.size) facts.push(["Independent checks", [...latest.values()].map((r) => `${r.checker} ${r.verdict === "pass" ? "pass" : "FAIL"}${(r.findings ?? []).length ? ` (${r.findings.length} finding${r.findings.length === 1 ? "" : "s"})` : ""}`).join(", ")]);
+    }
+    if (d.reviews && !Array.isArray(d.reviews)) facts.push(["Reviews", Object.entries(d.reviews).map(([k, v]: any) => `${k} ${v.pass ? "OK" : "issues"}`).join(", ")]);
+    // 3.7: what you accepted on the way is named at the PR question, never hidden
+    if (isPartsLead(ctx.task)) {
+      const ps = partsOf(ctx.task.id);
+      const tests = ps.map((p) => { const t = p.data.leadCi?.tests; return t ? `${p.project_id} ${t.passed} passed / ${t.failed} failed (runner report, quick CI)` : p.data.leadCi ? `${p.project_id} exit code only (quick CI)` : ""; }).filter(Boolean);
+      if (tests.length) facts.push(["Local tests", `${tests.join("; ")} – the full CI runs on GitHub`]);
+      const acc: string[] = [];
+      for (const r of (Array.isArray(d.rtmAccepted) ? d.rtmAccepted : [])) acc.push(`left out ${r.row}`);
+      if (d.verifyAccepted?.findings?.length) acc.push(`${d.verifyAccepted.findings.length} checker finding(s)`);
+      if (d.integrationAccepted?.issues?.length) acc.push(`${d.integrationAccepted.issues.length} integration issue(s)`);
+      for (const p of ps) if (p.data.designAccepted?.blockers?.length) acc.push(`${p.data.designAccepted.blockers.length} design difference(s) in ${p.project_id}`);
+      if (acc.length) facts.push(["Accepted by you", acc.join("; ")]);
+    }
     if (binding.headSha) facts.push(["Commit", binding.headSha.slice(0, 7)]);
     if (d.unresolvedIssues?.length) facts.push(["Needs attention", `${d.unresolvedIssues.length} unresolved review findings`]);
     const hold = action === "create_pr" ? reviewHold(getTask(ctx.task.id) ?? ctx.task) : undefined;
@@ -3737,6 +3789,13 @@ export const STEPS: Record<string, StepFn> = {
       ctx.save({ integration: { pass: true, single: true, summary: "One repository – no cross-repository check needed", issues: [], criteria: [] } });
       return { status: "ok", note: "single repository" };
     }
+    // 3.7 (G-20): your answer to "fix once more or accept?" – only your own words accept, never a delegated pick
+    if (ctx.task.data.integrationAsked) {
+      const last = (ctx.task.data.clarifications ?? []).at(-1);
+      const accept = last && !last.delegated && /accept/i.test(String(last.answer ?? last.reply ?? ""));
+      ctx.save(accept ? { integrationAsked: null, integrationAccepted: { by: last.by, at: new Date().toISOString(), issues: ctx.task.data.integration?.issues ?? [] } } : { integrationAsked: null, integrationRounds: 0 });
+      if (accept) return { status: "ok", note: "you accepted the open integration issues – listed in the PR" };
+    }
     const changes = parts.map((p) => {
       const tests = p.data.testsUnavailable ? `NOT RUN on this computer (${p.data.testsUnavailable.reason}) – check this side extra carefully` : p.data.tests?.ran ? (p.data.tests.passed ? "passed" : "FAILING") : "no test command";
       return `### ${p.project_id} (branch ${p.branch}) – tests: ${tests}\n${untrusted(`diff:${p.project_id}`, truncate(G.diffAgainst(p.worktree!, p.data.baseSha), 30_000))}`;
@@ -3751,6 +3810,8 @@ export const STEPS: Record<string, StepFn> = {
       ctx.task.data.contract ? `## Contract\n${contractText(ctx.task.data.contract)}` : "",
       `## Repositories (current directory = ${parts[0].project_id}; additional folders: ${parts.slice(1).map((p) => `${p.project_id} = ${p.worktree}`).join(", ")})`,
       stat.issues.length ? `## Static findings from a code scan (they already count – confirm or refute each, then look for what a scan cannot see)\n${CS.staticLines(stat.issues).join("\n")}` : "",
+      // 3.7 (G-20): one severity rubric for every checker
+      v37On("verify", ctx.settings) ? `## Severity rubric (use exactly these levels)\n${(await import("./steps/ticketVerify.js")).severityRubric()}` : "",
       // 2.4 (C2): a later round confirms each earlier finding is fixed – and still reviews the whole change independently
       (ctx.task.data.integrationRounds ?? 0) > 0 && (ctx.task.data.integration?.issues ?? []).length
         ? `## Found in the previous round (confirm each one is fixed, then review everything again – new problems count too)\n${(ctx.task.data.integration.issues as any[]).slice(0, 20).map((x: any) => `- [${x.severity ?? "major"}] ${x.repo ? `${x.repo}: ` : ""}${x.description ?? x.message ?? ""}`).join("\n")}`
@@ -3779,7 +3840,16 @@ export const STEPS: Record<string, StepFn> = {
     const noProgress = rounds >= 2 && (!judgmentOn("progressRounds", ctx.settings) || rounds >= fixRoundsFor(ctx.settings) || !(blocking.length + failingTests.length < lastCount));
     if (noProgress) {
       ctx.save({ integration: { ...integ, pass: false, rounds, blockingCount: blocking.length + failingTests.length } });
-      return { status: "ok", note: `${blocking.length} integration issues remain – shown at the PR approval` };
+      // 3.7 (G-20): blockers left after the fix rounds are not waved through – you decide (accept → listed in the PR)
+      if (v37On("verify", ctx.settings) && !ctx.task.data.integrationAccepted) {
+        const list = [...blocking.map((x: any) => `- [${x.severity ?? "major"}${x.repo ? ` · ${x.repo}` : ""}] ${x.description}`), ...failingTests.map((p) => `- [${p.project_id}] tests failing`)];
+        ctx.save({ integrationAsked: true });
+        return { status: "need_info", context: "Integration check", questions: [{
+          question: `After ${rounds} fix rounds the repositories still don't fit together in ${list.length} point${list.length === 1 ? "" : "s"}:\n${list.slice(0, 12).join("\n")}\nWhat should happen?`,
+          options: ["Fix them – one more round", "Accept them – list them in the PR and go on"],
+        }] };
+      }
+      return { status: "ok", note: `${blocking.length} integration issues remain – ${ctx.task.data.integrationAccepted ? "you accepted them; " : ""}shown at the PR approval` };
     }
     (integ as any).blockingCount = blocking.length + failingTests.length;
     // §1 (2.1): a Claude-led ticket – its own session fixes every repository's problems (it wrote that code); then each

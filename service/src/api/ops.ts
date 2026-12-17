@@ -48,7 +48,7 @@ const STEP_LABEL: Record<string, string> = {
   requirements_interview: "asking you about the requirements", requirements_confirm: "waiting for you to confirm the requirements",
   requirements_handoff: "handing over to planning",
   understand: "reading the ticket and the code of every repository", contract: "agreeing how the repositories connect",
-  lead_plan: "planning every repository", run_parts: "building the repositories", integration_check: "checking the repositories fit together", ticket_verify: "independent checks of the ticket",
+  lead_plan: "planning every repository", run_parts: "building the repositories", integration_check: "checking the repositories fit together", ticket_verify: "independent checks of the ticket", design_check_parts: "comparing the screens with Figma",
   publish_parts: "raising the PRs", part_ready: "done – waiting for the other repositories",
   existing_work: "checking whether it is already in the code",
   self_review: "writing the self-review report",

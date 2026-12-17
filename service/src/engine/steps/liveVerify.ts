@@ -73,7 +73,13 @@ export function liveChecksFor(task: { data: Record<string, any> }): WantedCheck[
   const d = task.data ?? {};
   const map: any[] = Array.isArray(d.plan?.criteriaMap) ? d.plan.criteriaMap : [];
   let list: { criterion: string; path: string }[];
-  if (map.length) {
+  // 3.7 (G-08): the ticket map's use-case and screen rows are walked first – the use case end to end, as the ticket tells it
+  const rows: any[] = Array.isArray(d.rtm?.rows) ? d.rtm.rows.filter((r: any) => !r?.outOfScope && (r?.kind === "use_case" || r?.kind === "ui")) : [];
+  const fromMap = rows.map((r) => ({ criterion: `${r.id} ${String(r.text ?? "").trim()}${Array.isArray(r.criteria) && r.criteria.length ? ` – ${r.criteria.join("; ")}` : ""}`, path: "" }));
+  if (fromMap.length) {
+    const live = map.filter((m) => m && typeof m.live === "string" && m.live.trim()).map((m) => ({ criterion: String(m.criterion ?? "").trim(), path: String(m.live).trim() }));
+    list = [...fromMap, ...live];
+  } else if (map.length) {
     list = map.filter((m) => m && typeof m.live === "string" && m.live.trim()).map((m) => ({ criterion: String(m.criterion ?? "").trim(), path: String(m.live).trim() }));
   } else {
     const crit: unknown[] = Array.isArray(d.criteria) && d.criteria.length ? d.criteria.map((c: any) => (typeof c === "string" ? c : c?.text)) : (d.requirements?.acceptanceCriteria ?? []);
@@ -121,7 +127,7 @@ const okWt = (wt?: string | null): wt is string => !!wt && fs.existsSync(wt);
 export async function backendPairing(task: Task, frontend: ProjectConfig, deps: PairingDeps = {}): Promise<BackendPairing | undefined> {
   const backend = backendOf(frontend);
   if (!backend) return undefined;
-  const lead = task.data?.leadId ? getTask(task.data.leadId) : task.playbook === "dev-lead" ? task : undefined;
+  const lead = task.data?.leadId ? getTask(task.data.leadId) : (task.playbook === "dev-lead" || task.playbook === "dev-claude") ? task : undefined;
   // 1. the same ticket's backend part
   if (lead) {
     const part = partsOf(lead.id).find((p) => p.id !== task.id && p.project_id === backend.id && okWt(p.worktree));
@@ -348,7 +354,7 @@ const cacheKey = (fe: string, be: string, wanted: WantedCheck[]) =>
 
 /** The frontend side of this item: itself, or (a lead) its part in a web-app repository. */
 function frontendOf(t: Task, project: ProjectConfig, isWeb: (p: ProjectConfig) => boolean): { task: Task; project: ProjectConfig } | undefined {
-  if (t.playbook !== "dev-lead") return isWeb(project) ? { task: t, project } : undefined;
+  if (t.playbook !== "dev-lead" && t.playbook !== "dev-claude") return isWeb(project) ? { task: t, project } : undefined;
   for (const p of partsOf(t.id)) {
     const pp = getProject(p.project_id);
     if (pp && isWeb(pp) && okWt(p.worktree)) return { task: p, project: pp };
@@ -386,7 +392,7 @@ export async function liveVerifyStep(ctx: StepCtx, deps: LiveVerifyDeps = defaul
   const t = getTask(ctx.task.id) ?? ctx.task;
   if (t.kind === "part" || t.data.leadId) return { status: "ok", note: "its lead runs the live check" };
   const S = await import("../steps.js");
-  const lead = t.playbook === "dev-lead";
+  const lead = t.playbook === "dev-lead" || t.playbook === "dev-claude";
   if (lead) {
     const sup = await S.superviseParts(ctx);
     if (sup.status !== "ok") return sup;
@@ -540,13 +546,10 @@ async function after(ctx: StepCtx, t: Task, lead: boolean, fe: { task: Task; pro
     const S = await import("../steps.js");
     if (lead) {
       const backendSide = failing.some((c) => /read-back|answered 5|\b5\d\d\b|backend change is on|matches no route/.test(c.detail));
-      let sent = 0;
-      for (const p of partsOf(t.id)) {
-        if (p.id !== fe.task.id && !(backendSide && p.project_id === lv.pairing?.backendProject)) continue;
-        S.reworkPart(p, `The live check (frontend and backend running together) failed:\n${lines.map((x) => `- ${x}`).join("\n")}\nFix this repository's side.`);
-        sent++;
-      }
-      if (sent) return { status: "wait", state: "WAITING_PARTS", note: `live check: ${failing.length} failing – sent to ${sent} part(s), round ${rounds + 1}` };
+      const items = partsOf(t.id).filter((p) => p.id === fe.task.id || (backendSide && p.project_id === lv.pairing?.backendProject))
+        .map((p) => ({ part: p, msg: `The live check (frontend and backend running together) failed:\n${lines.map((x) => `- ${x}`).join("\n")}\nFix this repository's side.` }));
+      const sent = await S.sendFixes(t, items, `Live check round ${rounds + 1}: ${failing.length} failing`);
+      if (sent) return sent;
     } else if (fe.task.worktree) {
       const f = await S.fixFindings(ctx, fe.task.worktree, "The live check (the app running against its backend) failed – fix the code so these work", lines, "live check fixes");
       if (f.changed && !f.green) return S.stuckResult(ctx, { step: "live_verify", failed: f.failure ?? "the checks fail after the live-check fixes", tried: `round ${rounds + 1} of live-check fixes` });

@@ -270,7 +270,7 @@ const skip = (why: string): StepResult => ({ status: "ok", note: `criteria check
 
 /** The folders to judge: this item's worktree, or every ready part of a lead. */
 function foldersOf(t: StepCtx["task"]): Folder[] {
-  if (t.playbook === "dev-lead") {
+  if (t.playbook === "dev-lead" || t.playbook === "dev-claude") {
     return partsOf(t.id).filter((p) => p.state === "PART_READY" && p.worktree && p.data.baseSha).map((p) => ({ id: p.project_id, dir: p.worktree!, baseSha: p.data.baseSha, task: p }));
   }
   return t.worktree && t.data.baseSha ? [{ id: t.project_id, dir: t.worktree, baseSha: t.data.baseSha, task: t }] : [];
@@ -390,15 +390,9 @@ function savedVerified(d: Record<string, any>): Verified {
 async function fixParts(ctx: StepCtx, v: Verified, words: string, all: boolean): Promise<StepResult | undefined> {
   const S = await import("../steps.js");
   const parts = partsOf(ctx.task.id).filter((p) => p.state === "PART_READY");
-  let sent = 0;
-  for (const p of parts) {
-    const list = fixList(v, all, p.project_id);
-    if (!list) continue;
-    S.reworkPart(p, `The criteria check of ${refOf(ctx.task)} found criteria not proven yet (fix your repository's side; skip what belongs to the other one):\n${list}${words ? `\nThe owner asked: ${words}` : ""}\n${FIX_RULES}`);
-    sent++;
-  }
-  if (!sent) return undefined;
-  return { status: "wait", state: "WAITING_PARTS", note: `sent criteria fixes to ${sent} part(s)` };
+  const items = parts.map((p) => ({ part: p, list: fixList(v, all, p.project_id) })).filter((x) => x.list)
+    .map((x) => ({ part: x.part, msg: `The criteria check of ${refOf(ctx.task)} found criteria not proven yet (fix your repository's side; skip what belongs to the other one):\n${x.list}${words ? `\nThe owner asked: ${words}` : ""}\n${FIX_RULES}` }));
+  return S.sendFixes(getTask(ctx.task.id) ?? ctx.task, items, "Criteria not proven yet");
 }
 
 /** The live check's state when it failed or could not run (F3 data.liveVerify), quoted; "" otherwise or once accepted. */
@@ -435,7 +429,7 @@ function acceptAll(ctx: StepCtx, who: string | null): StepResult {
 }
 
 export async function criteriaVerify(ctx: StepCtx): Promise<StepResult> {
-  const lead = ctx.task.playbook === "dev-lead";
+  const lead = ctx.task.playbook === "dev-lead" || ctx.task.playbook === "dev-claude";
   if (lead) {
     const S = await import("../steps.js");
     const sup = await S.superviseParts(ctx);

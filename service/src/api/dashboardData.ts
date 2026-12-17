@@ -60,7 +60,7 @@ export const STEP_STAGE: Record<string, StageKey> = {
   publish: "pr", publish_parts: "pr", fix_publish: "pr", post_review: "pr", qa_publish: "pr", ticket_report: "pr", record_memory: "pr",
   self_review: "review",
   // 1.3 checks and the Claude-led path (#1, 23 Nov): every playbook step has a column
-  doc_readiness: "plan", design_check: "review", cross_contract_check: "review", live_verify: "review", criteria_verify: "review",
+  doc_readiness: "plan", design_check: "review", design_check_parts: "review", cross_contract_check: "review", live_verify: "review", criteria_verify: "review",
   claude_setup: "plan", claude_lead: "plan", claude_handback: "review",
   // side jobs on an open PR
   rebase_prepare: "pr", rebase_apply: "pr", rebase_publish: "pr", pr_screenshots: "pr", ci_watch_check: "pr",
@@ -86,7 +86,7 @@ const STEP_TEXT: Record<string, string> = {
   qa_gate: "QA result shown to you", qa_publish: "Posted the QA result", fetch_pr: "Read the PR", review_pr: "Reviewed the PR",
   review_gate: "Review shown to you", post_review: "Posted the review", existing_work: "Checked what is already built",
   self_review: "Wrote the self-review",
-  doc_readiness: "Fresh-eyes check of the plan", design_check: "Compared the screens with Figma", cross_contract_check: "Checked related tickets in the other repository",
+  doc_readiness: "Fresh-eyes check of the plan", design_check: "Compared the screens with Figma", design_check_parts: "Compared the screens with Figma", cross_contract_check: "Checked related tickets in the other repository",
   live_verify: "Clicked through the change in the app", criteria_verify: "Proved every acceptance criterion",
   claude_setup: "Prepared the workspaces", claude_lead: "Claude session: understand, plan, build, review", claude_handback: "Final checks per repository",
   rebase_prepare: "Fetched the latest base", rebase_apply: "Brought the base branch in", rebase_publish: "Pushed the update",

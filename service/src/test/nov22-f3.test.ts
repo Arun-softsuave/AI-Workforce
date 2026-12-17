@@ -238,8 +238,9 @@ test("responsive: a desktop control missing on tablet / phone and sideways overf
   const diffs = responsiveDifferences(r);
   assert.equal(diffs.length, 3);
   assert.ok(diffs.every((d) => d.severity === "blocker" && d.area.startsWith("Responsive › ")));
-  // the plan's risks accept the missing Edit on small screens: no longer a blocker (still listed, marked accepted)
-  const accept = acceptanceTexts({ plan: { risks: ["The Edit button stays desktop-only below xl for now"] } });
+  // a gap YOU accepted covers the missing Edit on small screens: no longer a blocker (still listed, marked accepted).
+  // 3.7 (G-17): the lead's own plan risks no longer do (release370b.test.ts)
+  const accept = acceptanceTexts({ gaps: [{ text: "The Edit button stays desktop-only below xl for now", accepted: true }] });
   const r2 = responsiveOf(parseProbeLines(PROBES), { dir, accept });
   assert.deepEqual(r2.issues.filter((i) => i.accepted).map((i) => i.view), ["tablet", "phone"]);
   assert.equal(responsiveDifferences(r2).length, 1, "only the overflow is left");

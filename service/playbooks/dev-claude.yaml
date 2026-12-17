@@ -8,6 +8,10 @@ steps:
   - claude_handback       # every changed repository runs the final checks: prepublish + PR text
   - ticket_verify         # 3.7: fresh checkers (reviewer, reachability, criteria) judge the ORIGINAL ticket vs the code; stored verdicts block
   - integration_check     # do the repositories fit together (static scan + reviewer)
+  - design_check_parts    # 3.7 (G-18): each changed web frontend vs its Figma frames; "could not verify" waits for you, never a quiet skip
+  - cross_contract_check  # 3.7: the change against related tickets in the paired repositories
+  - live_verify           # 3.7 (G-08): the ticket map's use case clicked through with frontend + backend running; failures go back to the session
+  - criteria_verify       # 3.7: every criterion proven by a test that ran or a live step; gaps go back to the session (2 rounds) or are accepted by you
   - preview               # 2.8: screenshots + PDF report BEFORE the question, sent with it (the PR reuses them)
   - request_approval      # ONE PR approval for every repository
   - publish_parts         # push, PRs, reviewers, CI watch

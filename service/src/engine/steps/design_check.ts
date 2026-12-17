@@ -22,7 +22,8 @@ import { audit } from "../../core/db.js";
 import { truncate } from "../../core/util.js";
 import * as G from "../../git/git.js";
 import { commitMessageFor } from "../../brain/conventions.js";
-import { getTask, jiraKey } from "../tasks.js";
+import { getTask, jiraKey, partsOf, mergeData } from "../tasks.js";
+import { v37On, getProject } from "../../core/config.js";
 import { webApp, captureScreenshots, shotFiles, type Screenshots, type ShotFile } from "../screenshots.js";
 import { itemFramePointers, designCheckInput, figmaReady, type FigmaDeps, type Frame, type FramePointer } from "../../knowledge/figma.js";
 import type { StepCtx, StepResult } from "../steps.js";
@@ -188,6 +189,45 @@ async function finish(ctx: StepCtx, r: Omit<DesignCheckResult, "at">, autoAccept
   return { status: "ok", note: `${blocking(r.differences).length} design difference(s) remain – flagged for the human approver` };
 }
 
+/**
+ * 3.7 (G-18): the ticket has Figma frames but the check could not compare them. Before 3.7 that was a quiet skip;
+ * now it is a gate like a blocker – "could not verify" is not a pass. "accept design <ref>" goes on (listed in the PR).
+ */
+function unverified(ctx: StepCtx, base: Omit<DesignCheckResult, "at" | "skipped">, why: string): Promise<StepResult> | StepResult {
+  if (!v37On("designOwner", ctx.settings)) return finish(ctx, { ...base, skipped: why });
+  const blockers = [`Could not verify the design: ${why}`];
+  ctx.save({ designCheck: { ...base, skipped: why, unverified: true, at: new Date().toISOString() }, designGate: { at: new Date().toISOString(), blockers } });
+  audit("service", "design.check", ctx.task.id, { ran: false, unverified: true, skipped: why });
+  return designPause(ctx, blockers);
+}
+
+/**
+ * 3.7 (G-08 / G-18): a Claude-led ticket – the design check runs on each web-frontend repository it changed.
+ * Fix rounds stay inside the check (UI-only changes); the moved repository runs its final checks again.
+ */
+export async function designCheckParts(ctx: StepCtx, deps: DesignCheckDeps = defaults): Promise<StepResult> {
+  const S = await import("../steps.js");
+  const sup = await S.superviseParts(ctx);
+  if (sup.status !== "ok") return sup;
+  const notes: string[] = [];
+  for (const p of partsOf(ctx.task.id).filter((x) => x.worktree && x.state === "PART_READY")) {
+    const project = getProject(p.project_id);
+    if (!project || !webApp(project)) continue;
+    const before = G.headSha(p.worktree!);
+    // the part's own data: its designCheck / designGate / reviews never mix with the lead's stored verdicts
+    const pctx = { ...ctx, task: getTask(p.id) ?? p, project } as StepCtx;
+    pctx.save = ((patch: Record<string, any>) => { mergeData(p.id, patch); pctx.task = getTask(p.id)!; return pctx.task; }) as any;
+    const r = await designCheck(pctx, deps);
+    // the lead waits for your reply; "accept / fix design <ref>" finds the part through partId
+    if (r.status !== "ok") { const g = getTask(p.id)?.data.designGate; if (g) ctx.save({ designGate: { ...g, partId: p.id } }); return r; }
+    if (G.headSha(p.worktree!) !== before) { S.reworkPart(getTask(p.id) ?? p, "Re-check after the design fixes", "prepublish"); return { status: "wait", state: "WAITING_PARTS", note: `design fixes in ${p.project_id} – final checks again` }; }
+    notes.push(`${p.project_id}: ${r.note ?? "ok"}`);
+  }
+  if (ctx.task.data.designGate) ctx.save({ designGate: null });
+  return { status: "ok", note: notes.length ? notes.join(" · ") : "no web frontend changed" };
+}
+
+
 /** The pause for blockers left after the fix rounds: what differs, and your two replies. */
 function designPause(ctx: StepCtx, blockers: string[]): StepResult {
   const ref = ctx.task.source_ref ?? ctx.task.id;
@@ -211,12 +251,14 @@ export async function designGateReply(what: "fix" | "accept", ref: string, who: 
     ?? gated.find((x) => (x.source_ref ?? "").toUpperCase().split("@")[0] === want.split("@")[0]);
   if (!t) return `${ref} is not waiting on the design check.`;
   const name = t.source_ref ?? t.id;
+  // 3.7: a Claude-led ticket waits on the lead; the gate belongs to one of its repositories (partId)
+  const target = (t.data.designGate.partId && getTask(t.data.designGate.partId)) || t;
   if (what === "accept") {
-    const head = t.worktree ? G.git(t.worktree, ["rev-parse", "HEAD"], { allowFail: true }) : "";
-    mergeData(t.id, { designAccepted: { by: who, at: new Date().toISOString(), head: head || null, blockers: t.data.designGate.blockers } });
+    const head = target.worktree ? G.git(target.worktree, ["rev-parse", "HEAD"], { allowFail: true }) : "";
+    mergeData(target.id, { designAccepted: { by: who, at: new Date().toISOString(), head: head || null, blockers: t.data.designGate.blockers } });
     audit(`user:${who}`, "design.accepted", t.id, { blockers: (t.data.designGate.blockers ?? []).length });
   } else {
-    mergeData(t.id, { designAccepted: null, designFixAsked: { by: who, at: new Date().toISOString() } });
+    mergeData(target.id, { designAccepted: null, designFixAsked: { by: who, at: new Date().toISOString() } });
     audit(`user:${who}`, "design.fix_again", t.id, {});
   }
   resumeTask(t.id);
@@ -236,7 +278,8 @@ export function acceptanceTexts(data: Record<string, any>): string[] {
   const out: string[] = [];
   const text = (x: any): string => (typeof x === "string" ? x : x && typeof x === "object" ? String(x.text ?? x.gap ?? x.description ?? x.risk ?? JSON.stringify(x)) : "");
   const plan = data.plan ?? {};
-  for (const r of [...(Array.isArray(plan.risks) ? plan.risks : []), ...((Array.isArray(plan.parts) ? plan.parts : []) as any[]).flatMap((p) => (Array.isArray(p?.risks) ? p.risks : []))]) out.push(text(r));
+  // 3.7 (G-17): the lead's own plan risks no longer excuse a difference – only what you accepted does
+  if (!v37On("designOwner")) for (const r of [...(Array.isArray(plan.risks) ? plan.risks : []), ...((Array.isArray(plan.parts) ? plan.parts : []) as any[]).flatMap((p) => (Array.isArray(p?.risks) ? p.risks : []))]) out.push(text(r));
   // the gaps you accepted ("accept gaps", F2: data.gaps[] = {id, text, source, accepted?})
   for (const g of Array.isArray(data.gaps) ? data.gaps : []) if (g?.accepted === true) out.push(text(g));
   return out.filter(Boolean);
@@ -364,13 +407,13 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
   // 1.3 F3: a web frontend still gets the responsive pass (code only – no tokens unless a fix round runs)
   if (!pointers.length) return frontend ? responsiveCheck(ctx, deps, base) : finish(ctx, { ...base, skipped: "no Figma frame in the design document" });
   if (!frontend) return finish(ctx, { ...base, skipped: "this repository is not a web frontend" });
-  if (!figmaReady(deps.figma)) return finish(ctx, { ...base, skipped: "Figma is not connected" });
+  if (!figmaReady(deps.figma)) return unverified(ctx, base, "Figma is not connected");
   const wt = ctx.task.worktree;
-  if (!wt) return finish(ctx, { ...base, skipped: "no workspace for this item" });
+  if (!wt) return unverified(ctx, base, "no workspace for this item");
 
   const input = await designCheckInput(pointers, deps.figma);
   const problems = [...input.problems];
-  if (!input.frames.length) return finish(ctx, { ...base, problems, skipped: `the Figma frames could not be read (${problems[0] ?? "unknown reason"})` });
+  if (!input.frames.length) return unverified(ctx, { ...base, problems }, `the Figma frames could not be read (${problems[0] ?? "unknown reason"})`);
   const frames = input.frames.map((f) => ({ name: f.name, nodeId: f.nodeId, fileKey: f.fileKey, version: f.version }));
   const capture = deps.capture ?? captureScreenshots;
   const { ticketBlock } = await import("../steps.js");
@@ -389,7 +432,7 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
     try { taken = await capture(ctx); shots = shotFiles(taken); } catch (e: any) { problems.push(`screenshots: ${truncate(String(e?.message ?? e), 160)}`); }
     if (!shots.length) {
       const why = taken?.reason ?? taken?.problems?.[0] ?? problems[0] ?? (taken ? "no page could be captured" : "this app cannot be captured");
-      if (!checked) return finish(ctx, { ...base, frames, problems, skipped: `no screenshot of the app (${why})` });
+      if (!checked) return unverified(ctx, { ...base, frames, problems }, `no screenshot of the app (${why})`);
       problems.push("the app could not be captured again after the fix – the last differences are kept");
       break;
     }
@@ -418,4 +461,5 @@ export async function designCheck(ctx: StepCtx, deps: DesignCheckDeps = defaults
 
 export const DESIGN_CHECK_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
   design_check: (ctx) => designCheck(ctx),
+  design_check_parts: (ctx) => designCheckParts(ctx),
 };

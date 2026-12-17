@@ -5,7 +5,7 @@
  * reachability, criteria – get the ORIGINAL ticket, the ticket map, the design document, the Figma pointers and every
  * repository's diff (never the lead's opinion), and can read the code. Their instructions live in the lead-kit skill
  * aiw-verify (an .md file – changed without a release). Code only:
- *  - stores each verdict as data (data.reviews: checker, verdict, findings, the commits it judged),
+ *  - stores each verdict as data (data.verifyReviews: checker, verdict, findings, the commits it judged),
  *  - sends a `fail` or an open major / blocker finding back to the ticket's session, then runs the checkers again on
  *    the new commits (a pass counts only for the commits it judged),
  *  - after two rounds asks the user: fix once more, or accept the findings (listed in the PR).
@@ -18,7 +18,7 @@ import { untrusted } from "../../agents/runner.js";
 import { truncate } from "../../core/util.js";
 import { serviceRoot } from "../../core/paths.js";
 
-export const CHECKERS = ["reviewer", "reachability", "criteria"] as const;
+export const CHECKERS = ["reviewer", "reachability", "criteria", "contract"] as const;   // 3.7 (G-28): + contract
 export type Checker = (typeof CHECKERS)[number];
 export interface Finding { severity: "blocker" | "major" | "minor"; repo?: string; row?: string; description: string; fix?: string; evidence?: string }
 export interface Review { checker: Checker; verdict: "pass" | "fail"; findings: Finding[]; evidence: string[]; commits: Record<string, string>; round: number; at: string }
@@ -52,6 +52,11 @@ export function checkerInstructions(checker: Checker, file = skillFile()): strin
   const severity = section("Severity \\(all checkers\\)") || "blocker/major block; minor never blocks; \"could not check\" is major.";
   const own = section(checker) || `Check the change as the ${checker} checker against the ORIGINAL ticket and its map.`;
   return `# Severity\n${severity}\n\n# Your job (${checker})\n${own}\n\nverdict = "fail" when any finding is blocker or major. row = the ticket-map row id it concerns, or "". Never modify files.`;
+}
+
+/** 3.7 (G-20): the shared severity rubric (aiw-verify skill) – the integration reviewer judges by the same rules. */
+export function severityRubric(file = skillFile()): string {
+  return checkerInstructions("reviewer", file).split("\n\n# Your job")[0].replace(/^# Severity\n/, "");
 }
 
 function skillFile(): string {
@@ -120,7 +125,7 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     }
     ctx.save({ verifyAsked: null, verifyRounds: 0 });
   }
-  if (passedAt(d.reviews, heads)) return { status: "ok", note: "verified on these commits" };
+  if (passedAt(d.verifyReviews, heads)) return { status: "ok", note: "verified on these commits" };
 
   const R = await import("../rtm.js");
   const figma = (d.framePointers ?? []).map((f: any) => `- ${f.name ?? ""} (file ${f.fileKey}, node ${f.nodeId})`).join("\n");
@@ -145,15 +150,15 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     return cleanReview(c, r.data, heads, rounds + 1);
   };
   const reviews = await Promise.all(CHECKERS.map(runOne));
-  const all = [...(getTask(ctx.task.id)?.data.reviews ?? []), ...reviews].slice(-30);
+  const all = [...(getTask(ctx.task.id)?.data.verifyReviews ?? []), ...reviews].slice(-30);
   const blocking = blockingFindings(reviews);
   if (!blocking.length) {
-    ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: null });
+    ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: null });
     return { status: "ok", note: `independent checks passed (${CHECKERS.join(", ")})` };
   }
   const lines = blocking.map((f) => `- [${f.checker}${f.repo ? ` · ${f.repo}` : ""}${f.row ? ` · ${f.row}` : ""} · ${f.severity}] ${f.description}${f.fix ? ` → fix: ${f.fix}` : ""}`);
   if (rounds + 1 >= VERIFY_ROUNDS) {
-    ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true });
+    ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true });
     return { status: "need_info", context: "Independent checks after the build", questions: [{
       question: `After ${rounds + 1} rounds the independent checkers still find ${blocking.length} problem${blocking.length === 1 ? "" : "s"}:\n${lines.slice(0, 12).join("\n")}\nWhat should happen?`,
       options: ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"],
@@ -163,7 +168,7 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
   // then this step runs again on the new commits
   const { fixWithSession } = await import("./claudeLead.js");
   const r = await fixWithSession(ctx.task.id, undefined, `## The independent checkers found problems (round ${rounds + 1})\nThey read the ORIGINAL ticket, the ticket map and your diff. Fix each one (or, for a ticket line you cannot deliver, ask_user whether to leave its row out – never drop it yourself). Run the affected tests, commit, update the ticket map if it changed, then finish.\n${untrusted("verify", lines.join("\n"))}`).catch(() => ({ handled: false } as any));
-  ctx.save({ reviews: all, verifyRounds: rounds + 1, verifyOpen: blocking });
+  ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking });
   if (!r?.handled) return { status: "pause", reason: `The independent checks found ${blocking.length} problem(s) and the ticket's session could not take the fix:\n${lines.slice(0, 8).join("\n")}` };
   for (const p of parts) {
     const fc = getTask(p.id)?.data.finalChecks;

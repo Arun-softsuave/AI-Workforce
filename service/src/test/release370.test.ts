@@ -129,7 +129,7 @@ test("G-15: dev-claude runs the independent verify step after the handback, befo
 });
 
 test("G-25: the checkers' instructions come from the aiw-verify skill; a fail or a major finding blocks; a pass counts only for its commits", () => {
-  for (const c of ["reviewer", "reachability", "criteria"] as const) {
+  for (const c of ["reviewer", "reachability", "criteria", "contract"] as const) {
     const text = checkerInstructions(c);
     assert.match(text, /# Severity/);
     assert.match(text, /blocker/);
@@ -138,7 +138,7 @@ test("G-25: the checkers' instructions come from the aiw-verify skill; a fail or
   assert.match(checkerInstructions("reachability"), /entry point/i);
   const at = { api: "abc" };
   const pass = (c: any): Review => ({ checker: c, verdict: "pass", findings: [{ severity: "minor", description: "nit" }], evidence: [], commits: at, round: 1, at: "" });
-  const reviews = [pass("reviewer"), pass("reachability"), pass("criteria")];
+  const reviews = [pass("reviewer"), pass("reachability"), pass("criteria"), pass("contract")];   // 3.7.0b: + contract (G-28)
   assert.equal(blockingFindings(reviews).length, 0);
   assert.equal(passedAt(reviews, at), true);
   assert.equal(passedAt(reviews, { api: "def" }), false, "a pass on an older commit does not count");

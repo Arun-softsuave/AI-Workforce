@@ -317,7 +317,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const roots = partsOf(t.id).filter((p) => p.worktree).map((p) => ({ id: p.project_id, path: p.worktree! }));
       const checks = profile.checks.length ? profile.checks : (["readiness"] as const);
       // the reviewers' model tier (medium – quality first, 2.4)
-      const call = G.runnerCall(getRunner(), goldfishTier(t.size));
+      const call = G.runnerCall(getRunner(), goldfishTier(t.size), v37On("verify") ? roots.map((r) => r.path) : []);
       const results: { check: string; understanding?: string; findings: ReturnType<typeof G.significantQuestions> }[] = [];
       // 2.6: the reviewers are independent (each reads only the document) – they run at the same time, not one after another
       const runs = await Promise.all(checks.map(async (c) => ({ c, r: await call(G.agentFor(c), G.goldfishPrompt(itemId, c, roots)) })));
@@ -506,6 +506,13 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         const R = await import("../../engine/rtm.js");
         const missing = o.requireRtm && v37On("rtm") ? R.unprovenCriteria(getTask(taskId)?.data?.rtm, criteria) : [];
         if (missing.length) return reply(`Not finished: these acceptance criteria of the ticket map have no evidence in finish:\n${missing.map((m) => `- ${m}`).join("\n")}\nProve each (a test id that ran, a screenshot, a file:line), or – if it can't be done – ask_user whether to leave its row out. Then call finish again with every criterion.`);
+        // 3.7 (G-33): a test id given as evidence must be one a recorded run passed (when the runner wrote a report)
+        if (o.requireRtm && v37On("testProof")) {
+          const { partsOf } = await import("../../engine/tasks.js");
+          const ids = partsOf(taskId).flatMap((p) => (Array.isArray(p.data?.leadCi?.tests?.ids) ? p.data.leadCi.tests.ids : []));
+          const fake = R.unprovenTestIds(criteria, ids);
+          if (fake.length) return reply(`Not finished: these test ids are given as evidence but no recorded ci_checks run passed them:\n${fake.map((m) => `- ${m}`).join("\n")}\nRun ci_checks on the current commit (it records the runner's own report), then cite ids from that run – or give other evidence.`);
+        }
       }
       for (const g of proof?.gaps ?? []) if (!gaps.includes(g)) gaps.push(g);
       const note = setOutcome(holder, { kind: "finish", summary, criteria, gaps });

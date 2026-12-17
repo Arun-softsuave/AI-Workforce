@@ -45,3 +45,13 @@ You prove each acceptance criterion of the map.
    code looks right".
 2. A test that doesn't really check the criterion (asserts something else, mocks the thing under test) is not evidence.
 3. List every criterion with met / not met and the evidence; not met or no evidence is major.
+
+## contract
+The plan and the design document name the interface between the pieces: API paths and methods, request and response
+fields (names, types, nullability), enum values, events, database columns, config keys. Check each one against the code
+as it is now, in every repository of the change:
+- Grep the producer (route definitions, serializers / schemas, models, migrations) AND every consumer (API clients, types,
+  forms, queries). A path that exists only in the plan, a field spelled differently ("shorthand" names), a missing enum
+  value or a type mismatch is **major**; a consumer calling something no producer serves is a **blocker**.
+- Name the exact file:line on both sides as evidence. When the plan names no interface at all, check the ones the diff
+  adds or changes instead. Pass only when every named item exists identically on both sides.

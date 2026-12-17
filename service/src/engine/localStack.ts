@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import type { ProjectConfig } from "../core/config.js";
-import { loadProjects, loadSettings } from "../core/config.js";
+import { loadProjects, loadSettings, v37On } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { getSecret } from "../core/secrets.js";
 import { getMeta, setMeta, audit } from "../core/db.js";
@@ -1480,25 +1480,50 @@ export function onlyCoverageFailed(output: string): boolean {
   return coverage && !testsFailed;
 }
 
+export interface TestResults { tests: number; failures: number; errors: number; skipped: number; passed: string[]; failed: string[] }
+
+/** 3.7 (G-33): the runner's JUnit file → counts and test ids ("file::name"). Pure – tested on fixtures. */
+export function parseJunit(xml: string): TestResults {
+  const tags = xml.match(/<testsuite(?=[\s>])[^>]*>/g) ?? [];
+  const num = (k: string) => tags.reduce((n, tag) => n + Number(new RegExp(`\\s${k}="(\\d+)"`).exec(tag)?.[1] ?? 0), 0);
+  const attr = (tag: string, k: string) => new RegExp(`\\s${k}="([^"]*)"`).exec(tag)?.[1] ?? "";
+  const passed: string[] = [], failed: string[] = [];
+  let skipped = 0;
+  for (const m of xml.matchAll(/<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    const tag = m[1], body = m[3] ?? "";
+    if (!attr(tag, "name")) continue;
+    const where = attr(tag, "file") || attr(tag, "classname").replace(/\./g, "/");
+    const id = `${where}::${attr(tag, "name")}`;
+    if (/<(failure|error)\b/.test(body)) failed.push(id);
+    else if (/<skipped\b/.test(body)) skipped++;
+    else passed.push(id);
+  }
+  const tests = num("tests") || passed.length + failed.length + skipped;
+  return { tests, failures: num("failures"), errors: num("errors"), skipped: num("skipped") || skipped, passed, failed };
+}
+
+/** Is this command a vitest run (directly, or a package script that runs vitest)? */
+function vitestCommand(cmd: string, wt?: string): boolean {
+  if (/\bvitest\b/.test(cmd)) return true;
+  const m = /^(?:npm|pnpm|yarn)\s+(?:run\s+)?([\w:-]+)/.exec(cmd.trim());
+  if (!m || !wt) return false;
+  try { return /\bvitest\b/.test(String(JSON.parse(fs.readFileSync(path.join(wt, "package.json"), "utf8"))?.scripts?.[m[1]] ?? "")); } catch { return false; }
+}
+
 /**
- * Exact results for pytest runs, whatever the verbosity (a repo's own "-q" plus ours prints no summary at all):
- * pytest writes a JUnit XML file; read() gives the counts. Other test runners: undefined (the output text decides).
+ * Exact results whatever the verbosity: pytest (--junitxml) and vitest (junit reporter) write a JUnit file; read()
+ * gives the counts and the test ids. Other runners: undefined (the output text decides, said as "exit code only").
  */
-export function withResults(cmd: string): { cmd: string; read: () => { tests: number; failures: number; errors: number } | undefined } {
-  if (!/\bpytest\b/.test(cmd)) return { cmd, read: () => undefined };
-  const file = path.join(ensureDir(path.join(paths.worktrees(), ".qa")), `junit-${process.pid}-${Date.now()}.xml`);
-  return {
-    cmd: `${cmd} --junitxml="${file}"`,
-    read: () => {
-      try {
-        const xml = fs.readFileSync(file, "utf8");
-        // each <testsuite …> opening tag (not <testsuites>), then the count attribute inside it
-        const tags = xml.match(/<testsuite(?=[\s>])[^>]*>/g) ?? [];
-        const num = (k: string) => tags.reduce((n, tag) => n + Number(new RegExp(`\\s${k}="(\\d+)"`).exec(tag)?.[1] ?? 0), 0);
-        return { tests: num("tests"), failures: num("failures"), errors: num("errors") };
-      } catch { return undefined; } finally { fs.rmSync(file, { force: true }); }
-    },
-  };
+export function withResults(cmd: string, wt?: string): { cmd: string; read: () => TestResults | undefined } {
+  const file = () => path.join(ensureDir(path.join(paths.worktrees(), ".qa")), `junit-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.xml`);
+  const reader = (f: string) => () => { try { return parseJunit(fs.readFileSync(f, "utf8")); } catch { return undefined; } finally { fs.rmSync(f, { force: true }); } };
+  if (/\bpytest\b/.test(cmd)) { const f = file(); return { cmd: `${cmd} --junitxml="${f}"`, read: reader(f) }; }
+  if (v37On("testProof") && vitestCommand(cmd, wt)) {
+    const f = file();
+    const sep = /^(npm|pnpm|yarn)\s/.test(cmd.trim()) && !/\s--(\s|$)/.test(cmd) ? " --" : "";
+    return { cmd: `${cmd}${sep} --reporter=default --reporter=junit --outputFile.junit="${f}"`, read: reader(f) };
+  }
+  return { cmd, read: () => undefined };
 }
 
 /** The final verdict of a test run: the exact counts when known, else the exit code (+ the coverage-only rule). */

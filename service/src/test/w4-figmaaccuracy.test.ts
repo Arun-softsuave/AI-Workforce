@@ -165,9 +165,17 @@ test("not a web frontend, or Figma not connected, or no screenshot → skipped, 
   const f = fakeFigma();
   const t = item("KAN-211");
   assert.match((await designCheck(ctxOf(t), { figma: f.deps, capture: async () => fakeShots(), isFrontend: () => false }) as any).note, /not a web frontend/);
-  assert.match((await designCheck(ctxOf(t), { figma: { ...f.deps, token: () => undefined }, capture: async () => fakeShots(), isFrontend: () => true }) as any).note, /Figma is not connected/);
-  const none = await designCheck(ctxOf(t), { figma: f.deps, capture: async () => ({ taken: false, reason: "the app did not build", pages: [], problems: [], at: "" }), isFrontend: () => true });
-  assert.match((none as any).note, /no screenshot of the app \(the app did not build\)/);
+  // 3.7 (G-18): frames exist but can't be compared → "could not verify" waits for you (never a quiet skip)
+  const off = await designCheck(ctxOf(t), { figma: { ...f.deps, token: () => undefined }, capture: async () => fakeShots(), isFrontend: () => true }) as any;
+  assert.equal(off.status, "pause");
+  assert.match(off.reason, /Could not verify the design: Figma is not connected/);
+  const none = await designCheck(ctxOf(t), { figma: f.deps, capture: async () => ({ taken: false, reason: "the app did not build", pages: [], problems: [], at: "" }), isFrontend: () => true }) as any;
+  assert.match(none.reason, /no screenshot of the app \(the app did not build\)/);
+  assert.equal(getTask(t.id)!.data.designCheck.unverified, true);
+  // the switch restores the old skip
+  process.env.AIW_V37_OFF = "designOwner";
+  try { assert.match((await designCheck(ctxOf(t), { figma: { ...f.deps, token: () => undefined }, capture: async () => fakeShots(), isFrontend: () => true }) as any).note, /Figma is not connected/); }
+  finally { delete process.env.AIW_V37_OFF; }
   assert.equal(runner.calls.length, 0);
 });
 
