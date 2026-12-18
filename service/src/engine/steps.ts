@@ -390,7 +390,10 @@ export async function runTests(ctx: StepCtx, cmd: string, wt: string, only?: str
     if ("error" in te) return { code: 1, output: te.error, envError: te.error, scope };
     try { return { ...finish(await withTestDbLock(testDbLockKey(te.env), () => G.runCommand(res.cmd, wt, limit, te.env, cache))), where: te.where, envNames: Object.keys(te.env ?? {}).sort() }; } finally { te.cleanup(); }
   };
-  const r = await once(files);
+  // 3.7.4: a long file list is run in batches – one command line holding hundreds of files went past the Windows limit
+  // ("The command line is too long") and no test ran at all
+  const batches = testBatches(files, cmd.length);
+  const r = batches.length > 1 ? mergeTestRuns(await (async () => { const out = []; for (const b of batches) out.push(await once(b)); return out; })(), files.length) : await once(files);
   // the runner found none of the named files (not its tests): that is not a failure of the code – run its whole suite
   if (!opts.noFallback && files.length && r.code !== 0 && !("envError" in r && r.envError) && NO_TESTS_FOUND.test(r.output)) {
     audit("service", "tests.untargeted", ctx.task.id, { files: files.slice(0, 10), why: "the runner found no tests in the named files" });
@@ -1152,6 +1155,42 @@ export async function ciChecksForParts(lead: Task, parts: Task[], repo?: string,
  * service-backed jobs: GitHub's CI runs those on the PR, and a red result there is fixed from its log). Minutes, so no
  * failed_only step. The result is recorded as data.leadCi (quick: true) for the finish gate.
  */
+/** 3.7.4: the longest command line a test run gets (Windows stops at 8,191 characters; room is left for the runner's own flags). */
+export const MAX_TEST_COMMAND_CHARS = 6000;
+
+/** Test files split so each command stays under MAX_TEST_COMMAND_CHARS; one batch (or none) when they fit. */
+export function testBatches(files: string[], baseLength: number, max = MAX_TEST_COMMAND_CHARS): string[][] {
+  if (!files.length) return [];
+  const room = Math.max(500, max - baseLength - 200);
+  const out: string[][] = [[]];
+  let len = 0;
+  for (const f of files) {
+    if (out[out.length - 1].length && len + f.length + 1 > room) { out.push([]); len = 0; }
+    out[out.length - 1].push(f); len += f.length + 1;
+  }
+  return out;
+}
+
+/** Batched runs as one result: failed when any batch failed, counts and ids added up, every batch's output kept. */
+export function mergeTestRuns<R extends { code: number; output: string; timedOut?: boolean; envError?: string; scope?: string; command?: string; results?: TestResults }>(runs: R[], fileCount: number): R {
+  const failed = runs.find((r) => r.code !== 0);
+  const withResults = runs.filter((r) => r.results);
+  const results: TestResults | undefined = withResults.length === runs.length ? withResults.reduce<TestResults>((a, r) => ({
+    tests: a.tests + r.results!.tests, failures: a.failures + r.results!.failures, errors: a.errors + r.results!.errors, skipped: a.skipped + r.results!.skipped,
+    passed: [...a.passed, ...r.results!.passed], failed: [...a.failed, ...r.results!.failed],
+  }), { tests: 0, failures: 0, errors: 0, skipped: 0, passed: [], failed: [] }) : undefined;
+  const base = failed ?? runs[runs.length - 1];
+  return {
+    ...base,
+    code: failed ? failed.code || 1 : 0,
+    timedOut: runs.some((r) => r.timedOut) || undefined,
+    output: runs.map((r, i) => `── batch ${i + 1} of ${runs.length}: ${r.code === 0 ? "passed" : "FAILED"}\n${r.output}`).join("\n\n"),
+    scope: `targeted: ${fileCount} test files for the change, in ${runs.length} batches`,
+    command: runs.map((r) => r.command).filter(Boolean).join("\n"),
+    ...(results ? { results } : { results: undefined }),
+  };
+}
+
 export async function quickLeadCheck(ctx: StepCtx, wt: string, lead: Task): Promise<{ ok: boolean; text: string }> {
   const p = ctx.task;
   const started = Date.now();

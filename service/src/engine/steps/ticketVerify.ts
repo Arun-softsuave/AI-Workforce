@@ -113,7 +113,7 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
   if (!parts.length) return { status: "ok", note: "no repository to verify" };
   const heads = Object.fromEntries(parts.map((p) => [p.project_id, G.headSha(p.worktree!)]));
   const d = ctx.task.data;
-  const rounds: number = d.verifyRounds ?? 0;
+  let rounds: number = d.verifyRounds ?? 0;
 
   // the user's answer to "fix once more or accept?" (asked after VERIFY_ROUNDS)
   if (d.verifyAsked) {
@@ -123,7 +123,12 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
       ctx.save({ verifyAsked: null, verifyAccepted: { at: new Date().toISOString(), by: last.by, findings: d.verifyOpen ?? [] } });
       return { status: "ok", note: "the user accepted the open verify findings (listed in the PR)" };
     }
+    // 3.7.4: "fix them" – the open findings go to the ticket's session NOW (before, the local counter kept its old value,
+    // so the checkers re-ran on the unchanged code and the same question came back every few minutes)
     ctx.save({ verifyAsked: null, verifyRounds: 0 });
+    rounds = 0;
+    const open: OpenFinding[] = d.verifyOpen ?? [];
+    if (open.length) return sendVerifyFix(ctx, parts, open, d.verifyReviews ?? [], rounds);
   }
   if (passedAt(d.verifyReviews, heads)) return { status: "ok", note: "verified on these commits" };
 
@@ -156,7 +161,7 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: null });
     return { status: "ok", note: `independent checks passed (${CHECKERS.join(", ")})` };
   }
-  const lines = blocking.map((f) => `- [${f.checker}${f.repo ? ` · ${f.repo}` : ""}${f.row ? ` · ${f.row}` : ""} · ${f.severity}] ${f.description}${f.fix ? ` → fix: ${f.fix}` : ""}`);
+  const lines = verifyLines(blocking);
   if (rounds + 1 >= VERIFY_ROUNDS) {
     ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true });
     return { status: "need_info", context: "Independent checks after the build", questions: [{
@@ -164,8 +169,15 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
       options: ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"],
     }] };
   }
-  // the ticket's own session fixes (it wrote the code); the repositories it moved run their final checks again,
-  // then this step runs again on the new commits
+  return sendVerifyFix(ctx, parts, blocking, all, rounds);
+}
+
+/** The ticket's own session fixes the findings (it wrote the code); the repositories it moved run their final checks again, then the checkers run on the new commits. */
+async function sendVerifyFix(ctx: StepCtx, parts: import("../tasks.js").Task[], blocking: OpenFinding[], all: Review[], rounds: number): Promise<StepResult> {
+  const S = await import("../steps.js");
+  const { getTask } = await import("../tasks.js");
+  const G = await import("../../git/git.js");
+  const lines = verifyLines(blocking);
   const { fixWithSession } = await import("./claudeLead.js");
   const r = await fixWithSession(ctx.task.id, undefined, `## The independent checkers found problems (round ${rounds + 1})\nThey read the ORIGINAL ticket, the ticket map and your diff. Fix each one (or, for a ticket line you cannot deliver, ask_user whether to leave its row out – never drop it yourself). Run the affected tests, commit, update the ticket map if it changed, then finish.\n${untrusted("verify", lines.join("\n"))}`).catch(() => ({ handled: false } as any));
   ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking });
@@ -179,3 +191,6 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
 }
 
 export const TICKET_VERIFY_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = { ticket_verify };
+
+type OpenFinding = Finding & { checker: Checker };
+const verifyLines = (blocking: OpenFinding[]) => blocking.map((f) => `- [${f.checker}${f.repo ? ` · ${f.repo}` : ""}${f.row ? ` · ${f.row}` : ""} · ${f.severity}] ${f.description}${f.fix ? ` → fix: ${f.fix}` : ""}`);

@@ -184,6 +184,12 @@ export function finishGate(leadId: string, parts: Task[], now = Date.now()): { r
       // 3.5.1 (L33): every remaining failure was accepted by the user (on a check of THIS commit) – recorded, not refused
       const ids = failingIds(lc);
       const acc = (lc as any).accepted as { tests?: string[]; by?: string; reason?: string } | undefined;
+      // 3.7.4: no test ids (the job failed before any test ran) – the user accepted exactly these jobs on this commit
+      const accJobs = (lc as any).accepted as { jobs?: string[]; head?: string; by?: string; reason?: string } | undefined;
+      if (!ids.length && accJobs?.jobs?.length && accJobs.head === head && f.every((x) => accJobs.jobs!.includes(x.job))) {
+        gaps.push(`${p.project_id}: the job${f.length === 1 ? "" : "s"} ${f.map((x) => `"${x.job}"`).join(", ")} failed on this computer before any test ran – accepted by ${accJobs.by ?? "the user"}: ${accJobs.reason ?? ""}. NOT PROVEN locally – GitHub CI runs the tests on the PR.`);
+        continue;
+      }
       if (ids.length && acc?.tests?.length && ids.every((i) => acc.tests!.includes(i))) {
         gaps.push(`${p.project_id}: ${ids.length} test${ids.length === 1 ? "" : "s"} fail only on this computer – accepted by ${acc.by ?? "the user"}: ${acc.reason ?? ""} (${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", …" : ""}). GitHub CI runs them on the PR.`);
         continue;
@@ -235,6 +241,16 @@ export function acceptFailures(leadId: string, parts: Task[], repo: string, test
   if (!last) return "Refused: no user answer is newer than this check. Ask the user first (ask_user) – only they can accept failing tests.";
   if (!reason) return "Give the reason in the user's terms.";
   const failing = failingIds(lc);
+  // 3.7.4: a job that failed before any test ran (e.g. its command could not start) names no test – accepted by job,
+  // for this commit only (before, "0 failing tests accepted" was recorded and finish still refused – a loop)
+  if (!failing.length) {
+    const jobs = [...new Set(((lc.failures ?? []) as { job?: string; person?: unknown }[]).filter((f) => !f.person).map((f) => String(f.job ?? "")).filter(Boolean))];
+    if (!jobs.length) return `${part.project_id} has no failing job to accept.`;
+    const byJ = `${last.by ?? "the user"}${last.delegated ? " (you decide – the recommended option)" : ""}`;
+    mergeData(part.id, { leadCi: { ...lc, accepted: { tests: [], jobs, head: lc.head, by: byJ, reason, at: new Date().toISOString() } } });
+    audit("service", "lead.failures_accepted", part.id, { jobs, by: byJ, lead: leadId });
+    return `Recorded: the failed job${jobs.length === 1 ? "" : "s"} ${jobs.map((j) => `"${j}"`).join(", ")} in ${part.project_id} (no test ran, so no test ids) accepted by ${byJ} for commit ${String(lc.head).slice(0, 8)}. finish now lets it through and the PR lists it; a new commit needs ci_checks again.`;
+  }
   const wanted = tests.length ? tests : failing;
   const unknown = wanted.filter((t) => !failing.includes(t));
   if (unknown.length) return `Refused: ${unknown.slice(0, 5).join(", ")} ${unknown.length === 1 ? "is" : "are"} not among the failing tests of the last check (${failing.slice(0, 8).join(", ")}).`;

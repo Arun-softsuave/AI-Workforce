@@ -1486,7 +1486,9 @@ export interface TestResults { tests: number; failures: number; errors: number; 
 export function parseJunit(xml: string): TestResults {
   const tags = xml.match(/<testsuite(?=[\s>])[^>]*>/g) ?? [];
   const num = (k: string) => tags.reduce((n, tag) => n + Number(new RegExp(`\\s${k}="(\\d+)"`).exec(tag)?.[1] ?? 0), 0);
-  const attr = (tag: string, k: string) => new RegExp(`\\s${k}="([^"]*)"`).exec(tag)?.[1] ?? "";
+  // 3.7.4: attribute values are XML-escaped ("a &gt; b") – decoded, so ids match the names the session cites
+  const unxml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, "&");
+  const attr = (tag: string, k: string) => unxml(new RegExp(`\\s${k}="([^"]*)"`).exec(tag)?.[1] ?? "");
   const passed: string[] = [], failed: string[] = [];
   let skipped = 0;
   for (const m of xml.matchAll(/<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g)) {
