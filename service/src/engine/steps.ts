@@ -536,7 +536,16 @@ const feedbackBlock = (t: Task) => {
  */
 async function environmentGate(ctx: StepCtx): Promise<StepResult | undefined> {
   if (ctx.settings.workflow.untestedWork !== "pause") return undefined;
-  const report = await environmentReport(ctx);
+  let report = await environmentReport(ctx);
+  // 3.8 (D2): the Mechanic repairs the environment first; only what it cannot fix blocks the ticket
+  if (report && ctx.project.local.path) {
+    try {
+      const M = await import("./mechanic.js");
+      const r = await M.runMechanic({ taskId: ctx.task.id, projectId: ctx.project.id, repo: ctx.project.local.path, problem: report });
+      if (r.fixed) report = await environmentReport(ctx, true);
+      else if (r.needsUser.length) report = `${report}\nOnly you can do: ${r.needsUser.map((n) => n.question).join(" / ")}`;
+    } catch { /* the report stands */ }
+  }
   if (!report) {
     if (ctx.task.data.blocked?.reason === "environment") {
       // 21 Nov (lessons): the setup that was missing is in place now – what was learned about it is proven
@@ -3574,6 +3583,10 @@ export const STEPS: Record<string, StepFn> = {
       if (d.integrationAccepted?.issues?.length) acc.push(`${d.integrationAccepted.issues.length} integration issue(s)`);
       for (const p of ps) if (p.data.designAccepted?.blockers?.length) acc.push(`${p.data.designAccepted.blockers.length} design difference(s) in ${p.project_id}`);
       if (acc.length) facts.push(["Accepted by you", acc.join("; ")]);
+      // 3.8 (C3): findings the independent judge found mistaken, and (A2) sources not read – shown, never hidden
+      const dis = (d.verifyDismissed ?? []) as { checker?: string; description?: string; why?: string }[];
+      if (dis.length) facts.push(["Dismissed by the judge", dis.slice(0, 5).map((f) => `${f.checker}: ${String(f.description ?? "").slice(0, 100)} (${String(f.why ?? "").slice(0, 100)})`).join("; ")]);
+      try { const SL = await import("./sourceLedger.js"); const sk = SL.skippedSources(ctx.task.id); if (sk.length) facts.push(["Sources not read", sk.map((x) => `${x.id} – ${x.why}`).join("; ")]); } catch { /* none */ }
     }
     // 3.7 (G-34): other open tickets in the same area – migration clashes, merge conflicts and the merge order
     if (action === "create_pr" && v37On("siblings", ctx.settings)) {
@@ -3952,6 +3965,20 @@ export const STEPS: Record<string, StepFn> = {
     if (!a || a.state !== "approved" || a.action !== "create_pr") return { status: "fail", reason: "No valid approval" };
     const bind = ctx.task.data.partBindings;
     if (!bind || bind.approvalId !== a.id) return { status: "fail", reason: "The approval does not match the built change – refresh the task" };
+    // 3.8 (F3): shadow mode – everything ran here; the push and the PRs are only recorded as "would do"
+    {
+      const L = await import("./ledger.js");
+      const shadowParts = partsOf(ctx.task.id).filter((p) => L.isShadow(p.project_id));
+      if (shadowParts.length) {
+        for (const p of shadowParts) {
+          const repo = getProject(p.project_id)?.github?.repo ?? p.project_id;
+          L.ledgerWrite({ taskId: ctx.task.id, target: "git", action: "push", ref: `${repo}:${p.branch ?? ""}`, result: "would do", shadow: true });
+          L.ledgerWrite({ taskId: ctx.task.id, target: "github", action: "createPr", ref: repo, result: "would do", shadow: true });
+        }
+        ctx.save({ shadowRun: { at: new Date().toISOString(), repos: shadowParts.map((p) => p.project_id) } });
+        return { status: "ok", note: `shadow mode: nothing pushed – ${shadowParts.map((p) => p.project_id).join(", ")} would get a branch and a PR (see the ledger)` };
+      }
+    }
     const gh = clients.github();
     if (!gh) return { status: "fail", reason: "GitHub is not connected" };
     // verify every repository first, so nothing is pushed when one of them changed after the approval

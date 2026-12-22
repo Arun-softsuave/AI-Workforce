@@ -17,3 +17,4 @@ steps:
   - publish_parts         # push, PRs, reviewers, CI watch
   - ticket_report         # PDF report after the PR
   - record_memory
+  - retrospective       # 3.8 (E1): a fresh session learns from the ticket - lessons, proposed rules, project answers, skill notes

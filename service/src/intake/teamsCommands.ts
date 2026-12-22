@@ -53,12 +53,14 @@ export const TEAMS_HELP = [
   "• aiw cancel KAN-42@backend · aiw resume KAN-42@backend",
   "• aiw run KAN-57 – start work on a ticket now",
   "• aiw new – start a fresh conversation",
+  "• aiw rules – the project rules I learned from you · aiw rule confirm <id> · aiw rule reject <id>",
+  "• aiw waiting – what is waiting on you, and for how long",
   "",
   "Or just ask a question, e.g. \"which KAN tickets are in progress?\" or \"where is buyer input validated?\"",
   "(in your own Notes chat, start questions with \"aiw\"). I can read your code, the project Brain, tasks and Jira – I can't change anything.",
 ].join("\n");
 
-export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new"]);
+export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new", "rule", "rules", "waiting"]);
 
 /**
  * What a chat message means:
@@ -139,6 +141,25 @@ export async function executeCommand(c: ParsedCommand, who: string): Promise<str
       const r = await toolStart({ ref: c.ref.toUpperCase() } as any, { who, original: `start ${c.ref}` } as any);
       if (r.ask) { const { setAwaiting } = await import("../conductor/state.js"); setAwaiting({ type: "conductor", question: r.ask.question, calls: r.ask.calls, options: r.ask.options, at: Date.now() } as any); return [r.reply, r.ask.question].filter(Boolean).join("\n\n"); }
       return r.reply;
+    }
+    // 3.8 (E2): project rules the retrospective proposed – they reach the briefs only after you confirm one
+    case "rules": case "rule": {
+      const PR = await import("../brain/projectRules.js");
+      const { loadProjects } = await import("../core/config.js");
+      const sub = (c.ref ?? "").toLowerCase();
+      if (sub === "confirm" || sub === "reject") {
+        const id = (c.reason ?? "").trim();
+        if (!id) return `Please add the rule id, e.g. "aiw rule ${sub} rule_1a2b3c4d" (aiw rules lists them).`;
+        for (const p of loadProjects()) { const r = PR.decideRule(p.id, id, sub === "confirm" ? "confirmed" : "rejected"); if (r) { audit(who, `rule.${sub}`, p.id, { id, rule: r.rule }); return `${sub === "confirm" ? "✅ Confirmed" : "Rejected"} for ${p.id}: ${r.rule}`; } }
+        return `No rule ${id}.`;
+      }
+      const lines = loadProjects().flatMap((p) => PR.readRules(p.id).filter((r) => r.state !== "rejected").map((r) => `• ${p.id} · ${r.state === "confirmed" ? "✅" : "❓ proposed"} ${r.rule} (id ${r.id})`));
+      return lines.length ? `${lines.join("\n")}\nConfirm a proposed one: aiw rule confirm <id> · reject: aiw rule reject <id>` : "No project rules yet.";
+    }
+    // 3.8 (F4): what waits on you, oldest first
+    case "waiting": {
+      const W = await import("../engine/waiting.js");
+      return W.waitingBlock() || "Nothing is waiting on you.";
     }
     default: return `Unknown command "${c.cmd}". Type "aiw help".`;
   }

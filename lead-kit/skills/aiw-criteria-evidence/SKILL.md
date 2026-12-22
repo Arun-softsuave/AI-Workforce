@@ -46,3 +46,7 @@ met. The person decides to fix or accept gaps – list them plainly in finish, o
 
 The change waits for the person while any of these is open: a blocker / major finding neither fixed nor accepted, a
 criterion not met and not accepted, an admitted gap not accepted, a live check that ran and failed.
+
+## Examples
+- Good evidence: "tests/orders/test_export.py::test_csv_has_header passed in ci_checks at 9f8e7d6".
+- Not evidence: "the code looks right", "covered by existing tests" without naming one that ran.

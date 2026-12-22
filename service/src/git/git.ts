@@ -14,7 +14,7 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean; ex
   const full = opts.extraHeader ? ["-c", `http.extraheader=${opts.extraHeader}`, ...args] : args;
   try {
     const out = execFileSync("git", full, { windowsHide: true, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, env: opts.env ? { ...process.env, ...opts.env } : undefined }).trim();
-    if (args[0] === "push") notePushed(cwd);
+    if (args[0] === "push") { notePushed(cwd); void import("../engine/ledger.js").then((L) => L.ledgerWrite({ target: "git", action: args.includes("--delete") ? "delete branch" : "push", ref: String(args[args.length - 1] ?? "").replace(/^.*refs\/heads\//, ""), result: "done" })).catch(() => undefined); }
     return out;
   } catch (e: any) {
     if (opts.allowFail) return "";

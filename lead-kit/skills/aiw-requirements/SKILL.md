@@ -45,3 +45,7 @@ Ids are R1, R2 … and stay the same when you update the map.
 - Call requirements_map again after: a user answer, a context update (ticket/criteria/Figma change), a plan change.
 - Before finish: every criterion of the map needs evidence in finish (a test id that ran, a screenshot, file:line).
   If one can't be proven, ask the user whether to leave its row out - don't drop it silently.
+
+## Examples
+- Ticket line "user sees an error when the code is expired" → row R3 [use_case] → criterion "POST /verify with an expired code returns 410 and the form shows the expired message".
+- Ticket line "match the Figma" → one row per frame [design] → criterion "the screen matches frame <name> (design check)".

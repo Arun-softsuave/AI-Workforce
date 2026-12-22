@@ -33,3 +33,8 @@ or ask_user which one wins. Never create a migration revision another open branc
 Only a lookup through the tools above counts (it is recorded). Reading a ticket in another tool doesn't
 show up - use `jira_get_issue` / `prd` for the record. If something can't be read (no access, deleted),
 write that under "Open questions" in the design document and ask_user whether to go on without it.
+
+## Examples
+- The ticket says "as described in FR-212": `prd("FR-212")` first; its acceptance rules become ticket-map rows.
+- The brief lists frame "Checkout / Error state" and the ticket is about checkout errors: `figma(frame: "<id>")`, values into the design document.
+- A linked ticket's Figma is for a different screen: `source_skip` with "linked ticket ABC-9 is about the invoice page, not this one".

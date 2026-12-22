@@ -163,7 +163,23 @@ export function openDb(file: string): DatabaseSync {
   const d = new DatabaseSync(file);
   d.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
   migrate(d, file);
+  ensureV38Tables(d);
   return d;
+}
+
+/**
+ * 3.8: side tables kept outside the numbered migrations (CREATE IF NOT EXISTS, so old and new databases both get them):
+ * session_events = what each Claude session was given and did (context audit); ledger = every outward action.
+ */
+export function ensureV38Tables(d: DatabaseSync): void {
+  d.exec(`
+  CREATE TABLE IF NOT EXISTS session_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, session_id TEXT,
+    phase TEXT, kind TEXT NOT NULL, ref TEXT, detail TEXT, tokens INTEGER, at TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS session_events_task ON session_events(task_id, kind);
+  CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, task_id TEXT, actor TEXT NOT NULL,
+    target TEXT NOT NULL, action TEXT NOT NULL, ref TEXT, result TEXT NOT NULL, shadow INTEGER NOT NULL DEFAULT 0);
+  CREATE INDEX IF NOT EXISTS ledger_task ON ledger(task_id);
+  `);
 }
 
 /** For tests: close and forget the singleton so a new AIW_HOME can be used. */

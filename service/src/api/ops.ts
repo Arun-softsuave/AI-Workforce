@@ -44,7 +44,7 @@ const STEP_LABEL: Record<string, string> = {
   prepare_workspace: "preparing the workspace", context_pack: "reading the project Brain", analyse: "analysing the requirements",
   plan: "planning", plan_review: "reviewing the plan", plan_gate: "waiting for plan approval", implement_test: "implementing and testing",
   reviews: "code / security / QA review", propose_memory: "noting what it learned", prepublish: "final checks (rebase, secret scan, tests)",
-  report: "writing the PR description", request_approval: "waiting for PR approval", publish: "raising the PR", record_memory: "updating the Brain",
+  report: "writing the PR description", request_approval: "waiting for PR approval", publish: "raising the PR", record_memory: "updating the Brain", retrospective: "learning from the ticket",
   requirements_interview: "asking you about the requirements", requirements_confirm: "waiting for you to confirm the requirements",
   requirements_handoff: "handing over to planning",
   understand: "reading the ticket and the code of every repository", contract: "agreeing how the repositories connect",

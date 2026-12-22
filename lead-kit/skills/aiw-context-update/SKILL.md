@@ -33,3 +33,6 @@ The plugin does not restart the ticket when its facts change. It writes the full
 ## 4. Tell helpers
 A helper working on an affected part does not see updates. Send it the decision and the new facts (the file path and the
 exact values), or stop it and brief a fresh one.
+
+## Examples
+- A Jira comment changes the limit from 50 to 100 mid-build: update the ticket map row and the design document, adjust the test, say it in report_progress.

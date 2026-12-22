@@ -1,6 +1,14 @@
 import { db } from "../core/db.js";
 import { listConnections } from "../connectors/registry.js";
 import { mergeOrder } from "../kernel/items.js";
+import { waitingOnYou } from "../engine/waiting.js";
+import { v38On } from "../core/config.js";
+
+/** 3.8 (F4): the waiting refs with how long each has waited (oldest first). */
+function waitingAges(rows: any[], refs: (r: any[]) => string): string {
+  if (!v38On("waiting")) return refs(rows);
+  try { const w = waitingOnYou(); if (!w.length) return refs(rows); return w.slice(0, 5).map((x) => `${x.ref} (${x.hours < 1 ? "<1" : Math.round(x.hours)} h)`).join(", ") + (w.length > 5 ? ", …" : ""); } catch { return refs(rows); }
+}
 
 /**
  * Morning digest (W17, L6): at most 10 lines – done / in progress / waiting on you / blocked / merge next /
@@ -45,7 +53,7 @@ export function buildDigest(now = new Date()): { lines: string[]; body: string }
   const lines = [
     `✅ Done: ${done.length ? `${done.length} – ${refs(done)}` : "none in the last 24 h"}`,
     `⚙️ In progress: ${running.length ? `${running.length} – ${refs(running)}` : "none"}`,
-    `⏳ Waiting on you: ${waiting.length ? `${waiting.length} – ${refs(waiting)}` : "nothing"}`,
+    `⏳ Waiting on you: ${waiting.length ? `${waiting.length} – ${waitingAges(waiting, refs)}` : "nothing"}`,
     `⚠️ Blocked: ${blocked.length ? `${blocked.length} – ${refs(blocked)}` : "nothing"}`,
     `🔀 Merge next: ${mergeNext || "no open PRs"}`,
     `🔌 Connections: ${broken.length ? `${broken.map((c) => `${c.provider} ${c.status}`).join(", ")} – reconnect with \`aiw connect <name>\`` : `${conns.map((c) => c.provider).join(", ") || "none"} – all OK`}`,

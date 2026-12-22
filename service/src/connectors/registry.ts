@@ -22,9 +22,28 @@ export interface ConnectionRow { provider: string; account: string | null; scope
 
 /** Injection points so tests (and future adapters) can replace real clients. */
 export const clients = {
-  jira: (): JiraClient | undefined => createJiraClient(),
-  github: (): GitHubClient | undefined => createGitHubClient(),
+  // 3.8 (F2, F3): every write goes through the ledger; in shadow mode a write is recorded as "would do", not done
+  jira: (): JiraClient | undefined => withLedger(createJiraClient(), "jira", JIRA_WRITES),
+  github: (): GitHubClient | undefined => withLedger(createGitHubClient(), "github", GITHUB_WRITES),
 };
+const JIRA_WRITES = new Set(["addComment", "createIssue", "moveTo", "transition", "editIssue", "assign"]);
+const GITHUB_WRITES = new Set(["createPr", "updatePr", "requestReviewers", "commentOnPr", "createIssue", "commentOnIssue", "postReview", "createReview", "replyToComment", "closePr", "addLabels"]);
+function withLedger<T extends object | undefined>(c: T, target: "jira" | "github", writes: Set<string>): T {
+  if (!c) return c;
+  return new Proxy(c as object, {
+    get(obj, prop, recv) {
+      const v = Reflect.get(obj, prop, recv);
+      if (typeof v !== "function" || typeof prop !== "string" || !writes.has(prop)) return v;
+      return async (...args: unknown[]) => {
+        const L = await import("../engine/ledger.js");
+        const ref = String(args[0] ?? "").slice(0, 120) + (typeof args[1] === "number" || typeof args[1] === "string" ? `#${String(args[1]).slice(0, 40)}` : "");
+        if (L.shadowForRef(String(args[0] ?? ""))) { L.ledgerWrite({ target, action: prop, ref, result: "would do", shadow: true }); return undefined; }
+        try { const r = await (v as (...a: unknown[]) => unknown).apply(obj, args); L.ledgerWrite({ target, action: prop, ref, result: "done" }); return r; }
+        catch (e) { L.ledgerWrite({ target, action: prop, ref, result: "failed" }); throw e; }
+      };
+    },
+  }) as T;
+}
 
 export function listConnections(): ConnectionRow[] {
   return db().prepare("SELECT * FROM connections ORDER BY provider").all() as unknown as ConnectionRow[];

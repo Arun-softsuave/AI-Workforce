@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { contextAudit } from "../engine/sessionEvents.js";
+import { ledgerOf } from "../engine/ledger.js";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { paths, ensureDir, serviceRoot, aiwHome } from "../core/paths.js";
@@ -277,6 +279,7 @@ ${integ}
 ${story ? story.deploy : ""}
 ${story ? story.warnings : ""}
 <h2>Pull requests</h2><ul>${prs.map((p) => `<li>${esc(p.repo)} – <a href="${esc(p.url)}">PR #${esc(p.number)}</a> (not merged)</li>`).join("") || "<li>Raised after your OK – this report was made before the PR question, with the screenshots above.</li>"}</ul>
+${contextSection(lead)}
 ${(w.followUps ?? []).length ? `<h2>Follow-ups</h2><ul>${w.followUps.map((x: string) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
 <h2>What happened</h2><div class="diagram">${tl}</div>
 <p class="meta">Effort: ${tokens >= 1e6 ? `${(tokens / 1e6).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`} tokens · $${usd.toFixed(2)} · started ${esc(new Date(lead.created_at).toLocaleString("en-GB"))}</p>
@@ -369,6 +372,25 @@ export function narrativeHtml(lead: Task, w: any, parts: Task[], design?: { deci
   const warn = [...sibLines, ...sus];
   const warnings = warn.length ? `<h2>Warnings</h2><ul>${warn.map((x) => `<li class="warn">${md(x)}</li>`).join("")}</ul>` : "";
   return { approach, walkthrough: walk, decisions, proof, checks, deploy, warnings };
+}
+
+/**
+ * 3.8 (A3, F2, C3): how the work was informed and what it did outside this computer – required sources not read (and
+ * why), skills loaded, findings the judge dismissed (with why) and the ledger of outward actions.
+ */
+export function contextSection(lead: Task): string {
+  try {
+    const a = contextAudit(lead.id);
+    const skills = [...new Set(a.skills.map((s) => s.skill))];
+    const dismissed = (lead.data.verifyDismissed ?? []) as { checker?: string; description?: string; why?: string }[];
+    const led = ledgerOf(lead.id, 50);
+    const bits: string[] = [];
+    bits.push(`<p>Skills used: ${skills.length ? esc(skills.join(", ")) : "none recorded"} · sources skipped: ${a.sourcesSkipped.length} · prompts sent: ${a.prompts.length}</p>`);
+    if (a.sourcesSkipped.length) bits.push(`<ul>${a.sourcesSkipped.map((x) => `<li class="warn">Not read: ${esc(x.ref)} – ${esc(x.why)}</li>`).join("")}</ul>`);
+    if (dismissed.length) bits.push(`<p class="warn">Checker findings the independent judge found mistaken:</p><ul>${dismissed.map((f) => `<li>[${esc(f.checker ?? "")}] ${esc(f.description ?? "")} – ${esc(f.why ?? "")}</li>`).join("")}</ul>`);
+    if (led.length) bits.push(`<h4>Actions outside this computer</h4><ul>${led.slice(0, 30).map((l) => `<li>${esc(l.at.slice(0, 16).replace("T", " "))} ${esc(l.target)} ${esc(l.action)} <code>${esc(l.ref ?? "")}</code> – ${esc(l.result)}</li>`).join("")}</ul>`);
+    return `<h2>How the work was informed</h2>${bits.join("")}`;
+  } catch { return ""; }
 }
 
 /** The aiw-report skill text (front matter removed); "" when the lead kit is not found. */

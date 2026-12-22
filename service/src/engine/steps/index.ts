@@ -29,6 +29,9 @@ import { CLAUDE_FIX_STEPS } from "./claudeFix.js";
 import { CRITERIA_VERIFY_STEPS } from "./criteriaVerify.js";
 import { TICKET_VERIFY_STEPS, TICKET_CHECKER_AGENT } from "./ticketVerify.js";
 import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
+import { JUDGE_AGENT } from "../verifyJudge.js";
+import { MECHANIC_AGENT } from "../mechanic.js";
+import { RETRO_AGENT, RETRO_STEPS } from "../retro.js";
 import { GOLDFISH_AGENTS } from "../../knowledge/goldfish.js";
 import { KNOWLEDGE_AGENT } from "../../knowledge/askDesk.js";
 import { DISTILLER } from "../../knowledge/broker.js";
@@ -46,6 +49,10 @@ export const WAVE4_AGENTS: Record<string, AgentDef> = {
   "review-learner": REVIEW_LEARNER,
   // 3.7: the independent checkers of a finished Claude-led ticket (instructions from the lead-kit skill aiw-verify)
   "ticket-checker": TICKET_CHECKER_AGENT,
+  // 3.8: the verify judge (C3), the Project Mechanic (D1, D2) and the end-of-ticket retrospective (E1)
+  "verify-judge": JUDGE_AGENT,
+  mechanic: MECHANIC_AGENT,
+  retrospective: RETRO_AGENT,
   knowledge: { ...KNOWLEDGE_AGENT, tools: [] },
   distiller: { ...DISTILLER, effort: "low", maxTurns: 1, tools: [] },
 };
@@ -74,6 +81,7 @@ export const AFTER_PR_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult
   ...CLAUDE_FIX_STEPS,
   // 3.7: independent checkers after the build (G-15 / G-25)
   ...TICKET_VERIFY_STEPS,
+  ...RETRO_STEPS,
 };
 
 export { CI_WATCH_STEPS, REBASE_STEPS, REPLAN_STEPS, CLOSE_STEPS, SCOPE_STEPS, AUDIT_STEPS, ADOPT_STEPS, CLOSE_OUT_LEARNING_STEPS, DOC_READINESS_STEPS, DESIGN_CHECK_STEPS, EXISTING_WORK_STEPS, CROSS_CONTRACT_STEPS, LIVE_VERIFY_STEPS, CRITERIA_VERIFY_STEPS, SELF_REVIEW_STEPS };

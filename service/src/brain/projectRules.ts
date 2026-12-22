@@ -1,0 +1,60 @@
+/**
+ * 3.8 (E2): the project's own rules – things the user said that hold for every ticket ("always …", "never …"). Found by
+ * the retrospective (Claude) as PROPOSED rules; a rule reaches the briefs only after the user confirms it once (Teams /
+ * dashboard). Stored as ~/.ai-workforce/projects/<id>/rules.json and rendered into rules.md for people to read.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { paths } from "../core/paths.js";
+import { v38On } from "../core/config.js";
+
+export interface ProjectRule { id: string; rule: string; from: string; ticket?: string; state: "proposed" | "confirmed" | "rejected"; at: string; decidedAt?: string }
+
+const jsonFile = (pid: string) => path.join(paths.projectDir(pid), "rules.json");
+const mdFile = (pid: string) => path.join(paths.projectDir(pid), "rules.md");
+
+export function readRules(pid: string): ProjectRule[] { try { return JSON.parse(fs.readFileSync(jsonFile(pid), "utf8")); } catch { return []; } }
+function save(pid: string, rules: ProjectRule[]): void {
+  fs.mkdirSync(paths.projectDir(pid), { recursive: true });
+  fs.writeFileSync(jsonFile(pid), JSON.stringify(rules, null, 2));
+  const ok = rules.filter((r) => r.state === "confirmed");
+  fs.writeFileSync(mdFile(pid), `# Project rules (${pid})\n\nConfirmed by you; every ticket's brief carries them.\n\n${ok.map((r) => `- ${r.rule}`).join("\n") || "(none yet)"}\n`);
+}
+
+const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+
+/** Propose a rule (a repeat of an existing one is ignored). Returns the rule. */
+export function proposeRule(pid: string, r: { rule: string; from: string; ticket?: string }): ProjectRule {
+  const rules = readRules(pid);
+  const have = rules.find((x) => norm(x.rule) === norm(r.rule));
+  if (have) return have;
+  const rec: ProjectRule = { id: `rule_${crypto.randomBytes(4).toString("hex")}`, rule: r.rule.trim().slice(0, 300), from: r.from.slice(0, 200), ticket: r.ticket, state: "proposed", at: new Date().toISOString() };
+  save(pid, [...rules, rec]);
+  return rec;
+}
+
+/** Confirm or reject a proposed rule (the user's decision). */
+export function decideRule(pid: string, id: string, state: "confirmed" | "rejected"): ProjectRule | undefined {
+  const rules = readRules(pid);
+  const r = rules.find((x) => x.id === id);
+  if (!r) return undefined;
+  r.state = state; r.decidedAt = new Date().toISOString();
+  save(pid, rules);
+  return r;
+}
+
+export function deleteRule(pid: string, id: string): boolean {
+  const rules = readRules(pid);
+  const rest = rules.filter((x) => x.id !== id);
+  if (rest.length === rules.length) return false;
+  save(pid, rest);
+  return true;
+}
+
+/** The confirmed rules block for briefs ("" when none or switched off). */
+export function projectRulesBlock(pid: string): string {
+  if (!v38On("projectRules")) return "";
+  const ok = readRules(pid).filter((r) => r.state === "confirmed");
+  return ok.length ? `## Project rules you gave (always follow)\n${ok.map((r) => `- ${r.rule}`).join("\n")}` : "";
+}

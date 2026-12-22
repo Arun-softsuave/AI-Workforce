@@ -1,4 +1,6 @@
 import "./helpers.js";
+// 3.7 behaviour of these tools (the 3.8 ask ladder, skill / source gates and tool clean-up have their own tests in release380.test.ts)
+process.env.AIW_V38_OFF = "askLadder,questionKey,phaseSkills,sourceGate,tools";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { leadToolHandlers, leadToolNames, queueLeadMessage, leadTeamsSent, LEAD_SERVER, LEAD_TOOLS_RULE, PLAN_SECTION, type LeadHolder } from "../agents/tools/leadTools.js";

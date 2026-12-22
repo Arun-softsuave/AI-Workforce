@@ -118,6 +118,8 @@ async function main(): Promise<void> {
     // A9: once a week, who joined or went quiet on your repositories (one message, nothing changed without you)
     if (now - lastTeam > 3_600_000) {
       lastTeam = now;
+      // 3.8 (F4): one reminder for anything waiting on you longer than workflow.v38.remindAfterH (working hours)
+      void import("../engine/waiting.js").then((W) => runTimed("Waiting on you", () => W.remindWaiting())).catch((e) => logger.warn("waiting reminder failed", { error: e?.message }));
       void import("../core/team.js").then((T) => runTimed("Team check", () => T.weeklyTeamCheck())).catch((e) => logger.warn("team check failed", { error: e?.message }));
     }
     // 21 Nov: the plugin handbook and the knowledge page – at start (first loop) and every 10 minutes, rebuilt only when
@@ -177,6 +179,7 @@ function registerTimers(s: ReturnType<typeof loadSettings>): void {
     registerTimer("Environment re-check", 5 * 60_000, "Restarts work that waited for the local setup to be fixed");
     registerTimer("Figma watch", s.limits.pollMinutes * 60_000, "Design changes in the Figma frames of active work");
     registerTimer("Team check", "weekly", "Who joined or went quiet on your repositories");
+    registerTimer("Waiting on you", 3_600_000, "One reminder for a question or approval waiting longer than a few hours");
     registerTimer("Knowledge page", 10 * 60_000, "The plugin handbook and the knowledge page, rebuilt when what they show changed");
     setNextRun("Digest", nextDaily(s.workflow?.checkupTime));
   } catch (e: any) { logger.warn("timer registry failed", { error: e.message }); }

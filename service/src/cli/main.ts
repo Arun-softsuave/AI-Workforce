@@ -789,7 +789,29 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "explain": {
-      if (!sub) { out("Usage: aiw explain <ticket>", json); return 1; }
+      if (!sub) { out("Usage: aiw explain <ticket> [--context]", json); return 1; }
+      // 3.8 (A3): what Claude was given and read for this ticket – required sources, skills per phase, prompts, actions
+      if (a.context) {
+        const { getTask: gt } = await import("../engine/tasks.js");
+        const t0 = gt(sub);
+        const d = t0 ? { ref: t0.source_ref ?? t0.id } : undefined;
+        const id = t0?.id ?? sub;
+        const { itemContext } = await import("../api/dashboardData.js");
+        try {
+          const c = await itemContext(id);
+          if (json) { out(c, true); return 0; }
+          const lines = [
+            `Context of ${d?.ref ?? sub}`,
+            "Required sources:", ...(c.sources.length ? c.sources.map((x: any) => `  ${x.state === "read" ? "✓" : x.state === "skipped" ? "↷" : "✗"} ${x.label}${x.why ? ` – ${x.why}` : ""}`) : ["  (none recorded)"]),
+            "Skills per phase:", ...c.phases.map((p: any) => `  ${p.phase}: ${p.required.map((r: string) => `${p.loaded.includes(r) ? "✓" : "✗"} ${r}`).join(", ") || "none"}`),
+            "Prompts sent:", ...(c.prompts.length ? c.prompts.map((p: any) => `  ${p.file} (${p.phase ?? ""}, ~${p.tokens ?? 0} tokens)`) : ["  (none)"]),
+            `Compactions: ${c.compactions} · helper reports: ${c.helperReports.length} · findings back after "fixed": ${c.reopened}`,
+            ...(c.ledger.length ? ["Actions outside this computer:", ...c.ledger.slice(0, 20).map((l: any) => `  ${l.at.slice(0, 16)} ${l.target} ${l.action} ${l.ref ?? ""} – ${l.result}`)] : []),
+          ];
+          out(lines.join("\n"), false);
+          return 0;
+        } catch (e: any) { out(`No ticket ${sub}: ${e?.message ?? e}`, json); return 1; }
+      }
       const { explainItem } = await import("../api/ops.js");
       const r = await explainItem(sub);
       out(json ? r : r.text, json);

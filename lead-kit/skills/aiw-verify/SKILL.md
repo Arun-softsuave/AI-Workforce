@@ -55,3 +55,23 @@ as it is now, in every repository of the change:
   value or a type mismatch is **major**; a consumer calling something no producer serves is a **blocker**.
 - Name the exact file:line on both sides as evidence. When the plan names no interface at all, check the ones the diff
   adds or changes instead. Pass only when every named item exists identically on both sides.
+
+## judge
+You judge the verification ROUNDS, not the code alone. You get every round's findings, which ones the session said it
+fixed (and at which commit) and which came back, and the CI facts. Decide ONE verdict:
+- **fix** – the findings are real and the session can fix them. Say in `why` what it must do differently this time
+  (a finding that came back after "fixed" means the last fix missed the cause – name the cause).
+- **wrong** – a finding is mistaken: prove it from the code (file:line, a test that passed) and put the finding's
+  description in `dismissed`. Never dismiss a finding because it is inconvenient or because the CI is green.
+- **human** – only a person can settle it: scope, a product choice, accepting a gap, a disagreement between the ticket
+  and the design. Write ONE short `question` (at most ~25 words), 2-3 `options`, your `recommendation` first.
+"Could not check" is not "wrong": either the checker needs another way (fix) or a person decides (human).
+
+### Examples
+- Round 2: reviewer again "empty state missing" after the session said fixed at 1a2b3c4; OrdersList.tsx:42 still
+  renders nothing for []. → fix: "the fix added EmptyState to the wrong branch – render it when items.length === 0".
+- criteria: "C4 has no evidence" but test test_export_csv_has_header (passed at 9f8e7d6) asserts exactly C4.
+  → wrong, dismissed: ["C4 has no evidence"].
+- reachability: "the new setting is not reachable from any page"; the ticket says "admin-only via API for now".
+  → human: "The new setting has no page yet – the ticket says API only. Keep it API-only for this ticket?"
+  [Yes, API only / Add the settings page now].

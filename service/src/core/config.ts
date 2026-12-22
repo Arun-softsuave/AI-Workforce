@@ -3,7 +3,7 @@ import YAML from "yaml";
 import { paths, ensureBaseDirs } from "./paths.js";
 
 export type Tier = "small" | "medium" | "large";
-export type Autonomy = "observe" | "plan" | "prepare" | "publish-drafts";
+export type Autonomy = "observe" | "plan" | "prepare" | "publish-drafts" | "shadow";
 export type Channel = "inbox" | "desktop" | "slack" | "teams" | "teams-personal";
 export type Size = "S" | "M" | "L";
 
@@ -86,6 +86,8 @@ export interface Settings {
      * CI, test counts and ids, "quick CI passed (n of N)" wording.
      */
     v37?: Partial<Record<V37Key, boolean>>;
+    /** 3.8: "works like a human" items (all default on) plus numbers: briefTokens, remindAfterH, maxCheckerRounds. */
+    v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
     /**
      * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
@@ -268,6 +270,27 @@ export function v37On(key: V37Key, s?: { workflow?: { v37?: Record<string, boole
   let w = s?.workflow;
   if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
   return w?.v37?.[key] !== false;
+}
+
+/** 3.8: is one "works like a human" item on (workflow.v38.<key>, default true; AIW_V38_OFF=key1,key2 turns some off)? */
+export type V38Key = "phaseSkills" | "sourceGate" | "contextAudit" | "altitude" | "budget" | "clearTools" | "compactRules" | "tools"
+  | "helperReports" | "askLadder" | "questionKey" | "noFixedAsks" | "checkerTests" | "fixApplied" | "profile" | "mechanic" | "retro"
+  | "projectRules" | "prCare" | "ledger" | "shadow" | "waiting";
+export const V38_KEYS: V38Key[] = ["phaseSkills", "sourceGate", "contextAudit", "altitude", "budget", "clearTools", "compactRules", "tools",
+  "helperReports", "askLadder", "questionKey", "noFixedAsks", "checkerTests", "fixApplied", "profile", "mechanic", "retro",
+  "projectRules", "prCare", "ledger", "shadow", "waiting"];
+export function v38On(key: V38Key, s?: { workflow?: { v38?: Record<string, unknown> } }): boolean {
+  if ((process.env.AIW_V38_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  return w?.v38?.[key] !== false;
+}
+/** 3.8: a number setting under workflow.v38 (briefTokens, remindAfterH …) with its default. */
+export function v38Num(key: string, dflt: number, s?: { workflow?: { v38?: Record<string, unknown> } }): number {
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  const v = Number(w?.v38?.[key]);
+  return Number.isFinite(v) && v > 0 ? v : dflt;
 }
 
 /** 3.5: "quick" (default) or "full" – see workflow.localCi. */

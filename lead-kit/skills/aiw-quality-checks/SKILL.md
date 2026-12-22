@@ -57,3 +57,7 @@ skips the new logic. Report a finding only with strong evidence (e.g. a field na
 - A database change has its migration in the repository's migration tool.
 - No secrets, no authorship notes naming a tool or assistant, commit messages in the team's format.
 - The project's tests, lint and type checks pass in every repository.
+
+## Examples
+- A limit of 100: tests for 99, 100 and 101 (boundary values).
+- A submit that can be clicked twice: a test that the second request does not create a duplicate (idempotent re-submit).

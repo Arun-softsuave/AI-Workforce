@@ -24,7 +24,7 @@
   function svg(n, w) { w = w || 17; return '<svg viewBox="0 0 24 24" width="' + w + '" height="' + w + '" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICON[n] + '</svg>'; }
 
   ICON.tree = '<rect x="3" y="3" width="7" height="5" rx="1.2"/><rect x="14" y="10" width="7" height="5" rx="1.2"/><rect x="14" y="17" width="7" height="4" rx="1.2"/><path d="M6.5 8v10.5H14M6.5 12.5H14"/>';
-  var VIEWS = [['overview', 'Overview', 'home'], ['tickets', 'Tickets', 'board'], ['scopes', 'Sprints & epics', 'tree'], ['agents', 'Agents', 'agents'], ['background', 'Background', 'clock'], ['connections', 'Connections', 'plug']];
+  var VIEWS = [['overview', 'Overview', 'home'], ['tickets', 'Tickets', 'board'], ['scopes', 'Sprints & epics', 'tree'], ['agents', 'Agents', 'agents'], ['background', 'Background', 'clock'], ['memory', 'Project memory', 'tree'], ['connections', 'Connections', 'plug']];
   var PALETTE = ['#1E4FD8', '#7C3AED', '#0E7490', '#B45309', '#BE123C', '#15803D', '#4D7C0F', '#9D174D'];
   var LOGO = { jira: ['#1868DB', 'J'], github: ['#24292F', 'G'], figma: ['#A259FF', 'F'], teams: ['#5B5FC7', 'T'], 'teams-personal': ['#5B5FC7', 'T'], notion: ['#37352F', 'N'], slack: ['#4A154B', 'S'], model: ['#C2410C', 'M'] };
 
@@ -67,6 +67,26 @@
       .then(function () { loading = false; if (S.dirty) { S.dirty = false; scheduleRefresh(); } });
   }
   function scheduleRefresh(ms) { clearTimeout(refreshT); refreshT = setTimeout(function () { load(); if (S.view === 'agents') loadAgents(); if (S.drawerId) loadDrawer(S.drawerId, true); }, ms == null ? 600 : ms); }
+  // 3.8 (E2, D1, F4): what the plugin learned per project and what waits on you
+  function loadMemory() { return api('GET', '/api/memory').then(function (m) { S.memory = m; if (S.view === 'memory') render(); }).catch(function () {}); }
+  function memoryView() {
+    var m = S.memory; if (!m) { loadMemory(); return '<div class="col"><div class="muted">Loading…</div></div>'; }
+    var wait = (m.waiting || []).map(function (w) { return '<li><button class="link" type="button" data-open="' + esc(w.taskId) + '">' + esc(w.ref) + '</button> – ' + esc(w.what) + ' <span class="muted">(' + (w.hours < 1 ? '<1' : Math.round(w.hours)) + ' h)</span></li>'; }).join('');
+    var proj = (m.projects || []).map(function (p) {
+      var prof = p.profile ? Object.keys(p.profile.entries || {}).map(function (k) { var e = p.profile.entries[k]; return '<li>' + (e.ok ? '✓ ' : '✗ ') + esc(k) + ': <span class="mono">' + esc(e.value) + '</span>' + (e.provenAt ? ' <span class="muted">' + esc(String(e.provenAt).slice(0, 10)) + '</span>' : '') + '</li>'; }).join('') : '';
+      var rules = (p.rules || []).map(function (r) { return '<li>' + (r.state === 'confirmed' ? '✓ ' : r.state === 'proposed' ? '? ' : '✗ ') + esc(r.rule) + ' <span class="muted">(' + esc(r.state) + ', id ' + esc(r.id) + ')</span></li>'; }).join('');
+      var ans = (p.answers || []).slice(-15).map(function (a) { return '<li>' + esc(a.question) + ' → <b>' + esc(a.answer) + '</b> <span class="muted">' + esc(a.by) + '</span></li>'; }).join('');
+      var les = (p.lessons || []).slice(-10).map(function (l) { return '<li>' + esc(l.text || '') + '</li>'; }).join('');
+      return '<section><div class="sec-h"><h2>' + esc(p.id) + '</h2></div>' +
+        '<div class="lbl">How it runs here (proven)</div>' + (prof ? '<ul>' + prof + '</ul>' : '<div class="muted">Not learned yet – the Mechanic learns it at the next ticket.</div>') +
+        '<div class="lbl">Project rules</div>' + (rules ? '<ul>' + rules + '</ul><div class="muted">Confirm or reject in Teams: "rule confirm &lt;id&gt;" / "rule reject &lt;id&gt;".</div>' : '<div class="muted">None yet.</div>') +
+        '<div class="lbl">Answers kept for every ticket</div>' + (ans ? '<ul>' + ans + '</ul>' : '<div class="muted">None yet.</div>') +
+        (les ? '<div class="lbl">Recent lessons</div><ul>' + les + '</ul>' : '') + '</section>';
+    }).join('');
+    var fb = (m.projects && m.projects[0] && m.projects[0].skillFeedback || []).filter(function (f) { return f.state === 'proposed'; }).map(function (f) { return '<li><b>' + esc(f.skill) + '</b>: ' + esc(f.missing) + ' <span class="muted">(' + esc(f.ticket) + ')</span></li>'; }).join('');
+    return '<div class="col"><section><div class="sec-h"><h2>Waiting on you</h2></div>' + (wait ? '<ul>' + wait + '</ul>' : '<div class="muted">Nothing.</div>') + '</section>' + proj +
+      (fb ? '<section><div class="sec-h"><h2>Skill notes from retrospectives</h2><p>Proposed changes to the plugin instructions – nothing changes until you accept one.</p></div><ul>' + fb + '</ul></section>' : '') + '</div>';
+  }
   function loadAgents() { return api('GET', '/api/agents').then(function (a) { S.agents = a; if (S.view === 'agents') render(); }).catch(function () { /* shown on next refresh */ }); }
   function showError(m) { var e = $('#errorBar'); e.textContent = m; e.hidden = false; }
   function setData(d) {
@@ -372,6 +392,8 @@
       V.innerHTML = scopesView();
     } else if (S.view === 'agents') {
       V.innerHTML = agentsView();
+    } else if (S.view === 'memory') {
+      V.innerHTML = memoryView();
     } else if (S.view === 'background') {
       V.innerHTML = '<div class="col"><div class="banner">' + svg('clock') + '<span>These run by themselves. Most use <b>no AI at all</b>, so they cost nothing.</span></div>' + jobsHtml(true) + feedHtml() + '</div>';
     } else {
@@ -382,8 +404,11 @@
 
   // ------------------------------------------------------------------ drawer
   function loadDrawer(id, quiet) {
-    return api('GET', '/api/items/' + encodeURIComponent(id) + '/timeline').then(function (t) { if (S.drawerId !== id) return; S.drawer = t; drawDrawer(); })
-      .catch(function (e) { if (!quiet) toast(e.message); });
+    return api('GET', '/api/items/' + encodeURIComponent(id) + '/timeline').then(function (t) {
+      if (S.drawerId !== id) return; S.drawer = t; drawDrawer();
+      // 3.8 (A3): the Context section – what Claude was given and read, filled in when it arrives
+      return api('GET', '/api/items/' + encodeURIComponent(id) + '/context').then(function (c) { if (S.drawerId !== id || !S.drawer) return; S.drawer.context = c; drawDrawer(); }).catch(function () {});
+    }).catch(function (e) { if (!quiet) toast(e.message); });
   }
   function openTicket(id) {
     if (!id) return;
@@ -411,9 +436,24 @@
       '<div><div class="lbl">What happened</div><ol class="tl">' + (t.timeline || []).map(function (e) {
         return '<li class="' + esc(e.mark) + '"><span class="m">' + (e.mark === 'done' ? '✓' : e.mark === 'ask' ? '?' : e.mark === 'bad' ? '!' : '') + '</span><div><div class="st">' + esc(e.title) + '</div>' + (e.who ? '<div class="who">' + esc(e.who) + '</div>' : '') + '</div><time>' + esc(hhmm(e.at)) + '</time></li>';
       }).join('') + '</ol></div>' +
+      contextHtml(t.context) +
       (t.usage ? '<div><div class="lbl">Tokens read (lead + helpers)</div><div class="muted">' + esc(t.usage.total) + '</div><ul class="muted">' + t.usage.agents.map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('') + '</ul></div>' : '') +
       '<div class="kv"><div><span>Tokens</span><b class="num">' + ktok(t.tokens) + '</b></div><div><span>Cost</span><b class="num">$' + Number(t.cost || 0).toFixed(2) + '</b></div><div><span>PR</span><b>' + esc((t.prs || []).map(function (p) { return p.label; }).join(', ') || '–') + '</b></div></div>' +
       '</div>' + (acts ? '<div class="dacts">' + acts + '</div>' : '');
+  }
+  // 3.8 (A3, F2): required sources (read / skipped / missing), skills per phase, prompts sent, compactions, outward actions
+  function contextHtml(c) {
+    if (!c) return '';
+    var src = (c.sources || []).map(function (x) { return '<li>' + (x.state === 'read' ? '✓ ' : x.state === 'skipped' ? '↷ ' : '✗ ') + esc(x.label) + (x.why ? ' <span class="muted">– ' + esc(x.why) + '</span>' : '') + '</li>'; }).join('');
+    var ph = (c.phases || []).map(function (p) { return '<li>' + esc(p.phase) + ': ' + (p.required.length ? p.required.map(function (r) { return (p.loaded.indexOf(r) >= 0 ? '✓ ' : '✗ ') + esc(r); }).join(', ') : 'none') + '</li>'; }).join('');
+    var pr = (c.prompts || []).map(function (p) { return '<li class="mono">' + esc(p.file) + ' <span class="muted">' + esc(p.phase || '') + ' · ~' + Number(p.tokens || 0) + ' tokens · ' + esc(hhmm(p.at)) + '</span></li>'; }).join('');
+    var led = (c.ledger || []).slice(0, 15).map(function (l) { return '<li>' + esc(l.target) + ' ' + esc(l.action) + ' <span class="mono">' + esc(l.ref || '') + '</span> – ' + esc(l.result) + '</li>'; }).join('');
+    return '<div><div class="lbl">Context given to Claude</div>' +
+      (src ? '<div class="muted">Required sources</div><ul>' + src + '</ul>' : '<div class="muted">No required sources recorded.</div>') +
+      '<div class="muted">Skills per phase</div><ul>' + ph + '</ul>' +
+      (pr ? '<div class="muted">Prompts sent (saved under the ticket folder: context/prompts)</div><ul>' + pr + '</ul>' : '') +
+      '<div class="muted">Compactions: ' + Number(c.compactions || 0) + ' · helper reports: ' + (c.helperReports || []).length + ' · findings back after "fixed": ' + Number(c.reopened || 0) + '</div>' +
+      (led ? '<div class="muted">Actions outside this computer</div><ul>' + led + '</ul>' : '') + '</div>';
   }
   function conflictHtml(c) {
     if (!c) return '';
@@ -570,7 +610,7 @@
   function route() {
     var h = location.hash.slice(1);
     S.view = VIEWS.some(function (v) { return v[0] === h; }) ? h : 'overview';
-    closeDrawer(); if (S.view === 'agents') loadAgents(); render(); window.scrollTo(0, 0);
+    closeDrawer(); if (S.view === 'agents') loadAgents(); if (S.view === 'memory') { S.memory = null; } render(); window.scrollTo(0, 0);
   }
   window.addEventListener('hashchange', route);
 

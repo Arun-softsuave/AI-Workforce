@@ -145,11 +145,20 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     `## The changes\n${diffs}`,
   ].filter(Boolean).join("\n\n");
 
+  // 3.8 (C4): every checker sees what the CI ran (counts, failing and passed ids) and may run targeted tests itself;
+  // 3.8 (C5): the findings the session says it fixed are named, so each fix is confirmed or reported back
+  const { v38On } = await import("../../core/config.js");
+  const J = await import("../verifyJudge.js");
+  const prevOpen: OpenFinding[] = v38On("fixApplied", ctx.settings) ? (d.verifyOpen ?? []) : [];
+  const fixedNote = prevOpen.length ? J.fixedBlock(prevOpen, heads) : "";
+  const checkerTests = v38On("checkerTests", ctx.settings);
+  const compact = checkerTests ? await checkerCompact(parts[0]) : undefined;
   const runOne = async (c: Checker): Promise<Review> => {
-    const extra = c === "criteria" ? `\n\n${evidenceBlock(d, parts)}` : "";
-    const r = await ctx.agent("ticket-checker", `${shared}${extra}\n\n${checkerInstructions(c)}`, {
+    const extra = c === "criteria" || checkerTests ? `\n\n${evidenceBlock(d, parts)}` : "";
+    const testNote = compact ? "\n\nYou may run targeted tests yourself (run_tests with the test files) to confirm a doubt. \"Could not check\" is allowed only with the exact reason (what you tried and what stopped it)." : "";
+    const r = await ctx.agent("ticket-checker", `${shared}${extra}${fixedNote ? `\n\n${fixedNote}` : ""}\n\n${checkerInstructions(c)}${testNote}`, {
       cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 40,
-      softMaxTurns: true,
+      softMaxTurns: true, ...(compact ? { compact } : {}),
     });
     if (!r.ok) return cleanReview(c, { verdict: "fail", findings: [{ severity: "major", description: `the ${c} checker could not finish (${String((r as any).error ?? "out of turns")}) – not verified` }] }, heads, rounds + 1);
     return cleanReview(c, r.data, heads, rounds + 1);
@@ -162,6 +171,51 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     return { status: "ok", note: `independent checks passed (${CHECKERS.join(", ")})` };
   }
   const lines = verifyLines(blocking);
+  // 3.8 (C5): which findings came back after the session said they were fixed
+  const reopened = prevOpen.length ? J.reopenedFindings(ctx.task.id, prevOpen, blocking, heads) : [];
+  // 3.8 (C3): a fresh judge decides – no fixed "after N rounds ask" rule. Hard stop after maxCheckerRounds.
+  if (v38On("noFixedAsks", ctx.settings)) {
+    const { v38Num } = await import("../../core/config.js");
+    const maxRounds = v38Num("maxCheckerRounds", 6, ctx.settings);
+    const history = [...((d.verifyHistory ?? []) as { round: number; findings: OpenFinding[] }[]), { round: rounds + 1, findings: blocking }].slice(-10);
+    if (rounds + 1 >= maxRounds) {
+      ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true, verifyHistory: history });
+      return { status: "need_info", context: "Independent checks after the build", questions: [{
+        question: `The independent checks still find ${blocking.length} problem${blocking.length === 1 ? "" : "s"} after ${rounds + 1} rounds (the limit):\n${lines.slice(0, 12).join("\n")}${reopened.length ? `\n${reopened.length} came back after being reported fixed.` : ""}\nWhat should happen?`,
+        options: ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"],
+      }] };
+    }
+    if (rounds + 1 >= 2 || reopened.length) {
+      const jr = await ctx.agent("verify-judge", J.judgePrompt({ ticket: S.ticketBlock(ctx.task), rounds: history, reopened, ci: evidenceBlock(d, parts) }), {
+        cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 30, softMaxTurns: true,
+      });
+      const judge = jr.ok ? J.cleanJudge(jr.data) : { verdict: "fix" as const, why: "the judge could not run – one more fix round", dismissed: [] as string[] };
+      const { recordEvent } = await import("../sessionEvents.js");
+      recordEvent(ctx.task.id, "judge", { ref: judge.verdict, detail: judge.why.slice(0, 400) });
+      if (judge.verdict === "wrong") {
+        const keep = blocking.filter((f) => !judge.dismissed.some((x) => J.sameFinding(x, f.description)));
+        const dismissed = blocking.filter((f) => !keep.includes(f));
+        const prevDismissed = d.verifyDismissed ?? [];
+        ctx.save({ verifyDismissed: [...prevDismissed, ...dismissed.map((f) => ({ ...f, by: "judge", why: judge.why }))] });
+        if (!keep.length) {
+          ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: null, verifyHistory: history });
+          return { status: "ok", note: `the judge found the remaining findings mistaken (${judge.why.slice(0, 160)}) – listed in the PR question` };
+        }
+        ctx.save({ verifyHistory: history });
+        return sendVerifyFix(ctx, parts, keep, all, rounds);
+      }
+      if (judge.verdict === "human") {
+        ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true, verifyHistory: history });
+        const opts = judge.options?.length ? judge.options : ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"];
+        return { status: "need_info", context: "Independent checks after the build", questions: [{
+          question: `${judge.question || "The independent checks need your decision."}\n${lines.slice(0, 8).join("\n")}\nMy pick: ${judge.recommendation || opts[0]} – ${judge.why.slice(0, 200)}`,
+          options: opts,
+        }] };
+      }
+      ctx.save({ verifyHistory: history });
+    }
+    return sendVerifyFix(ctx, parts, blocking, all, rounds);
+  }
   if (rounds + 1 >= VERIFY_ROUNDS) {
     ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true });
     return { status: "need_info", context: "Independent checks after the build", questions: [{
@@ -188,6 +242,20 @@ async function sendVerifyFix(ctx: StepCtx, parts: import("../tasks.js").Task[], 
     if (moved) S.reworkPart(p, "Re-check after the session fixed the independent checkers' findings", "prepublish");
   }
   return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${blocking.length} verify finding(s) – final checks, then the checkers again (round ${rounds + 1})` };
+}
+
+/** 3.8 (C4): targeted test tools for a checker – only when the tests need no database (the CI facts cover the rest). */
+async function checkerCompact(part: import("../tasks.js").Task): Promise<import("../../agents/tools/compact.js").CompactProfile | undefined> {
+  try {
+    const { getProject } = await import("../../core/config.js");
+    const pr = getProject(part.project_id);
+    const cmd = pr?.local?.testCommand;
+    if (!pr || !cmd) return undefined;
+    const { testsNeedDatabase } = await import("../localStack.js");
+    if (testsNeedDatabase(pr)) return undefined;
+    const { profileOf } = await import("../testProfile.js");
+    return { testCommand: cmd, testFiles: profileOf(pr).testFiles, lintCommands: [], base: part.data.baseSha, taskId: part.id };
+  } catch { return undefined; }
 }
 
 export const TICKET_VERIFY_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = { ticket_verify };

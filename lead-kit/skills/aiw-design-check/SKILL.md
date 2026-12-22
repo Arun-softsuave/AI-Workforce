@@ -41,3 +41,7 @@ the repository's own breakpoints (tailwind screens, CSS @media widths) to say ex
 ## 5. Fix rounds
 Blocking differences go back to the frontend builder with the exact expected values – at most 2 fix rounds. What is
 left after that is reported as a finding for the person approving the change.
+
+## Examples
+- Frame says padding 16, the app has 12 on the card: minor, with both values and the file:line.
+- A whole section of the frame is missing in the app: major.

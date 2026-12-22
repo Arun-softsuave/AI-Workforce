@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, v38On, v38Num, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
@@ -376,7 +376,10 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     const needsRules = builder || name === "reviewer" || name === "ci-fixer";
     const model = builder && cheapBuilders ? "sonnet" : a.model;
     const budget = mode !== "chat" && (builder || name === "ci-fixer") && v37On("preflight") ? `\n\n${HELPER_BUDGET_RULE}` : "";
-    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}) };
+    // 3.8 (B4): a short final report (the lead's context pays for every word); (B1) helpers compact earlier
+    const reportCap = v38On("helperReports") ? `\n\n${HELPER_REPORT_RULE}` : "";
+    const compactAt = mode !== "chat" && v38On("clearTools") ? { autoCompactWindow: HELPER_COMPACT_WINDOW } : {};
+    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}${reportCap}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}), ...compactAt };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
@@ -384,6 +387,13 @@ export function helperAgents(subagents: Record<string, { description: string; pr
   }
   return agents;
 }
+
+/** 3.8 (B4): the helpers' final report size (condensed 1-2k token summaries) – details go to the design document. */
+export const HELPER_REPORT_RULE = "Final report to the lead: at most ~1,500 tokens – the result, file:line references, tests run and their result, anything left open. Long details (lists, logs, full findings) go into a file under the ticket's design document folder or the design document section the lead names; give the path.";
+/** 3.8 (B4): a report longer than this (tokens) is stored as a file and the lead gets a pointer. */
+export const HELPER_REPORT_MAX = 3_000;
+/** 3.8 (B1): helpers compact at this many tokens (lower than the lead). */
+export const HELPER_COMPACT_WINDOW = 100_000;
 
 /**
  * 3.3 (B1): the builders get each repository's rules card (brain/rulesCard.ts – the team's instruction files condensed to
@@ -683,9 +693,59 @@ export async function ticketContext(lead: Task): Promise<string> {
     infoBlock(lead.data),
     (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (put the ones still open after reading the code in your ONE ask_user batch)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
     await siblingsFor(lead),
+    await v38Blocks(lead),
     await manifestFor(lead, frames ? frames.split("\n").length : 0),
   ].filter(Boolean).join("\n\n");
 }
+
+/** 3.8: the required sources (A2), the project's confirmed rules (E2) and its proven run profile (D1). */
+async function v38Blocks(lead: Task): Promise<string> {
+  const out: string[] = [];
+  try { const SL = await import("../sourceLedger.js"); const b = await SL.requiredSourcesBlock(lead); if (b) out.push(b); } catch { /* none */ }
+  const repos = [...new Set([lead.project_id, ...partsOf(lead.id).map((p) => p.project_id)])];
+  try { const PR = await import("../../brain/projectRules.js"); for (const r of repos) { const b = PR.projectRulesBlock(r); if (b) out.push(b.replace("## Project rules you gave", `## Project rules you gave – ${r}`)); } } catch { /* none */ }
+  if (v38On("profile")) { try { const PP = await import("../../brain/projectProfile.js"); for (const r of repos) { const b = PP.profileBlock(r); if (b) out.push(b.replace("## How this project runs here", `## How ${r} runs here`)); } } catch { /* none */ } }
+  return out.join("\n\n");
+}
+
+/** 3.8 (D2): when a ci_checks result failed for an environment reason, the Mechanic repairs it (once per result). */
+async function mechanicFor(lead: Task, parts: Task[], repo: string | undefined, text: string): Promise<import("../mechanic.js").MechanicResult | undefined> {
+  if (!v38On("mechanic")) return undefined;
+  const M = await import("../mechanic.js");
+  if (!M.looksEnvironmental(text)) return undefined;
+  const p = parts.find((x) => !repo || x.project_id === repo) ?? parts[0];
+  if (!p?.worktree) return undefined;
+  return M.repairIfEnvironmental({ taskId: lead.id, projectId: p.project_id, repo: p.worktree, failure: text });
+}
+
+/** 3.8 (B1): the lead's compaction window (tokens) – earlier than the model's full window. */
+export const LEAD_COMPACT_WINDOW = 160_000;
+
+/**
+ * 3.8 (A4): the system prompt at the "right altitude" – the same content in clear XML sections (role, how you work,
+ * when to ask, tools, done means) with a few canonical examples, instead of one long run of headings.
+ */
+export function altitude(system: string): string {
+  if (!v38On("altitude")) return system;
+  const tag: Record<string, string> = { "Role": "role", "Goal": "goal", "What you already have": "context", "How to read (R8)": "how_you_read", "Steps": "how_you_work", "Done when": "done_means", "Your tools": "tools" };
+  const parts = system.split(/^# /m);
+  const head = parts.shift() ?? "";
+  const body = parts.map((p) => { const nl = p.indexOf("\n"); const title = (nl < 0 ? p : p.slice(0, nl)).trim(); const rest = nl < 0 ? "" : p.slice(nl + 1).trim(); const t = tag[title] ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""); return `<${t}>\n# ${title}\n${rest}\n</${t}>`; }).join("\n\n");
+  return `${head}${body}\n\n${WHEN_TO_ASK}\n\n${CANONICAL_EXAMPLES}`;
+}
+
+export const WHEN_TO_ASK = `<when_to_ask>
+Ask the user only when BOTH are true: the answer is not in the ticket, linked tickets, product document, Figma, code, git history, the Brain or sibling tickets (you looked – skill aiw-ask), AND a wrong guess would be costly or hard to undo. Otherwise decide, write the assumption in the design document, and list it in the plan.
+Always ask (fixed checkpoints): cutting scope or leaving a ticket line out, accepting a failure or a gap, an action that affects other people. The plan and the PR are approved through their own steps.
+An environment problem (install, service, port, disk, command line) is never a question: say it in one line – the Mechanic repairs it.
+</when_to_ask>`;
+
+export const CANONICAL_EXAMPLES = `<examples>
+<example name="a good question">ask_user: "Should a cancelled order still show in the buyer's list?" why_it_matters: "the list query and its test differ; changing it later means a migration of the saved filters" checked: ["ticket + AC (silent)", "product document section on order states (silent)", "code: list filters only active orders today"] recommendation: "Hide them – matches today's behaviour and the Figma frame shows no cancelled state" options: ["Hide them", "Show them greyed out"]</example>
+<example name="not a question">The ticket says "export as CSV" and the code already has a CSV helper used by two other exports: use it, note "uses the existing CSV helper (file:line)" in the design document. No question.</example>
+<example name="a good plan row">R3 "user sees an error when the code is expired" → criterion C3 "POST /verify with an expired code returns 410 and the form shows the expired message" → proved by test verify_expired_code_shows_message.</example>
+<example name="a good finding fix">Finding "the empty state is missing" fixed at 1a2b3c4: added EmptyState to OrdersList.tsx:42 and the test orders_list_shows_empty_state; ci_checks passed at 1a2b3c4.</example>
+</examples>`;
 
 /** 3.7 (G-34): open tickets in the same area – their files, migrations and conflicts with this one. */
 async function siblingsFor(lead: Task): Promise<string> {
@@ -1046,6 +1106,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   let watch = agentWatchdog(ctrl);
   const env = agentEnv(settings.models.provider);
   if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = LEAD_BASH_MAX_OUTPUT;
+  // 3.8 (B3): the lead's own tools are loaded at the start – no searching for them again and again (24-37 ToolSearch
+  // calls per lead on the 3.7 tickets)
+  if (v38On("tools") && env.ENABLE_TOOL_SEARCH === undefined) env.ENABLE_TOOL_SEARCH = "false";
   const dirs = parts.map((p) => p.worktree!).filter(Boolean);
   // one session per phase: a work turn must leave a handoff note before its plan and its finish
   const requireHandoff = mode === "work" && perPhaseSessions(settings);
@@ -1060,12 +1123,23 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   let liveInput: ReturnType<typeof leadInput> | undefined;
   const ciRun = async (repo: string | undefined, failedOnly: boolean): Promise<string> => {
     ci.active++; watch.pause();
-    try { const { ciChecksForParts } = await import("../steps.js"); return await ciChecksForParts(lead, parts, repo, { failedOnly }); }
+    try {
+      const { ciChecksForParts } = await import("../steps.js");
+      const text = await ciChecksForParts(lead, parts, repo, { failedOnly });
+      // 3.8 (D2): a failure of the ENVIRONMENT (not the code) goes to the Mechanic, then the check runs once more
+      const fix = await mechanicFor(lead, parts, repo, text);
+      if (!fix) return text;
+      const again = fix.fixed ? await ciChecksForParts(lead, parts, repo, { failedOnly }) : text;
+      return `${again}\n\n[The environment was repaired by the plugin's Mechanic before this result: ${fix.summary.slice(0, 300)}${fix.needsUser.length ? ` – still needs the user: ${fix.needsUser.map((n) => n.question).join(" / ")} (ask_user with these if they block you)` : ""}]`;
+    }
     finally { ci.active--; watch.resume(); }
   };
+  // 3.8 (A1): the phase this session is in (plan before approval, build after, fix on a PR) – its skills gate its exits
+  const PS = await import("../../agents/phaseSkills.js");
+  const phaseNow = () => PS.phaseOf(mode, getTask(lead.id)?.data);
   const mcpServers: Record<string, any> = {
     [LT.LEAD_SERVER]: await LT.createLeadToolsServer({
-      taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff, requireRtm: mode === "work",
+      taskId: lead.id, itemId: lead.id, holder, agentLabel: "lead", requireHandoff, requireRtm: mode === "work", phase: phaseNow,
       // 2.6.7: the whole suite and every CI job, run ONCE by the plugin on the committed code (the final check reuses it)
       ciChecks: async (repo?: string, o: { failedOnly?: boolean; background?: boolean } = {}) => {
         const wts = ciWorktrees(parts, repo);
@@ -1120,7 +1194,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         }
       } catch (e: any) { logger.warn("lead: test environment failed", { repo: p.project_id, error: e.message }); }
       // 3.3 (D1): the part's id – a test file that timed out on its own is not run again for this repository
-      const profile = { testCommand: pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha, taskId: p.id, ...(testEnv ? { env: testEnv } : {}) } as any;
+      // 3.8 (D1): a proven profile's test command first (learned and proven by the Mechanic), else the configured one
+      const PPm = await import("../../brain/projectProfile.js");
+      const profile = { testCommand: PPm.provenValue(pr.id, p.worktree, "test") ?? pr.local?.testCommand, testFiles: profileOf(pr).testFiles, lintCommands: pr.conventions?.checks ?? [], base: p.data.baseSha, taskId: p.id, ...(testEnv ? { env: testEnv } : {}) } as any;
       mcpServers[key] = await C.createCompactToolsServer(p.worktree, profile);
       allowed.push(...C.compactToolNames().map((n) => n.replace(`mcp__${C.COMPACT_SERVER}__`, `mcp__${key}__`)));
     } catch (e: any) { logger.warn("lead: compact tools unavailable", { repo: p.project_id, error: e.message }); }
@@ -1137,7 +1213,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     const hasRunTests = parts.some((p) => !!getProject(p.project_id)?.local?.testCommand);
     return { eff, hasGraph, hasRunTests, wholeReads: new Map<string, Set<string>>() };
   })() : undefined;
-  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx, ciBusy: () => ci.busy() }, (tool, input, response, agent) => {
+  const { survivalBlock } = await import("../compactState.js");
+  const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx, ciBusy: () => ci.busy(),
+    taskId: lead.id, itemId: lead.id, phase: phaseNow, ...(v38On("compactRules") ? { afterCompact: () => survivalBlock(lead.id, parts) } : {}) }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
   const { readRulesCard } = await import("../../brain/rulesCard.js");
@@ -1179,7 +1257,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           // test results there (writes outside the worktrees stay blocked by the hooks)
           additionalDirectories: [...dirs.slice(1), LEAD_TEMP_DIR],
           // the authorship and untrusted-text rules are R6 and R5 of LEAD_SYSTEM's numbered list – stated once
-          systemPrompt: leadSystemPrompt(LT.LEAD_TOOLS_RULE, mode, mode === "work" ? efficiencyRules(eff, settings.models.provider, parts.length) : ""),
+          systemPrompt: altitude(leadSystemPrompt(LT.LEAD_TOOLS_RULE, mode, mode === "work" ? efficiencyRules(eff, settings.models.provider, parts.length) : "")),
           agents,
           mcpServers,
           allowedTools: [...allowed, ...baseTools],
@@ -1189,6 +1267,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           permissionMode: "dontAsk",
           maxTurns: mode === "chat" ? 30 : mode === "fix" ? 200 : 400,
           settingSources: ["project"],
+          // 3.8 (B1): compact earlier than the model's full window – old tool output stops crowding the attention
+          // budget; what must survive is given back after each compaction (B2, hooks)
+          ...(mode !== "chat" && v38On("clearTools") ? { settings: { autoCompactWindow: v38Num("compactWindow", LEAD_COMPACT_WINDOW) } } : {}),
           persistSession: true,
           ...(resumeId ? { resume: resumeId } : {}),
           abortController: ctrl,
@@ -1260,7 +1341,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
     } catch { return run; }
   };
   try {
-    let run = await once(prompt, resume);
+    const { leadPrompt } = await import("../briefBudget.js");
+    let run = await once(mode === "chat" ? prompt : leadPrompt(lead.id, phaseNow(), prompt, { first: !resume, sessionId: resume }), resume);
     // no outcome yet and the session can continue (ran out of turns / ended early): nudge it on, at most twice
     // L1: a lead that sent helpers off ends its turn to wait for them – keep it going (up to LEAD_CONTINUATIONS) while it
     // works; a usage limit or an error ends the run (the step reports it, "resume" continues the same session)
@@ -1363,7 +1445,7 @@ export async function leadTurn(ref: string, message: string, mode: Exclude<LeadM
   const cur = getTask(lead.id)!.data.lead ?? {};
   const fixSummary = mode === "fix" ? String(holder.outcome?.summary ?? run.text ?? "").replace(/\s+/g, " ").slice(0, 300) : "";
   const patch = mode === "fix" && perPhase
-    ? { fixSessionId: run.sessionId ?? fixResume, fixAt: now, sessions: run.sessionId && run.sessionId !== fixResume ? [...(cur.sessions ?? []), { phase: "fix", sessionId: run.sessionId, at: now }] : cur.sessions }
+    ? { fixSessionId: run.sessionId ?? fixResume, fixAt: now, fixJobs: run.sessionId && run.sessionId !== fixResume ? 1 : (cur.fixJobs ?? 0) + 1, sessions: run.sessionId && run.sessionId !== fixResume ? [...(cur.sessions ?? []), { phase: "fix", sessionId: run.sessionId, at: now }] : cur.sessions }
     : { sessionId: run.sessionId ?? lead.data.lead.sessionId };
   const lastFixes = fixSummary ? [...(cur.lastFixes ?? []), { at: now, summary: fixSummary }].slice(-5) : cur.lastFixes;
   mergeData(lead.id, { lead: { ...cur, ...patch, ...(lastFixes ? { lastFixes } : {}), lastTurn: { mode, at: now } } });
@@ -1388,8 +1470,14 @@ export const FIX_SESSION_REUSE_MS = 2 * 60 * 60_000;
 export function reusableFixSession(lead: Pick<Task, "data">, now = Date.now()): string | undefined {
   const l = lead.data?.lead ?? {};
   if (!l.fixSessionId || !l.fixAt) return undefined;
+  // 3.8 (F1): PR care – one standing session per open pull request: every CI failure, review comment or conflict resumes
+  // the same session (it already knows the change), however much time passed. It compacts early (B1) and keeps its
+  // state across compactions (B2), so it does not grow without bound. A new session starts after PR_CARE_MAX_JOBS jobs.
+  if (v38On("prCare") && !l.fixSessionClosed && (l.fixJobs ?? 0) < PR_CARE_MAX_JOBS) return l.fixSessionId;
   return now - new Date(l.fixAt).getTime() < FIX_SESSION_REUSE_MS ? l.fixSessionId : undefined;
 }
+/** 3.8 (F1): after this many PR jobs in one standing session, the next job starts fresh (from the handoff note). */
+export const PR_CARE_MAX_JOBS = 12;
 
 /**
  * The first prompt of a fresh fix session: the job, the whole ticket (2.4), its folders, the handoff, the design sections
@@ -1475,6 +1563,23 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       ctx.save({ preflight: { at: new Date().toISOString(), freeBytes: pf.freeBytes, needBytes: pf.needBytes, running: pf.running, problems: pf.problems } });
       if (!pf.ok) return { status: "pause", reason: `Can't start this ticket on this computer yet: ${pf.problems.join("; ")}. Then reply \`resume ${lead.source_ref ?? lead.id}\`.` };
     }
+    // 3.8 (D1): each repository's proven profile – learned and proven once by the Mechanic (again only when its lock /
+    // CI / Docker files change). Only what a person must do (a key, an admin install, a sign-in) becomes a question.
+    if (v38On("mechanic", ctx.settings) && !lead.data.bench && !lead.data.mechanicAt) {
+      const PP = await import("../../brain/projectProfile.js");
+      const M = await import("../mechanic.js");
+      const asks: { question: string; options: string[] }[] = [];
+      for (const repo of targets) {
+        const pr = getProject(repo);
+        const dir = pr?.local?.path;
+        if (!pr || !dir || !fs.existsSync(dir) || !PP.needsProof(repo, dir)) continue;
+        recordActivity(lead.id, "mechanic", "claude_setup", `Learning how ${repo} runs on this computer`);
+        const r = await M.runMechanic({ taskId: lead.id, projectId: repo, repo: dir });
+        for (const n of r.needsUser) asks.push({ question: `${repo}: ${n.question}${n.why ? `\nWhy: ${n.why}` : ""}`, options: n.options });
+      }
+      ctx.save({ mechanicAt: new Date().toISOString() });
+      if (asks.length) return { status: "need_info", context: "Getting this computer ready to run the tests", questions: asks.slice(0, 4) };
+    }
     // 2.4 (L2, L3, L6): what the pipeline gathered before planning – the ticket's Figma frames, the documents it links
     // and its epic's goal – gathered ONCE here, so the lead and every later session start with it
     if (!lead.data.leadInputsAt) {
@@ -1526,6 +1631,8 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
 
     let prompt: string; let nextSeen = seen;
     const perPhase = perPhaseSessions(ctx.settings);
+    // 3.8 (C2): answers to questions marked project-wide are kept for every later ticket of the project
+    try { (await import("../askLadder.js")).rememberProjectAnswers(lead.id); } catch { /* best effort */ }
     if (state.sessionId) {
       const r = resumePrompt(lead, seen, parts);
       const notes = await codeNotesForResume(lead, parts);           // §4: the code note, not a re-read

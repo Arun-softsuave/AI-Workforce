@@ -51,3 +51,7 @@ until ci_checks passed on every changed repository's current commit; what only G
 - Quick CI runs every guard test found and every test importing a module you changed. Read what the guard tests
   enforce before coding (enum mappings, component boundaries, registries).
 - Say "quick CI passed (n of N test files)", never "CI passed". "Pre-existing" needs the base-commit run.
+
+## Examples
+- CI runs `ruff check` and `mypy` on the backend: run both on the changed files before ci_checks; fix every finding in one round.
+- A guard test checks the migration chain: a new migration takes the next free revision after the base AND every open sibling branch.

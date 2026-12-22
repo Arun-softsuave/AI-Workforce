@@ -5,7 +5,7 @@ import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData, type Task } from "../../engine/tasks.js";
 import { truncate } from "../../core/util.js";
-import { loadSettings, judgmentOn, getProject, v37On, type Settings } from "../../core/config.js";
+import { loadSettings, judgmentOn, getProject, v37On, v38On, type Settings } from "../../core/config.js";
 import { diskWatch } from "../../engine/preflight.js";
 import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engine/rtm.js";
 
@@ -20,7 +20,7 @@ export const LEAD_SERVER = "aiw_lead";
 export interface LeadOutcome {
   kind: "ask" | "plan" | "finish";
   /** Each question with its options (the recommended one first); options may be empty. */
-  questions?: { question: string; options: string[] }[];
+  questions?: { question: string; options: string[]; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" }[];
   summary?: string;
   plan?: string;
   criteria?: { criterion: string; evidence: string }[];
@@ -48,15 +48,20 @@ export interface LeadToolsOpts {
   acceptFailures?: (repo: string, tests: string[], reason: string) => string;
   /** 3.1: the readers request_info uses (tests inject them; default: the real link reader and lookups). */
   infoDeps?: import("../../knowledge/infoRequest.js").InfoDeps;
+  /** 3.8 (A1): the phase this session is in – its required skills gate plan approval, the handoff and finish */
+  phase?: () => import("../phaseSkills.js").Phase;
 }
 
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
+const TOOL_NAMES = ["source_skip", "ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
+  // 3.8 (B3): one way to read the design document – design_doc_section (section "all" for the whole of it)
+  if (name === "design_doc_read" && v38On("tools", s)) return false;
+  if (name === "source_skip" && !v38On("sourceGate", s)) return false;
   if (name === "request_info") return judgmentOn("missingInfo", s);
   if (name === "flag_situation") return judgmentOn("situations", s);
   return true;
@@ -173,12 +178,24 @@ function setOutcome(holder: LeadHolder, next: LeadOutcome): string {
 }
 
 /** ask_user's questions: plain strings or { question, options } (options: at most 4, the recommended one first). */
+/** 3.8 (A1): the refusal when the phase's required skills were not loaded by this ticket's sessions (or undefined). */
+export async function skillGate(taskId: string, phase: import("../phaseSkills.js").Phase): Promise<string | undefined> {
+  const P = await import("../phaseSkills.js");
+  const E = await import("../../engine/sessionEvents.js");
+  return P.skillGateText(phase, P.missingSkills(phase, E.skillsLoaded(taskId)));
+}
+
 export function cleanQuestions(xs: unknown): { question: string; options: string[] }[] {
   if (!Array.isArray(xs)) return [];
   return xs.map((x: any) => {
     if (typeof x === "string") return { question: x.trim(), options: [] };
     const options = Array.isArray(x?.options) ? x.options.map((o: unknown) => String(o ?? "").trim()).filter(Boolean).slice(0, 4) : [];
-    return { question: String(x?.question ?? "").trim(), options };
+    const q: { question: string; options: string[]; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" } = { question: String(x?.question ?? "").trim(), options };
+    if (typeof x?.why_it_matters === "string" && x.why_it_matters.trim()) q.why = x.why_it_matters.trim();
+    if (Array.isArray(x?.checked)) q.checked = x.checked.map((c: unknown) => String(c ?? "").trim()).filter(Boolean).slice(0, 10);
+    if (typeof x?.recommendation === "string" && x.recommendation.trim()) q.recommendation = x.recommendation.trim();
+    if (x?.scope === "project" || x?.scope === "ticket") q.scope = x.scope;
+    return q;
   }).filter((q) => q.question);
 }
 
@@ -257,12 +274,31 @@ function goldfishReport(round: number, version: number, results: { check: string
 export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) => Promise<Reply>> {
   const { taskId, itemId, holder } = o;
   const raw: Record<string, (args: any) => Promise<Reply>> = {
+    /** 3.8 (A2): skip one required source with a reason (recorded; shown in the plan message and the report). */
+    async source_skip(args: any) {
+      const id = String(args?.id ?? "").trim();
+      const why = String(args?.why ?? "").trim();
+      if (!id || !why) return reply("source_skip needs the source id and why.");
+      const E = await import("../../engine/sessionEvents.js");
+      E.recordEvent(itemId, "source_skip", { ref: id, detail: why.slice(0, 300), phase: o.phase?.() });
+      return reply(`Skipped ${id}: ${why}. It is listed in the plan message.`);
+    },
+
     async ask_user(args: any) {
       const questions = cleanQuestions(args?.questions);
       if (!questions.length) return reply("ask_user needs at least one question. Nothing was recorded.");
       if (questions.length > 8) return reply("ask_user takes at most 8 questions – merge or drop some. Nothing was recorded.");
-      const note = setOutcome(holder, { kind: "ask", questions });
-      return reply("Questions recorded. End your turn now; you will be resumed with the answers." + note);
+      // 3.8 (C1): the ask ladder – a question says what was already checked, why it matters and what you recommend
+      const A = await import("../../engine/askLadder.js");
+      const ladder = A.ladderGate(questions);
+      if (ladder) return reply(ladder);
+      // 3.8 (C2): never ask twice – an answered question (this ticket, or project-wide) comes back without a message
+      const { fresh, reused } = A.splitAnswered(itemId, questions);
+      if (!fresh.length) return reply(`Already answered – nothing sent:\n${reused.map((r) => `- ${r.question} → ${r.answer} (${r.by}, ${r.at.slice(0, 10)})`).join("\n")}\nUse these answers and carry on.`);
+      const open = A.openDuplicate(itemId, fresh);
+      if (open) return reply(open);
+      const note = setOutcome(holder, { kind: "ask", questions: fresh });
+      return reply((reused.length ? `Already answered (not asked again):\n${reused.map((r) => `- ${r.question} → ${r.answer}`).join("\n")}\n` : "") + "Questions recorded. End your turn now; you will be resumed with the answers." + note);
     },
 
     /** 3.7 (G-07): the ticket map – every line of the ORIGINAL ticket as a row, each linked to the criteria that prove it. */
@@ -288,12 +324,22 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       if (rg) return reply(rg);
       // 3.7 (G-04 / G-26): linked tickets and the requirement ids the ticket names were actually read
       if (o.requireRtm && v37On("research")) { const r = (await import("../../knowledge/research.js")).researchGate(itemId); if (r) return reply(r); }
+      // 3.8 (A1, A2): the phase's skills were really loaded, and every required source was read or skipped with a reason
+      if (o.requireRtm) {
+        const sg = await skillGate(taskId, o.phase?.() ?? "plan");
+        if (sg) return reply(sg);
+        const SL = await import("../../engine/sourceLedger.js");
+        const src = await SL.sourceGate(itemId);
+        if (src) return reply(src);
+      }
       let docNote = "";
       try { updateSection(itemId, PLAN_SECTION, plan, "plan sent for approval"); }
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }
       // 3.7 (G-11): the plan message says what it leaves out and whether the use case still works
       const scope = o.requireRtm ? await scopeOf(taskId) : "";
-      const note = setOutcome(holder, { kind: "plan", summary, plan: scope ? `${plan}\n\n${scope}` : plan });
+      let skipped = "";
+      try { const SL = await import("../../engine/sourceLedger.js"); const sk = SL.skippedSources(itemId); if (sk.length) skipped = `Sources not read (and why):\n${sk.map((x) => `- ${x.id}: ${x.why}`).join("\n")}`; } catch { /* none */ }
+      const note = setOutcome(holder, { kind: "plan", summary, plan: [plan, scope, skipped].filter(Boolean).join("\n\n") });
       return reply("Plan sent for approval. End your turn now." + note + docNote);
     },
 
@@ -443,6 +489,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       try {
         const doc = readDoc(itemId);
         if (!doc?.text?.trim()) return reply("No design document yet.");
+        if (/^(all|whole|everything|\*)$/i.test(want)) return reply(doc.text);
         let name: string | undefined;
         try { name = sectionName(want); } catch { name = undefined; }
         if (name) {
@@ -499,6 +546,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         : [];
       const gaps = cleanList(args?.gaps);
       if (o.requireHandoff) { const h = handoffGate(itemId, "build"); if (h) return reply(h); }
+      { const sg = o.phase ? await skillGate(taskId, o.phase()) : undefined; if (sg) return reply(sg); }
       { const busy = o.ciRunning?.() ?? []; if (busy.length) return reply(`Not yet: ci_checks is still running on ${busy.join(", ")} – wait for its result, then finish.`); }
       const proof = o.ciProof?.();
       if (proof?.refuse) return reply(proof.refuse);
@@ -620,7 +668,13 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { questions: z.array(z.object({
             question: z.string().describe("One short, self-contained question"),
             options: z.array(z.string()).max(4).optional().describe("2-4 answers to choose from, your recommended one FIRST"),
+          why_it_matters: z.string().optional().describe("What a wrong guess would cost (skill aiw-ask)"),
+          checked: z.array(z.string()).optional().describe("Where you already looked: ticket, linked tickets, product document, Figma, code, git history, Brain, sibling tickets - at least two"),
+          recommendation: z.string().optional().describe("Your pick and why, in one line"),
+          scope: z.enum(["ticket", "project"]).optional().describe("project = the answer holds for every ticket of this project (reused, never asked again)"),
           })).min(1).max(8) }, h.ask_user),
+      ...(toolOn("source_skip") ? [tool("source_skip", "A required source (listed under Required sources) you cannot or need not read: its id and why. The user sees the reason in the plan.",
+        { id: z.string().describe("The source id from the list, e.g. figma:12:34 or ticket:ABC-1"), why: z.string().describe("Why it is skipped, in one line") }, h.source_skip)] : []),
       tool("requirements_map", "The ticket map (skill aiw-requirements): every line of the ORIGINAL ticket – use-case steps, UI expectations, edge cases, rules, design frames – as a row with the acceptance criteria that prove it. Required before request_plan_approval and finish; call it again whenever the plan or the ticket changes. A row you propose to leave out gets out_of_scope:true and needs the user's answer (ask_user option marked [drops: <row id>]).",
         { rows: z.array(z.object({
             id: z.string().optional().describe("R1, R2 … (stable across updates)"),
@@ -644,7 +698,7 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
       tool("design_doc_outline", "The design document's filled sections with what each costs to read. Read this first, then design_doc_section.", {}, h.design_doc_outline, { annotations: { readOnlyHint: true } }),
       tool("design_doc_section", `Read ONE section of the design document (short names work: approach, files, tests, contract, decisions, criteria). Sections: ${SECTIONS.join(", ")}.`,
         { section: z.string().describe("Section name") }, h.design_doc_section, { annotations: { readOnlyHint: true } }),
-      tool("design_doc_read", "Read the WHOLE design document – prefer design_doc_outline + design_doc_section.", {}, h.design_doc_read, { annotations: { readOnlyHint: true } }),
+      ...(toolOn("design_doc_read") ? [tool("design_doc_read", "Read the WHOLE design document – prefer design_doc_outline + design_doc_section.", {}, h.design_doc_read, { annotations: { readOnlyHint: true } })] : []),
       tool("handoff_note", "Write the handoff for the next phase (it starts a fresh session): decisions not in the design document yet, what you tried and rejected and why, constraints, where you stopped. Short – at most 1500 characters.",
         { text: z.string().describe("The note: short bullets"), phase: z.enum(["plan", "build", "fix"]).optional().describe("Defaults to the phase you are in") }, h.handoff_note),
       tool("design_doc_update", `Replace one section of the design document. Sections: ${SECTIONS.join(", ")}.`,

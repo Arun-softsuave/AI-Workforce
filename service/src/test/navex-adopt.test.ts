@@ -4,6 +4,8 @@
  * with a handoff note, fewer continuations, only the helpers a ticket needs, small models for small jobs.
  */
 import "./helpers.js";
+// 3.7 session behaviour (3.8 skill / source gates and the standing PR-care session are tested in release380.test.ts)
+process.env.AIW_V38_OFF = "phaseSkills,sourceGate,prCare,askLadder";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";

@@ -57,7 +57,7 @@ export const STEP_STAGE: Record<string, StageKey> = {
   reviews: "review", propose_memory: "review", prepublish: "review", report: "review", request_approval: "review", preview: "review",
   integration_check: "review", ticket_verify: "review", fix_review: "review", fix_gate: "review", review_pr: "review", review_gate: "review",
   qa_triage: "review", qa_gate: "review", part_ready: "review",
-  publish: "pr", publish_parts: "pr", fix_publish: "pr", post_review: "pr", qa_publish: "pr", ticket_report: "pr", record_memory: "pr",
+  publish: "pr", publish_parts: "pr", fix_publish: "pr", post_review: "pr", qa_publish: "pr", ticket_report: "pr", record_memory: "pr", retrospective: "pr",
   self_review: "review",
   // 1.3 checks and the Claude-led path (#1, 23 Nov): every playbook step has a column
   doc_readiness: "plan", design_check: "review", design_check_parts: "review", cross_contract_check: "review", live_verify: "review", criteria_verify: "review",
@@ -77,7 +77,7 @@ const STEP_TEXT: Record<string, string> = {
   plan: "Wrote the plan", plan_review: "Checked the plan", plan_gate: "Plan approval", implement_test: "Built and tested",
   reviews: "Code, security and QA review", propose_memory: "Noted what it learned", prepublish: "Final checks",
   report: "Wrote the PR description", preview: "Took the screenshots and wrote the report", request_approval: "PR approval", publish: "Raised the PR", ticket_report: "Sent the ticket report",
-  record_memory: "Updated the project notes", requirements_interview: "Asked about the requirements", requirements_confirm: "Requirements confirmed",
+  record_memory: "Updated the project notes", retrospective: "Learned from the ticket", requirements_interview: "Asked about the requirements", requirements_confirm: "Requirements confirmed",
   requirements_handoff: "Handed over to planning", understand: "Read the ticket and every repository", contract: "Agreed how the repositories connect",
   lead_plan: "Planned every repository", run_parts: "Built the repositories", integration_check: "Checked the repositories fit together", ticket_verify: "Independent checks of the ticket",
   publish_parts: "Raised the PRs", part_ready: "Part ready", fix_prepare: "Read the PR comments and checks", fix_plan: "Decided what to fix",
@@ -96,7 +96,7 @@ const STEP_TEXT: Record<string, string> = {
 /** The agent that usually does a step (steps.agent is only filled when the step ends). */
 const STEP_AGENT: Record<string, string> = {
   analyse: "analyst", plan: "planner", plan_review: "plan-reviewer", implement_test: "implementer", reviews: "reviewer", report: "reporter",
-  propose_memory: "memory-keeper", record_memory: "memory-keeper", understand: "lead", contract: "contract", lead_plan: "lead-planner",
+  propose_memory: "memory-keeper", record_memory: "memory-keeper", retrospective: "retrospective", understand: "lead", contract: "contract", lead_plan: "lead-planner",
   run_parts: "coordinator", integration_check: "integration-reviewer", ticket_verify: "ticket-checker", review_pr: "pr-reviewer", fix_plan: "comment-resolver",
   fix_apply: "implementer", fix_review: "reviewer", qa_plan: "qa-planner", qa_run: "qa-tester", qa_triage: "qa-triager",
   requirements_interview: "interviewer", ticket_report: "report-writer", claude_lead: "lead", doc_readiness: "goldfish",
@@ -868,4 +868,57 @@ export const dashboardRoutes: [string, RegExp, Handler][] = [
   ["GET", /^\/api\/timers$/, () => timers()],
   ["GET", /^\/api\/connections$/, () => connections()],
   ["GET", /^\/api\/feed$/, (_m, _b, u) => feed(Math.min(200, Number(u.searchParams.get("limit") ?? 40) || 40))],
+  // 3.8 (A3): what each session of a ticket was given and did; (F2) the outward actions; (F4) waiting on you; (E2) project memory
+  ["GET", /^\/api\/items\/([^/]+)\/context$/, (m) => itemContext(decodeURIComponent(m[1]))],
+  ["GET", /^\/api\/ledger$/, (_m, _b, u) => ({ rows: ledgerRows(u.searchParams.get("item") ?? undefined) })],
+  ["GET", /^\/api\/waiting$/, () => waitingRows()],
+  ["GET", /^\/api\/projects\/([^/]+)\/memory$/, (m) => projectMemory(decodeURIComponent(m[1]))],
+  ["GET", /^\/api\/memory$/, () => allMemory()],
 ];
+
+/** 3.8 (A3): the Context tab – required sources read / skipped / missing, skills per phase, prompts (with tokens), compactions. */
+export async function itemContext(id: string) {
+  const t = getTask(id);
+  if (!t) throw new NotFound("item not found");
+  const E = await import("../engine/sessionEvents.js");
+  const SL = await import("../engine/sourceLedger.js");
+  const P = await import("../agents/phaseSkills.js");
+  const a = E.contextAudit(t.id);
+  const required = await SL.requiredSources(t).catch(() => []);
+  const unread = new Set((await SL.unreadSources(t.id).catch(() => [])).map((x) => x.id));
+  const skipped = new Map(a.sourcesSkipped.map((x) => [x.ref, x.why]));
+  const loaded = new Set(a.skills.map((x) => x.skill));
+  return {
+    sources: required.map((r) => ({ id: r.id, label: r.label, state: skipped.has(r.id) ? "skipped" : unread.has(r.id) ? "missing" : "read", why: skipped.get(r.id) })),
+    phases: (["plan", "build", "fix"] as const).map((ph) => ({ phase: ph, required: P.PHASES[ph].required, loaded: P.PHASES[ph].required.filter((x) => loaded.has(x)) })),
+    skills: a.skills, prompts: a.prompts, compactions: a.compactions, cleared: a.cleared, helperReports: a.helperReports, reopened: a.reopened,
+    ledger: ledgerRows(t.id),
+  };
+}
+
+export function ledgerRows(itemId?: string) {
+  try { return db().prepare(itemId ? "SELECT * FROM ledger WHERE task_id=? ORDER BY id DESC LIMIT 200" : "SELECT * FROM ledger ORDER BY id DESC LIMIT 200").all(...(itemId ? [itemId] : [])) as any[]; } catch { return []; }
+}
+
+/** 3.8: the Project memory view – every project's memory plus what waits on you. */
+export async function allMemory() {
+  const { loadProjects } = await import("../core/config.js");
+  const projects = await Promise.all(loadProjects().map(async (p) => ({ id: p.id, ...(await projectMemory(p.id)) })));
+  return { projects, ...(await waitingRows()) };
+}
+
+export async function waitingRows() {
+  const W = await import("../engine/waiting.js");
+  return { waiting: W.waitingOnYou() };
+}
+
+/** 3.8 (E2): the Project page – proven profile, confirmed / proposed rules, project-wide answers, lessons, skill feedback. */
+export async function projectMemory(pid: string) {
+  const PP = await import("../brain/projectProfile.js");
+  const PR = await import("../brain/projectRules.js");
+  const A = await import("../engine/askLadder.js");
+  const R = await import("../engine/retro.js");
+  let lessons: any[] = [];
+  try { const L = await import("../brain/lessons.js"); lessons = ((L as any).listLessons?.(pid) ?? (L as any).readLessons?.(pid) ?? []).slice(-30); } catch { lessons = []; }
+  return { profile: PP.readProfile(pid) ?? null, rules: PR.readRules(pid), answers: A.projectAnswers(pid), lessons, skillFeedback: R.readSkillFeedback() };
+}

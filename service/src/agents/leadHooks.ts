@@ -11,7 +11,13 @@ import { efficiencyGuard, type EfficiencyCtx, type HookMeta } from "./efficiency
 
 export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[]; /** 2.6.7: whole-suite runs only through ci_checks */ wholeSuiteGuard?: boolean;
   /** 3.2: the token rules (settings.efficiency) – absent = off */ efficiency?: EfficiencyCtx;
-  /** 3.3.3: the worktrees a ci_checks run is checking right now – no edit or commit there until it ends */ ciBusy?: () => string[] }
+  /** 3.3.3: the worktrees a ci_checks run is checking right now – no edit or commit there until it ends */ ciBusy?: () => string[];
+  /** 3.8: the ticket's task / item ids and the current phase, for the context audit (skills, sources, compactions) */
+  taskId?: string; itemId?: string; phase?: () => string;
+  /** 3.8 (B2): the state that must survive a compaction, rebuilt from the stores after it */
+  afterCompact?: () => string;
+  /** 3.8 (D2): a Mechanic session – may repair the environment, never read secrets or change repo code */
+  mechanic?: boolean }
 export type GuardResult = { allow: true } | { allow: false; reason: string };
 
 export const DEFAULT_PROTECTED = ["main", "master", "dev", "develop"];
@@ -310,6 +316,8 @@ export function leadGuard(toolName: string, input: any, ctx: LeadGuardCtx, meta:
 
 /** The safety rules (push, merge, protected branches, attribution, writes outside the worktrees, whole-suite runs). */
 function safetyGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
+  const sec = secretGuard(toolName, input, ctx);
+  if (!sec.allow) return sec;
   if (toolName === "Bash") return checkBash(String(input?.command ?? ""), ctx);
   // the compact run_tests tool with no files runs the project's whole test command
   if (ctx.wholeSuiteGuard && /__run_tests$/.test(toolName) && !(Array.isArray(input?.files) && input.files.length)) return deny(WHOLE_SUITE_DENY("the whole test suite"));
@@ -326,6 +334,38 @@ function safetyGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResu
     if (hits.length) return deny(`The text mentions AI / tool attribution (${hits.slice(0, 2).join(", ")}): write it without that.`);
   }
   return ALLOW;
+}
+
+// ------------------------------------------------------------------ 3.8: secrets and the Mechanic's limits
+
+/** A .env-style secrets file (values are never read: names only, through the doctor). */
+export const SECRET_FILE = /(^|[\\/])\.env(\.[A-Za-z0-9_-]+)?$|(^|[\\/])(credentials|secrets?)\.(json|ya?ml|toml)$|\.(pem|key|p12|pfx)$/i;
+const READ_SECRET_CMD = /\b(cat|type|get-content|gc|more|less|head|tail|bat|nl|strings|sed|awk|grep|rg|findstr|select-string|xxd|od)\b[^\n|;&]*(^|[\s\\/'"])\.env(\.[A-Za-z0-9_-]+)?(\s|$|['"])/i;
+
+/**
+ * 3.8 (D2): a Mechanic session repairs the environment – it never reads secret values and never changes the repository's
+ * code. Every session: reading a .env file's values is refused (the names come from the doctor).
+ */
+export function secretGuard(toolName: string, input: any, ctx: LeadGuardCtx): GuardResult {
+  if (!ctx.mechanic) return ALLOW;
+  const file = String(input?.file_path ?? input?.notebook_path ?? input?.path ?? "");
+  if ((toolName === "Read" || toolName === "Grep") && SECRET_FILE.test(file)) return deny("Secret files are not read (values stay private): use the doctor's list of needed key NAMES, and ask the user for a value only through ask_user if it is missing.");
+  if (toolName === "Bash" && READ_SECRET_CMD.test(String(input?.command ?? ""))) return deny("Secret files are not read (values stay private): check key NAMES only, e.g. grep -c '^NAME=' is not allowed either – use the doctor's report.");
+  if (WRITE_TOOLS.has(toolName)) {
+    if (SECRET_FILE.test(file)) return deny("The Mechanic never edits secret files: ask the user (ask_user) for a missing value.");
+    if (!/(^|[\\/])(\.venv[^\\/]*|venv|node_modules|\.ai-workforce|\.aiw[^\\/]*|\.cache|tmp|temp)([\\/]|$)/i.test(mechanicRel(file, ctx.worktrees ?? []))) return deny("The Mechanic repairs the environment only – it does not change the repository's code or config. Report what the code needs instead.");
+  }
+  if (toolName === "Bash" && /\bgit\s+(commit|push|checkout\s+--|reset|clean|stash|rebase|merge)\b/i.test(String(input?.command ?? ""))) return deny("The Mechanic does not change the repository (no commit, reset, clean or checkout of files).");
+  return ALLOW;
+}
+
+/** 3.8 (A2): the source a tool call reads ("file:<path>" for instruction files), or undefined. */
+export function sourceOfCall(toolName: string, input: any): string | undefined {
+  if (toolName === "Read") {
+    const f = String(input?.file_path ?? "");
+    if (/(^|[\\/])(CLAUDE|AGENTS)\.md$/i.test(f)) return `file:${f.replace(/\\/g, "/").toLowerCase()}`;
+  }
+  return undefined;
 }
 
 /** The SDK `hooks` option for the lead session: PreToolUse enforces leadGuard, PostToolUse reports each tool call. */
@@ -358,7 +398,16 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
     return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: r.reason } };
   };
   const post = async (input: any) => {
+    try { recordAudit(ctx, String(input?.tool_name ?? ""), input?.tool_input ?? {}, input?.agent_id ? String(input?.agent_type ?? "helper") : undefined); } catch { /* the audit never breaks a run */ }
     try { onToolUse?.(String(input?.tool_name ?? ""), input?.tool_input ?? {}, input?.tool_response, input?.agent_id ? String(input?.agent_type ?? "helper") : undefined); } catch { /* reporting never breaks the run */ }
+    // 3.8 (B4): a helper's report that is too long is kept in a file; the lead gets its start and the path
+    try {
+      const tool = String(input?.tool_name ?? "");
+      if (ctx.taskId && (tool === "Task" || tool === "Agent")) {
+        const out = await capHelperReport(ctx.taskId, String(input?.tool_input?.subagent_type ?? input?.tool_input?.description ?? "helper"), input?.tool_response);
+        if (out) return { hookSpecificOutput: { hookEventName: "PostToolUse" as const, updatedToolOutput: out } };
+      }
+    } catch { /* keep the original report */ }
     return {};
   };
   // 2.6.5 (R9): a call Claude Code CANCELLED (after a long command went to the background) comes back worded like a
@@ -372,13 +421,67 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
     if (input?.stop_hook_active || !stoppedForCancel(input?.last_assistant_message)) return {};
     return { decision: "block" as const, reason: CONTINUE_AFTER_CANCEL };
   };
+  // 3.8 (B2): a compaction is recorded, and right after it the state that must survive is given back from the stores
+  // (ticket map, decisions, open findings, accepted failures, current step, files changed, last test result)
+  const preCompact = async (input: any) => {
+    try { if (ctx.taskId) (await import("../engine/sessionEvents.js")).recordEvent(ctx.taskId, "compacted", { phase: ctx.phase?.(), detail: String(input?.trigger ?? "") }); } catch { /* ignore */ }
+    return {};
+  };
+  const sessionStart = async (input: any) => {
+    if (input?.source !== "compact" || !ctx.afterCompact) return {};
+    let text = "";
+    try { text = ctx.afterCompact(); } catch { text = ""; }
+    return text ? { hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext: text } } : {};
+  };
+  const v38 = !!ctx.taskId;
   return {
+    ...(v38 ? { PreCompact: [{ hooks: [preCompact] }], SessionStart: [{ hooks: [sessionStart] }] } : {}),
     PreToolUse: [{ hooks: [pre], onFailure: "block" as const }],
     PostToolUse: [{ hooks: [post] }],
     PostToolUseFailure: [{ hooks: [failed] }],
     SubagentStop: [{ hooks: [stop] }],
     Stop: [{ hooks: [stop] }],
   };
+}
+
+/** The text of a tool response (string, content blocks or an object). */
+export function responseText(r: any): string {
+  if (typeof r === "string") return r;
+  if (Array.isArray(r)) return r.map((x) => (typeof x === "string" ? x : x?.text ?? "")).join("\n");
+  if (r && Array.isArray(r.content)) return responseText(r.content);
+  return r == null ? "" : JSON.stringify(r);
+}
+
+/**
+ * 3.8 (B4): a helper report over HELPER_REPORT_MAX tokens is stored under the ticket's folder; the lead gets the first
+ * part and the path (it reads the rest only if it needs it). Returns the replacement text, or undefined (keep it).
+ */
+export async function capHelperReport(taskId: string, helper: string, response: any, maxTokens = 3000): Promise<string | undefined> {
+  const E = await import("../engine/sessionEvents.js");
+  const text = responseText(response);
+  const tokens = E.estTokens(text);
+  const { v38On } = await import("../core/config.js");
+  if (!v38On("helperReports") || tokens <= maxTokens) { if (text) E.recordEvent(taskId, "helper_report", { ref: helper, tokens }); return undefined; }
+  const fs = await import("node:fs"); const p = await import("node:path");
+  const { paths } = await import("../core/paths.js");
+  const dir = p.join(paths.home(), "items", taskId, "context", "reports");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = p.join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${helper.replace(/[^a-z0-9-]/gi, "_").slice(0, 40)}.md`);
+  fs.writeFileSync(file, text);
+  E.recordEvent(taskId, "helper_report", { ref: helper, tokens, detail: file });
+  const head = text.slice(0, maxTokens * 2);
+  return `${head}\n\n[The helper's report was long (~${tokens} tokens). The full report is in ${file} – Read it only for the details you need.]`;
+}
+
+/** 3.8 (A1, A2, A3): a finished tool call that loads a skill or reads a required source goes into the context audit. */
+function recordAudit(ctx: LeadGuardCtx, tool: string, input: any, agent?: string): void {
+  if (!ctx.taskId) return;
+  void import("../engine/sessionEvents.js").then((E) => {
+    const phase = ctx.phase?.();
+    if (tool === "Skill") { const name = String(input?.skill ?? input?.command ?? input?.name ?? ""); if (name) E.recordEvent(ctx.taskId!, "skill_loaded", { ref: E.normSkill(name), phase, detail: agent }); return; }
+    const src = sourceOfCall(tool, input);
+    if (src) E.recordEvent(ctx.taskId!, "source_read", { ref: src, phase, detail: agent });
+  }).catch(() => undefined);
 }
 
 /** The runtime's wording for a call it cancelled (the same text as a person's refusal in an interactive session). */
@@ -395,4 +498,11 @@ export function stoppedForCancel(last: unknown): boolean {
   return /\b(stopped|stopping|holding|paused|waiting)\b[^.]{0,80}\b(declined|refused|denied|rejected|cancell?ed|you asked|as asked|the user (asked|said|doesn'?t want|declined))/i.test(t)
     || /\b(declined|refused|rejected|cancell?ed)\b[^]{0,120}\b(stopped|holding|won'?t run|until you)/i.test(t)
     || /\b(holding|waiting|paused|stopped)\b[^.]{0,40}\buntil you (say|tell|give|confirm)/i.test(t);
+}
+
+/** 3.8 (D2): a path as seen from the worktree that holds it (the folders above it never count as an environment folder). */
+export function mechanicRel(file: string, worktrees: string[]): string {
+  const abs = path.resolve(file);
+  for (const w of worktrees) { const rel = path.relative(path.resolve(w), abs); if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return rel; }
+  return abs;
 }
