@@ -155,7 +155,8 @@ export async function executeCommand(c: ParsedCommand, who: string): Promise<str
         for (const p of loadProjects()) { const r = PR.decideRule(p.id, id, sub === "confirm" ? "confirmed" : "rejected"); if (r) { audit(who, `rule.${sub}`, p.id, { id, rule: r.rule }); return `${sub === "confirm" ? "✅ Confirmed" : "Rejected"} for ${p.id}: ${r.rule}`; } }
         return `No rule ${id}.`;
       }
-      const lines = loadProjects().flatMap((p) => PR.readRules(p.id).filter((r) => r.state !== "rejected").map((r) => `• ${p.id} · ${r.state === "confirmed" ? "✅" : "❓ proposed"} ${r.rule} (id ${r.id})`));
+      const K = await import("../brain/shared/knowledge.js");
+      const lines = loadProjects().flatMap((p) => K.rulesList(p.id).filter((r) => r.state !== "rejected").map((r) => `• ${p.id} · ${r.state === "confirmed" ? "✅" : "❓ proposed"} ${r.rule} (id ${r.id})`));
       return lines.length ? `${lines.join("\n")}\nConfirm a proposed one: aiw rule confirm <id> · reject: aiw rule reject <id>` : "No project rules yet.";
     }
     // 3.8 (F4): what waits on you, oldest first

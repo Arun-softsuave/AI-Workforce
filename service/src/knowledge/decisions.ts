@@ -2,6 +2,7 @@ import { db } from "../core/db.js";
 import { newId, nowIso, safeJson, sha256 } from "../core/util.js";
 import { chainOf, precedenceOf, type DirectiveScope } from "../policy/directives.js";
 import { fireShare } from "../brain/shared/hook.js";
+import { noteRead } from "../brain/shared/gate.js";
 
 /**
  * The decision log (W11 step 1, O4): every question that was answered – by you, by the knowledge agent with
@@ -94,6 +95,7 @@ export function scopeIdFor(itemId: string, scope: DecisionScope): string | null 
 
 /** The answer already given for this question in the item's scope or a parent scope (nearest wins). */
 export function findDecision(itemId: string | undefined | null, question: string): Decision | undefined {
+  noteRead("findDecision");                                   // 3.9.4 (B3): readers go through brain/shared/knowledge.ts
   const key = questionKey(question);
   if (!key) return undefined;
   for (const s of scopesOf(itemId)) {

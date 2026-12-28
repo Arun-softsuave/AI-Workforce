@@ -3,6 +3,7 @@ import path from "node:path";
 import { paths, ensureDir } from "../core/paths.js";
 import { newId } from "../core/util.js";
 import { fireShare } from "./shared/hook.js";
+import { noteRead } from "./shared/gate.js";
 
 // 3.9.3 (G1): every Handbook write also goes to the project's shared brain (background; no-op without one)
 const share = (fn: (m: typeof import("./shared/project.js")) => void) => fireShare(async () => fn(await import("./shared/project.js")));
@@ -68,6 +69,7 @@ export function writeDoc(repo: string, doc: HandbookDoc): void {
 }
 
 export function readHandbook(repo: string): HandbookDoc[] {
+  noteRead("readHandbook");                                   // 3.9.4 (B3): readers go through brain/shared/knowledge.ts
   return HANDBOOK_FILES.map((f) => readDoc(repo, f));
 }
 
@@ -130,7 +132,8 @@ export function setFactStatus(repo: string, ids: string[] | "all-unverified", st
 }
 
 export function activeFacts(repo: string): Fact[] {
-  return readHandbook(repo).flatMap((d) => d.facts.filter((f) => f.status !== "replaced"));
+  noteRead("activeFacts");
+  return HANDBOOK_FILES.map((f) => readDoc(repo, f)).flatMap((d) => d.facts.filter((f) => f.status !== "replaced"));
 }
 
 /** Copy the Handbook from the user's repo into a task worktree so proposed changes travel in the PR. */

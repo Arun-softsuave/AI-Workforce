@@ -11,6 +11,7 @@ import { v39On, getProject, upsertProject, loadSettings } from "../../core/confi
 import { getMeta, setMeta } from "../../core/db.js";
 import * as G from "../../git/git.js";
 import { activeFacts, addFact, type HandbookFile } from "../handbook.js";
+import { gateRead } from "./gate.js";
 import { norm } from "./notes.js";
 
 export const LAYER_DIR = path.join(".claude", "aiw");
@@ -78,13 +79,14 @@ export async function layerContent(projectId: string): Promise<Record<LayerFile,
   const p = getProject(projectId);
   if (!p?.local?.path) return out;
   try {
-    for (const f of activeFacts(p.local.path)) {
+    const K = await import("./knowledge.js");
+    for (const f of K.facts(p.local.path, projectId)) {
       if (f.status !== "verified") continue;
       const target = KIND_TO_FILE[f.file];
       if (target) out[target].push(f.text);
     }
   } catch { /* no Handbook */ }
-  try { const { readRules } = await import("../projectRules.js"); for (const r of readRules(projectId)) if (r.state === "confirmed") out.rules.push(r.rule); } catch { /* none */ }
+  try { const K = await import("./knowledge.js"); for (const r of K.rulesList(projectId)) if (r.state === "confirmed") out.rules.push(r.rule); } catch { /* none */ }
   try { const { repoFactsText } = await import("../repoFacts.js"); const t = repoFactsText(projectId); for (const l of t.split("\n").map((x) => x.replace(/^[-*]\s*/, "").trim()).filter((x) => x && !x.startsWith("#"))) out.facts.push(l); } catch { /* none */ }
   for (const k of LAYER_FILES) out[k] = [...new Map(out[k].map((l) => [norm(l), l])).values()].slice(0, 200);
   return out;
@@ -128,7 +130,7 @@ export function importGitLayer(projectId: string, dir?: string): number {
   const metaKey = `brain.gitLayer.imported.${projectId}`;
   try { if (getMeta(metaKey) === stamp) return 0; } catch { /* no db */ }
   let added = 0;
-  const have = new Set(activeFacts(repo).map((f) => norm(f.text)));
+  const have = new Set(gateRead(() => activeFacts(repo)).map((f) => norm(f.text)));   // (the git layer importer is a view writer)
   for (const f of LAYER_FILES) {
     let text = "";
     try { text = fs.readFileSync(path.join(folder, `${f}.md`), "utf8"); } catch { continue; }

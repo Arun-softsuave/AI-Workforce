@@ -91,7 +91,19 @@ export function slugify(s: unknown): string {
 
 export function makeId(c: Partial<Note>): string {
   const h = createHash("sha256").update([c.project, c.kind, c.subject, c.claim, c.said_by, c.said_at, Date.now(), Math.random()].join("\u0000")).digest("hex").slice(0, 8);
-  return `${slugify(c.subject || c.claim)}-${h}`;
+  // 3.9.4 (O4, as the server): the file name reads like the note – its statement (a document: its subject)
+  return `${slugify(c.kind === "doc" || !c.claim ? c.subject || c.claim : c.claim)}-${h}`;
+}
+
+const KIND_LABEL: Record<string, string> = { decision: "Decision", requirement: "Requirement", answer: "Answer", owner: "Owner", date: "Date", fact: "Fact", open: "Open question",
+  rule: "Rule", lesson: "Lesson", convention: "Convention", doc: "Document", hub: "Hub" };
+export const HEADER_RE = /^> \*\*[A-Z][A-Za-z ]+\*\* · [^\n]*\n\n/;
+/** 3.9.4 (O4, as the server): one readable line on top of a new note – what, who, when, where from. */
+export function withHeader(note: Partial<Note>): string {
+  const body = String(note.body ?? "");
+  if (HEADER_RE.test(body)) return body;
+  const src = [note.source, note.source_ref].filter(Boolean).join(": ").replace(/\s+/g, " ").slice(0, 160);
+  return `> **${KIND_LABEL[String(note.kind)] || note.kind}** · ${note.said_by || "team"} · ${String(note.said_at || "").slice(0, 10)}${src ? ` · ${src}` : ""}\n\n${body}`;
 }
 
 /** The dedupe key: the normalised subject and claim (two notes with the same key are the same statement). */

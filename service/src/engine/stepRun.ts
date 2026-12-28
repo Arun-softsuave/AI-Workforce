@@ -226,14 +226,14 @@ export async function runWithAskDesk(fn: (ctx: StepCtx) => Promise<import("./ste
   for (let round = 0; round < 2; round++) {
     if (r.status !== "need_info") break;
     const need = r;
-    const { findDecision } = await import("../knowledge/decisions.js");
+    const K = await import("../brain/shared/knowledge.js");
     const { takeQuestions } = await import("../knowledge/askDesk.js");
     const queued = takeQuestions(ctx.task.id).map((q) => ({ question: q.question, options: q.options ?? [] }));
     const all: Question[] = [...need.questions, ...queued.filter((q) => !need.questions.some((x) => x.question.trim() === q.question.trim()))];
     const answered: { question: string; answer: string }[] = [];
     const kept: Question[] = [];
     for (const q of all) {
-      const d = findDecision(ctx.task.id, q.question);
+      const d = K.answer(ctx.task.id, q.question);
       if (d && d.confidence !== "low") answered.push({ question: q.question, answer: d.answer });
       else kept.push(q);
     }

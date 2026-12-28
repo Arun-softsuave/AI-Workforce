@@ -3,7 +3,7 @@ import path from "node:path";
 import { db } from "../core/db.js";
 import { v37On } from "../core/config.js";
 import { paths, ensureDir } from "../core/paths.js";
-import { readHandbook } from "./handbook.js";
+import * as Knowledge from "./shared/knowledge.js";
 import { loadCodeMap } from "./codemap.js";
 import { reindexDocuments } from "./docs.js";
 
@@ -53,7 +53,7 @@ function rebuildIndexNow(projectId: string, repoPath: string): number {
   d.prepare("DELETE FROM brain_index WHERE project_id=?").run(projectId);
   const ins = d.prepare("INSERT INTO brain_index (project_id, kind, ref, title, body) VALUES (?,?,?,?,?)");
   let n = 0;
-  for (const doc of readHandbook(repoPath)) {
+  for (const doc of Knowledge.handbook(repoPath)) {
     if (doc.narrative) { ins.run(projectId, "knowledge", `${doc.file}.md`, `${doc.file} (summary)`, doc.narrative); n++; }
     for (const f of doc.facts.filter((x) => x.status !== "replaced")) { ins.run(projectId, "knowledge", `${doc.file}.md#${f.id}`, `${doc.file} fact`, f.text); n++; }
   }

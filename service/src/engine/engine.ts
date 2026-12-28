@@ -180,8 +180,8 @@ async function afterTriage(t: Task, project: ProjectConfig, size: string, clear:
   // is never asked again – its answer goes in as a clarification
   if (questions.length) {
     try {
-      const { findDecision } = await import("../knowledge/decisions.js");
-      const known = questions.map((q) => ({ q, d: findDecision(t.id, q.question) }));
+      const K = await import("../brain/shared/knowledge.js");
+      const known = questions.map((q) => ({ q, d: K.answer(t.id, q.question) }));
       const reuse = known.filter((x) => x.d);
       if (reuse.length) {
         mergeData(t.id, { clarifications: [...(t.data.clarifications ?? []), ...reuse.map((x) => ({ questions: [x.q.question], answer: x.d!.answer, reply: x.d!.answer, by: "decision log", at: new Date().toISOString() }))] });

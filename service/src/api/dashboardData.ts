@@ -892,6 +892,8 @@ export async function itemContext(id: string) {
     sources: required.map((r) => ({ id: r.id, label: r.label, state: skipped.has(r.id) ? "skipped" : unread.has(r.id) ? "missing" : "read", why: skipped.get(r.id) })),
     phases: (["plan", "build", "fix"] as const).map((ph) => ({ phase: ph, required: P.PHASES[ph].required, loaded: P.PHASES[ph].required.filter((x) => loaded.has(x)) })),
     skills: a.skills, prompts: a.prompts, compactions: a.compactions, cleared: a.cleared, helperReports: a.helperReports, reopened: a.reopened,
+    // 3.9.4 (B6): the brain notes each brief was built from
+    brainNotes: a.brainNotes,
     ledger: ledgerRows(t.id),
     // 3.9 (T9): the links, files, folders and notes the owner sent in Teams, each with its read state
     userInputs: (await import("../engine/userInputs.js")).inputsView(t.id),
@@ -917,10 +919,10 @@ export async function waitingRows() {
 /** 3.8 (E2): the Project page – proven profile, confirmed / proposed rules, project-wide answers, lessons, skill feedback. */
 export async function projectMemory(pid: string) {
   const PP = await import("../brain/projectProfile.js");
-  const PR = await import("../brain/projectRules.js");
   const A = await import("../engine/askLadder.js");
   const R = await import("../engine/retro.js");
   let lessons: any[] = [];
-  try { const L = await import("../brain/lessons.js"); lessons = ((L as any).listLessons?.(pid) ?? (L as any).readLessons?.(pid) ?? []).slice(-30); } catch { lessons = []; }
-  return { profile: PP.readProfile(pid) ?? null, rules: PR.readRules(pid), answers: A.projectAnswers(pid), lessons, skillFeedback: R.readSkillFeedback() };
+  const K = await import("../brain/shared/knowledge.js");
+  try { lessons = K.lessonList(pid).slice(-30); } catch { lessons = []; }
+  return { profile: PP.readProfile(pid) ?? null, rules: K.rulesList(pid), answers: A.projectAnswers(pid), lessons, skillFeedback: R.readSkillFeedback() };
 }

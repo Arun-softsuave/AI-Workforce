@@ -119,6 +119,8 @@ r("POST", /^\/api\/brain\/shared\/sync$/, async (_m, b) => {
 });
 // 3.9.3 (G7): the web graph link with a fresh 12 h view token (the page opens it; never logged)
 r("POST", /^\/api\/brain\/shared\/graph$/, async (_m, b) => (await import("../brain/shared/project.js")).graphUrl(String(b.project ?? "")));
+// 3.9.4 (O3): open the project's space in Obsidian on the host (the dashboard shows the button only there)
+r("POST", /^\/api\/brain\/shared\/obsidian$/, async (_m, b) => (await import("../brain/shared/obsidian.js")).openInObsidian(String(b.project ?? "")));
 r("POST", /^\/api\/brain\/shared\/read$/, async (_m, b) => {
   const R = await import("../brain/shared/reader.js");
   return { runs: b.project ? await R.runReader(String(b.project)) : await R.readAllProjects() };

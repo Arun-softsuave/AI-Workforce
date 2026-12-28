@@ -12,7 +12,8 @@ import path from "node:path";
 import { v38On } from "../core/config.js";
 import { paths } from "../core/paths.js";
 import { getTask, mergeData } from "./tasks.js";
-import { findDecision, questionKey } from "../knowledge/decisions.js";
+import { questionKey } from "../knowledge/decisions.js";
+import * as Knowledge from "../brain/shared/knowledge.js";
 import { recordEvent } from "./sessionEvents.js";
 
 export interface AskQ { question: string; options: string[]; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" }
@@ -61,7 +62,7 @@ export function splitAnswered(itemId: string, qs: AskQ[]): { fresh: AskQ[]; reus
   const fresh: AskQ[] = []; const reused: { question: string; answer: string; by: string; at: string }[] = [];
   for (const q of qs) {
     let hit: { answer: string; by: string; at: string } | undefined;
-    try { const d = findDecision(itemId, q.question); if (d) hit = { answer: d.answer, by: d.source === "user" ? "you" : String(d.source), at: d.created_at }; } catch { /* no log */ }
+    try { const d = Knowledge.answer(itemId, q.question); if (d) hit = { answer: d.answer, by: d.source === "user" ? "you" : String(d.source), at: d.created_at }; } catch { /* no log */ }
     if (!hit && project) { const k = questionKey(q.question); const p = projectAnswers(project).find((x) => x.key === k); if (p) hit = { answer: p.answer, by: `${p.by}${p.ticket ? ` on ${p.ticket}` : ""}`, at: p.at }; }
     if (hit) { reused.push({ question: q.question, ...hit }); recordEvent(itemId, "question_reused", { ref: questionKey(q.question), detail: q.question.slice(0, 200) }); }
     else fresh.push(q.recommendation && !q.options.some((o) => o.toLowerCase() === q.recommendation!.toLowerCase()) && q.options.length < 4 ? { ...q, options: [q.recommendation, ...q.options] } : q);

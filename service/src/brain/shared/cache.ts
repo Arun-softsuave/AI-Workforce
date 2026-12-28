@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { notesDir, spaceOf, type BrainBackend } from "./backend.js";
 import { searchNotes } from "./vault.js";
+import { noteRead } from "./gate.js";
 import type { Note } from "./notes.js";
 
 export interface CacheFile { since?: string; syncedAt?: string; notes: Record<string, Note> }
@@ -35,6 +36,12 @@ export async function syncCache(projectId: string, be: BrainBackend): Promise<{ 
   return { changed: (r.notes ?? []).length, removed: (r.removed ?? []).length, total: Object.keys(c.notes).length };
 }
 
+/** 3.9.4: forget the sync point so the next sync fetches the whole space (and drops notes the space no longer has). */
+export function resetCacheSince(projectId: string): void {
+  const c = readCache(projectId);
+  writeCache(projectId, { notes: Object.fromEntries(Object.entries(c.notes).filter(([id]) => id.startsWith("pending-"))) });
+}
+
 /** Put notes we just saved into the mirror at once (the next sync confirms them). */
 export function mergeIntoCache(projectId: string, notes: Note[]): void {
   if (!notes.length) return;
@@ -53,6 +60,7 @@ export function dropPending(projectId: string): void {
 }
 
 export function searchCache(projectId: string, q: string, o: { limit?: number; kind?: string; status?: string } = {}): Note[] {
+  noteRead("searchCache");                                    // 3.9.4 (B3): readers go through brain/shared/knowledge.ts
   const c = readCache(projectId);
   return searchNotes(new Map(Object.entries(c.notes)), { project: spaceOf(projectId), q, limit: o.limit ?? 10, kind: o.kind, status: o.status });
 }

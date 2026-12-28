@@ -11,7 +11,7 @@ import { loadCodeMap, findInMap } from "../brain/codemap.js";
 import { readDoc, addDecision, addOpenQuestion } from "./designDoc.js";
 import { cacheGet, cachePut, tokensOf } from "./broker.js";
 import {
-  findDecision, recordDecision, scopeIdFor, questionKey,
+  recordDecision, scopeIdFor, questionKey,
   type Confidence, type Decision, type DecisionScope, type Evidence,
 } from "./decisions.js";
 
@@ -202,7 +202,7 @@ export async function ask(question: string, ctx: AskCtx = {}, deps: AskDeps = {}
   const qk = questionKey(q);
 
   // 1. decision log
-  const known = findDecision(ctx.itemId, q);
+  const known = (await import("../brain/shared/knowledge.js")).answer(ctx.itemId, q);
   if (known) {
     return { ...base, answer: known.answer, confidence: (known.confidence ?? "high") as Confidence, kind: "fact", evidence: known.evidence,
       via: "decision", route: known.confidence === "medium" ? "assumption" : "used", decision: known };

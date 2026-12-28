@@ -1,11 +1,11 @@
 // Vault store: markdown files on disk, in-memory keyword + link index, git commit per write, serialized writes.
-import { promises as fsp, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { promises as fsp, existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
-import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, isHubTarget, LIMITS, KINDS } from "./notes.js";
+import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, isHubTarget, withHeader, LIMITS, KINDS } from "./notes.js";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 // 3.9.3 (G6): Obsidian graph colour groups by kind (folder), written once when missing; replaced / wrong notes hidden
@@ -13,10 +13,27 @@ const GRAPH_COLORS = { decision: 0x4e79a7, requirement: 0xf28e2b, rule: 0xe15759
   doc: 0xb07aa1, answer: 0xff9da7, open: 0x9c755f, owner: 0xbab0ac, date: 0x86bcb6, hub: 0x8cd17d };
 export function obsidianGraphConfig() {
   return {
-    "collapse-filter": false, search: "-\"status: \\\"replaced\\\"\" -\"status: \\\"wrong\\\"\"", showTags: false, showAttachments: false, hideUnresolved: false, showOrphans: true,
+    "collapse-filter": false, search: "-[status:replaced] -[status:wrong] -path:.obsidian", showTags: false, showAttachments: false, hideUnresolved: false, showOrphans: true,
     colorGroups: Object.entries(GRAPH_COLORS).map(([k, rgb]) => ({ query: `path:${k}/`, color: { a: 1, rgb } })),
     showArrow: true, nodeSizeMultiplier: 1.2, lineSizeMultiplier: 1,
   };
+}
+
+/** 3.9.4 (O2): read-friendly Obsidian defaults for a space vault. */
+export const OBSIDIAN_APP = { defaultViewMode: "preview", readableLineLength: true, propertiesInDocument: "hidden", alwaysUpdateLinks: false, showUnsupportedFiles: false };
+
+/**
+ * 3.9.4 (O2): each space folder is its own Obsidian vault (one graph per project) – write its .obsidian config when
+ * missing (graph colours by kind, replaced / wrong hidden; read-friendly app settings). Never overwrites a user's change.
+ */
+export function ensureSpaceObsidian(dir) {
+  const od = join(dir, ".obsidian");
+  try {
+    mkdirSync(od, { recursive: true });
+    if (!existsSync(join(od, "graph.json"))) writeFileSync(join(od, "graph.json"), JSON.stringify(obsidianGraphConfig(), null, 2));
+    if (!existsSync(join(od, "app.json"))) writeFileSync(join(od, "app.json"), JSON.stringify(OBSIDIAN_APP, null, 2));
+    return true;
+  } catch { return false; }
 }
 
 const exec = promisify(execFile);
@@ -56,6 +73,7 @@ export class Store {
       await this.git("commit", "-q", "--allow-empty", "-m", "init vault");
     }
     this.rebuild();
+    for (const space of safeDirs(this.vault)) ensureSpaceObsidian(join(this.vault, space));
   }
 
   git(...args) {
@@ -107,17 +125,27 @@ export class Store {
   hubsFor(notes, now) {
     const out = [];
     const seen = new Set();
+    const byId = new Map(notes.map((n) => [n.id, n]));
     for (const n of notes) {
       if (n.kind === "hub") continue;
       for (const t of links(n.body)) {
         if (!isHubTarget(t)) continue;
         const id = `${n.project}--${t}`;
-        if (seen.has(id) || this.notes.has(id)) continue;
+        if (seen.has(id)) continue;
         seen.add(id);
         const what = t.startsWith("topic-") ? "Topic" : t.startsWith("person-") ? "Person" : t.startsWith("doc-") ? "Document" : "Ticket";
-        out.push({ id, project: n.project, kind: "hub", status: "active", source: "aiw", source_ref: "", said_by: "aiw-memory-server", said_at: now,
-          subject: t, claim: `${what} ${t.replace(/^(topic|person|doc)-/, "")}`, body: `${what} hub: every note that links [[${t}]] belongs to this cluster.`,
-          seen_in: [], conflicts_with: [], tags: ["hub"], created_at: now, updated_at: now });
+        // 3.9.4 (O4): the hub lists its notes (live ones, newest first) so Obsidian's hub page and backlinks are useful
+        const members = new Map();
+        for (const mid of this.backlinks.get(t) || []) { const m = byId.get(mid) || this.notes.get(mid); if (m && m.kind !== "hub") members.set(mid, m); }
+        for (const m of notes) if (m.kind !== "hub" && links(m.body).includes(t)) members.set(m.id, m);
+        const live = [...members.values()].filter((m) => m.project === n.project && (m.status === "active" || m.status === "open"))
+          .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || ""))).slice(0, 200);
+        const list = live.map((m) => `- [[${m.id}]] ${String(m.claim || "").replace(/\s+/g, " ").slice(0, 90)}`).join("\n");
+        const body = `> **Hub** · ${what.toLowerCase()} · ${live.length} note(s)\n\n${what} hub: every note that links [[${t}]] belongs to this cluster.\n\n## Notes\n${list || "(none yet)"}`;
+        const old = this.notes.get(id);
+        if (old && old.body === body) continue;
+        out.push({ ...(old || { id, project: n.project, kind: "hub", status: "active", source: "aiw", source_ref: "", said_by: "aiw-memory-server", said_at: now,
+          subject: t, claim: `${what} ${t.replace(/^(topic|person|doc)-/, "")}`, seen_in: [], conflicts_with: [], tags: ["hub"], created_at: now }), body, updated_at: now });
       }
     }
     return out;
@@ -159,11 +187,15 @@ export class Store {
     const notes = [...this.notes.values()].filter((n) => (!project || n.project === project) && Date.parse(n.updated_at || 0) > s);
     notes.sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)));
     const removed = this.removed.filter((r) => (!project || r.project === project) && Date.parse(r.at) > s);
-    return { now: new Date().toISOString(), notes, removed };
+    // 3.9.4: while a write is in flight its notes carry an updated_at from its start but are indexed only after the git
+    // commit – "now" must not pass that start, or a client syncing meanwhile would skip those notes for good
+    const now = this.writeStarted ? new Date(this.writeStarted - 1) : new Date();
+    return { now: now.toISOString(), notes, removed };
   }
 
-  /** Run fn inside the single write queue. */
-  enqueue(fn) {
+  /** Run fn inside the single write queue (marks when the running write started, for changes()). */
+  enqueue(fn0) {
+    const fn = async () => { this.writeStarted = Date.now(); try { return await fn0(); } finally { this.writeStarted = 0; } };
     const p = this.queue.then(fn, fn);
     this.queue = p.catch(() => {});
     return p;
@@ -176,7 +208,9 @@ export class Store {
   async writeAndCommit(changed, message, extra = []) {
     const staged = [];
     for (const n of changed) {
+      const fresh = !existsSync(join(this.vault, n.project));
       await fsp.mkdir(join(this.vault, n.project, n.kind), { recursive: true });
+      if (fresh) { ensureSpaceObsidian(join(this.vault, n.project)); this.onNewSpace?.(n.project, join(this.vault, n.project)); }
       const p = this.pathOf(n);
       const text = serialize(n);
       this.written.set(p, sha(text));
@@ -226,6 +260,7 @@ export class Store {
           continue;
         }
         const note = { ...cand, id: makeId(cand), status: cand.kind === "open" ? "open" : "active", seen_in: [], conflicts_with: [], created_at: now };
+        note.body = withHeader(note);
         const prev = subj ? live.filter((n) => norm(n.subject) === subj).sort((a, b) => String(b.said_at).localeCompare(String(a.said_at))) : [];
         if (prev.length) {
           const old = prev[0];
@@ -367,6 +402,10 @@ export class Store {
       if (this.removed.length) await fsp.writeFile(join(this.vault, ".removed.json"), JSON.stringify(this.removed, null, 1));
       // remove only the now-empty folders (never a recursive delete)
       for (const k of KINDS) await fsp.rmdir(join(this.vault, from, k)).catch(() => {});
+      // (3.9.4: the two Obsidian config files this server wrote for the old folder – nothing else, never recursive)
+      for (const f of ["graph.json", "app.json"]) await fsp.rm(join(this.vault, from, ".obsidian", f), { force: true }).catch(() => {});
+      await fsp.rmdir(join(this.vault, from, ".obsidian")).catch(() => {});
+      ensureSpaceObsidian(join(this.vault, to));
       await fsp.rmdir(join(this.vault, from)).catch(() => {});
       const extra = [from, ...(this.removed.length ? [".removed.json"] : [])];
       const commit = await this.writeAndCommit(moving, `move ${moving.length} note(s) from ${from} to ${to} by ${by}`, extra);

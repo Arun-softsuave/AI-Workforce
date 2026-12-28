@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, v38On, v38Num, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
+import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, v38On, v38Num, v39On, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
@@ -706,7 +706,7 @@ async function v38Blocks(lead: Task): Promise<string> {
   const out: string[] = [];
   try { const SL = await import("../sourceLedger.js"); const b = await SL.requiredSourcesBlock(lead); if (b) out.push(b); } catch { /* none */ }
   const repos = [...new Set([lead.project_id, ...partsOf(lead.id).map((p) => p.project_id)])];
-  try { const PR = await import("../../brain/projectRules.js"); for (const r of repos) { const b = PR.projectRulesBlock(r); if (b) out.push(b.replace("## Project rules you gave", `## Project rules you gave – ${r}`)); } } catch { /* none */ }
+  try { const K = await import("../../brain/shared/knowledge.js"); for (const r of repos) { const b = K.rulesText(r); if (b) out.push(b.replace("## Project rules you gave", `## Project rules you gave – ${r}`)); } } catch { /* none */ }
   if (v38On("profile")) { try { const PP = await import("../../brain/projectProfile.js"); for (const r of repos) { const b = PP.profileBlock(r); if (b) out.push(b.replace("## How this project runs here", `## How ${r} runs here`)); } } catch { /* none */ } }
   return out.join("\n\n");
 }
@@ -762,8 +762,8 @@ async function manifestFor(lead: Task, frames: number): Promise<string> {
   try {
     const S = await import("../steps.js");
     const M = await import("../../knowledge/manifest.js");
-    const { listDocuments } = await import("../../brain/docs.js");
-    const docs = (() => { try { return listDocuments(lead.project_id).map((d) => d.title); } catch { return []; } })();
+    const K = await import("../../brain/shared/knowledge.js");
+    const docs = (() => { try { return K.documents(lead.project_id).map((d) => d.title); } catch { return []; } })();
     return M.manifestBlock(M.contextManifest(lead, {
       ticketFull: S.ticketText(lead), ticketShown: S.ticketText(lead, S.TICKET_BLOCK_CHARS), frames, productDocs: docs,
       leadDocsCut: /…\(the rest: /.test(String(lead.data.leadDocs ?? "")),
@@ -901,9 +901,9 @@ export function sizeRule(size?: string | null): string {
  * 2.3 (Navex doc_outline): the Handbook as an OUTLINE – each kind with its fact count and its first few facts (verified
  * first) – instead of up to 4000 characters of facts that every turn re-reads. The rest is one handbook_section call away.
  */
-export function handbookBlock(repoPath: string, activeFacts: (repo: string) => { file: string; text: string; status: string }[], max = 1500, perKind = 3): string {
+export function handbookBlock(repoPath: string, factsOf: (repo: string) => { file: string; text: string; status: string }[], max = 1500, perKind = 3): string {
   const order = ["overview", "architecture", "standards", "decisions", "glossary"];
-  const facts = activeFacts(repoPath).filter((f) => order.includes(f.file));
+  const facts = factsOf(repoPath).filter((f) => order.includes(f.file));
   if (!facts.length) return "";
   const out: string[] = ["### What the team knows about this project (Brain – outline)"];
   let used = 0;
@@ -960,16 +960,18 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
     } catch { /* the cache stays as it was */ }
     // 3.9 Shared Brain (M9): teammates' shared code knowledge (<repo>/.claude/aiw/) joins the local Handbook first
     try { const GL = await import("../../brain/shared/gitLayer.js"); GL.importGitLayer(pr.id); } catch { /* nothing shared */ }
-    try { const { activeFacts } = await import("../../brain/handbook.js"); const h = handbookBlock(pr.local.path, activeFacts as any); if (h) bits.push(h); } catch { /* no Handbook */ }
+    // 3.9.4 (B1/B4): every piece of project knowledge through the one gateway; first, how fresh the brain is
+    const K = await import("../../brain/shared/knowledge.js");
+    try { const f = K.freshnessLine(pr.id); if (f) bits.push(f); } catch { /* no label */ }
+    try { const h = handbookBlock(pr.local.path, (repo) => K.facts(repo, pr.id)); if (h) bits.push(h); } catch { /* no Handbook */ }
     // 3.9 Shared Brain (M8): what the team decided in Teams / Slack / calls about this ticket's topic (local cache)
     try {
       const lead = itemId ? getTask(itemId) : undefined;
       const text = lead ? `${lead.title ?? ""}\n${String(lead.data?.description ?? lead.data?.ticket?.description ?? "").slice(0, 3000)}` : "";
-      const { teamBlock } = await import("../../brain/shared/brief.js");
-      const t = teamBlock(pr.id, text);
+      const t = K.teamText(pr.id, text);
       if (t) bits.push(t);
     } catch { /* no shared brain */ }
-    try { const { lessonsBlock } = await import("../../brain/lessons.js"); const l = lessonsBlock(pr, { maxChars: 1000 }); if (l) bits.push(l); } catch { /* no lessons */ }
+    try { const l = K.lessonsText(pr, { maxChars: 1000 }); if (l) bits.push(l); } catch { /* no lessons */ }
     try {
       const { loadCodeMap, mapSummary } = await import("../../brain/codemap.js");
       const map = loadCodeMap(pr.id);
@@ -990,6 +992,15 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
       } catch { /* no note */ }
     }
     if (bits.length) out.push(`## Project knowledge – ${pr.id}\n${bits.join("\n\n")}`);
+    // 3.9.4 (B6): which brain notes went into this brief – provable in `aiw explain --context` and the Context tab
+    try {
+      const K = await import("../../brain/shared/knowledge.js");
+      const ids = K.takeUsed(pr.id);
+      if (itemId && ids.length && v39On("brainBriefIds")) {
+        const { recordEvent } = await import("../sessionEvents.js");
+        recordEvent(itemId, "brain_notes", { ref: pr.id, detail: ids.slice(0, 300).join(","), tokens: ids.length });
+      }
+    } catch { /* audit only */ }
   }
   return out.length ? `${out.join("\n\n")}\n\nFor anything else use the lookup tools: doc_outline / doc_section / prd (product documents), handbook_section / ask (the Brain + earlier decisions), history, code_query / code_explain / code_affected / code_path (code graph), figma, jira.` : "";
 }

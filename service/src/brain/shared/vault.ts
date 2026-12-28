@@ -8,7 +8,7 @@ import { promises as fsp, existsSync, readdirSync, readFileSync, statSync } from
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, LIMITS, KINDS, type Note, type SaveResult } from "./notes.js";
+import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, withHeader, LIMITS, KINDS, type Note, type SaveResult } from "./notes.js";
 
 const exec = promisify(execFile);
 const DAY_MS = 24 * 3600 * 1000;
@@ -166,6 +166,7 @@ export class VaultStore {
           continue;
         }
         const note = { ...(cand as any), id: makeId(cand as any), status: cand.kind === "open" ? "open" : "active", seen_in: [], conflicts_with: [], created_at: now } as Note;
+        note.body = withHeader(note);
         const prev = subj ? live.filter((n) => norm(n.subject) === subj).sort((a, b) => String(b.said_at).localeCompare(String(a.said_at))) : [];
         if (prev.length) {
           const old = prev[0];

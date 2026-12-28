@@ -277,3 +277,53 @@ test("3.9.3 G8: a hand-edited note is re-indexed, committed and in /changes; inv
   // a later save does not sweep the stray files into a commit either
   assert.doesNotMatch(execFileSync("git", ["-C", vault, "ls-files", "w1"], { encoding: "utf8" }), /leak/);
 });
+
+// ------------------------------------------------------------------ 3.9.4 Obsidian per space, readable notes
+test("3.9.4 O2: every space folder is its own Obsidian vault – graph colours by kind, replaced / wrong hidden, read-friendly app config", async () => {
+  await save([{ project: "o1", kind: "decision", subject: "s", claim: "A brand new space gets its vault config" }]);
+  const g = JSON.parse(rf(join(vault, "o1", ".obsidian", "graph.json"), "utf8"));
+  assert.match(g.search, /-\[status:replaced\]/); assert.match(g.search, /-\[status:wrong\]/);
+  for (const k of ["decision", "requirement", "rule", "lesson", "fact", "doc", "answer", "hub", "open"]) assert.ok(g.colorGroups.some((c) => c.query === `path:${k}/`), k);
+  assert.equal(JSON.parse(rf(join(vault, "o1", ".obsidian", "app.json"), "utf8")).defaultViewMode, "preview");
+  // a user's own change is never overwritten
+  writeFileSync(join(vault, "o1", ".obsidian", "graph.json"), "{\"mine\":true}");
+  await save([{ project: "o1", kind: "fact", subject: "t", claim: "Another note in the same space here" }]);
+  assert.equal(rf(join(vault, "o1", ".obsidian", "graph.json"), "utf8"), "{\"mine\":true}");
+  assert.ok(logs.some((l) => /new space o1: Obsidian vault config written/.test(l)));
+  assert.doesNotMatch(execFileSync("git", ["-C", vault, "ls-files", "o1"], { encoding: "utf8" }), /\.obsidian/, "Obsidian config is not note history");
+});
+
+test("3.9.4 O4: file names read like the note, a header line says what / who / when / where, hubs list their notes", async () => {
+  const r = await save([{ project: "o2", kind: "requirement", subject: "export", claim: "Users can export orders as CSV", said_by: "ann", said_at: "2026-02-03T10:00:00Z", source: "document", source_ref: "PRD §Export",
+    body: "Users can export orders as CSV\n\nLinks: [[topic-export]]" }]);
+  const id = r.body.results[0].id;
+  assert.match(id, /^users-can-export-orders-as-csv-[0-9a-f]{8}$/);
+  assert.ok(existsSync(join(vault, "o2", "requirement", `${id}.md`)));
+  const n = (await call("GET", `/note/${id}`)).body;
+  assert.match(n.body, /^> \*\*Requirement\*\* · ann · 2026-02-03 · document: PRD §Export\n\n/);
+  const r2 = await save([{ project: "o2", kind: "decision", subject: "export format", claim: "CSV uses semicolons as separator", body: "CSV uses semicolons as separator\n\nLinks: [[topic-export]]" }]);
+  const hub = (await call("GET", "/note/o2--topic-export")).body;
+  assert.match(hub.body, new RegExp(`\\[\\[${id}\\]\\]`)); assert.match(hub.body, new RegExp(`\\[\\[${r2.body.results[0].id}\\]\\]`));
+  assert.match(hub.body, /2 note\(s\)/);
+});
+
+test("3.9.4 O5: Obsidian's own files are never treated as notes", async () => {
+  const before = logs.length;
+  mkd(join(vault, "o2", ".obsidian", "plugins"), { recursive: true });
+  writeFileSync(join(vault, "o2", ".obsidian", "workspace.md"), `---\nkind: "fact"\nclaim: "not a note at all here"\n---\n`);
+  writeFileSync(join(vault, "o2", ".obsidian", "plugins", "x.md"), `---\nkind: "fact"\nclaim: "not a note either here"\n---\n`);
+  await sleep(2500);
+  assert.ok(!logs.slice(before).some((l) => /re-indexed hand edit/.test(l)));
+  assert.ok(!(await call("GET", "/search?project=o2&q=not+a+note")).body.notes.some((n) => /^not a note/.test(n.claim)));
+});
+
+test("3.9.4: /changes never moves past a write that is still committing (a concurrent sync cannot skip notes)", async () => {
+  const since0 = new Date().toISOString();
+  const saving = save(Array.from({ length: 40 }, (_, i) => ({ project: "o3", kind: "fact", subject: `race ${i}`, claim: `Race note number ${i} for the sync test` })));
+  await sleep(5);
+  const mid = (await call("GET", `/changes?project=o3&since=${since0}`)).body;
+  await saving;
+  const after = (await call("GET", `/changes?project=o3&since=${mid.now}`)).body;
+  const seen = new Set([...mid.notes, ...after.notes].map((n) => n.id));
+  assert.equal([...seen].filter((id) => !id.startsWith("o3--")).length, 40, "every note reaches a client that synced during the write");
+});

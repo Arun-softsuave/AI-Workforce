@@ -539,6 +539,18 @@ export async function main(argv: string[]): Promise<number> {
         }
         out(await S.sharedCommand(verb, pid, a._.slice(4)), json); return 0;
       }
+      // 3.9.4 (O3): aiw brain obsidian [project] [--register] – the project's space as its own Obsidian vault (host only)
+      if (sub === "obsidian") {
+        const O = await import("../brain/shared/obsidian.js");
+        const P = await import("../brain/shared/project.js");
+        try {
+          if (a.register || !third && !loadProjects().some((p) => P.sharesProject(p.id))) { const r = O.registerVaults(); out(json ? r : r.skipped ? `Obsidian: ${r.skipped}` : `Obsidian vaults: ${r.added.length} registered, ${r.already.length} already there${r.pending.length ? `, ${r.pending.length} waiting (Obsidian is open – they are added after it closes, or open one with this command)` : ""}`, json); return 0; }
+          const pid = third ?? loadProjects().find((p) => P.sharesProject(p.id))!.id;
+          const r = O.openInObsidian(pid);
+          out(json ? r : `Opened ${r.space} in Obsidian${r.registered ? "" : " (it registers the vault on first open)"} – press Ctrl+G for its graph.`, json);
+          return 0;
+        } catch (e: any) { out(`Obsidian: ${e?.message ?? e}`, json); return 1; }
+      }
       // 3.9.3 (G7): aiw brain graph [project] [--check] – opens the team's web graph with a 12 h view token
       if (sub === "graph") {
         const P = await import("../brain/shared/project.js");
@@ -582,8 +594,8 @@ export async function main(argv: string[]): Promise<number> {
         return 0;
       }
       if (sub === "docs") {
-        const { listDocuments } = await import("../brain/docs.js");
-        out(listDocuments(id), json); return 0;
+        const K = await import("../brain/shared/knowledge.js");
+        out(K.documents(id), json); return 0;
       }
       if (sub === "show") { out(brainSummary(id), json); return 0; }
       if (sub === "ask") { out(askBrain(id, a._.slice(3).join(" ")), json); return 0; }
@@ -595,8 +607,8 @@ export async function main(argv: string[]): Promise<number> {
     case "lessons": {
       const p = sub ? getProject(sub) : undefined;
       if (!p) { out(sub ? `No project ${sub}` : "Usage: aiw lessons <project> [--all]", json); return 1; }
-      const { listLessons } = await import("../brain/lessons.js");
-      const all = listLessons(p, { all: !!a.all });
+      const K = await import("../brain/shared/knowledge.js");
+      const all = K.lessonList(p, { all: !!a.all });
       const shown = a.all ? all : all.slice(0, 30);
       if (json) { out(shown, true); return 0; }
       if (!all.length) { out(`No lessons yet for ${p.id} – they are added as tickets are worked.`, false); return 0; }
@@ -872,6 +884,8 @@ export async function main(argv: string[]): Promise<number> {
             "Required sources:", ...(c.sources.length ? c.sources.map((x: any) => `  ${x.state === "read" ? "✓" : x.state === "skipped" ? "↷" : "✗"} ${x.label}${x.why ? ` – ${x.why}` : ""}`) : ["  (none recorded)"]),
             "Skills per phase:", ...c.phases.map((p: any) => `  ${p.phase}: ${p.required.map((r: string) => `${p.loaded.includes(r) ? "✓" : "✗"} ${r}`).join(", ") || "none"}`),
             "Prompts sent:", ...(c.prompts.length ? c.prompts.map((p: any) => `  ${p.file} (${p.phase ?? ""}, ~${p.tokens ?? 0} tokens)`) : ["  (none)"]),
+            // 3.9.4 (B6): the brain notes the brief was built from (ids in the project's shared brain)
+            "Brain notes in the brief:", ...((c.brainNotes ?? []).length ? (c.brainNotes as any[]).map((b) => `  ${b.at.slice(0, 16)} ${b.project}: ${b.ids.length} note(s) – ${b.ids.join(", ")}`) : ["  (none recorded)"]),
             `Compactions: ${c.compactions} · helper reports: ${c.helperReports.length} · findings back after "fixed": ${c.reopened}`,
             ...(c.ledger.length ? ["Actions outside this computer:", ...c.ledger.slice(0, 20).map((l: any) => `  ${l.at.slice(0, 16)} ${l.target} ${l.action} ${l.ref ?? ""} – ${l.result}`)] : []),
           ];

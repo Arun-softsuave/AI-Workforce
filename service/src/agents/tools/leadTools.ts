@@ -407,11 +407,11 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       if (!t) return reply("No ticket.");
       const { partsOf } = await import("../../engine/tasks.js");
       const projects = [...new Set([t.project_id, ...partsOf(t.id).map((p) => p.project_id)])];
-      const { brainSearch } = await import("../../brain/shared/index.js");
+      const K = await import("../../brain/shared/knowledge.js");      // 3.9.4 (B1): the one read gateway
       const { formatNotes } = await import("../../brain/shared/reader.js");
       const out: string[] = [];
       for (const pid of projects) {
-        const notes = await brainSearch(pid, q, 8).catch(() => []);
+        const notes = await K.searchTeam(pid, q, 8).catch(() => []);
         if (notes.length) out.push(`${projects.length > 1 ? `${pid}:\n` : ""}${formatNotes(notes)}`);
       }
       return reply(out.length ? `${out.join("\n\n")}\n("(not agreed)" = still open in the team; ask before relying on it.)` : `Nothing in the team's notes about "${q}".`);

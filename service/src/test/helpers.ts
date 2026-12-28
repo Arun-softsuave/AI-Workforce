@@ -17,6 +17,7 @@ process.env.AIW_NO_WEB_FETCH = "1";                       // tests never read pu
 process.env.AIW_INSTALL_DEFAULTS = "0";                    // tests start from DEFAULT_SETTINGS (the fresh-install test turns it on)
 process.env.AIW_NO_GH_CLI = "1";                          // 3.9.2: the brain never borrows this computer's real `gh` login in tests
 process.env.AIW_PLUGIN_DEFAULTS = "0";                   // 3.9.2: never the shipped defaults.json (no real team server URL in tests)
+process.env.AIW_SHARE_OFF ??= "1";                        // 3.9.3/3.9.4: no background shared-brain writes in tests – the brain tests turn it on where they check it
 process.env.AIW_OPERATOR = "0";                             // 3.0: the Teams Operator is on by default – never a real Claude process in tests (tests that need it set their own turn)
 process.env.AIW_ASK_DESK = "code";                         // 2.2: the Ask desk answers from code in tests – never a real Claude process
 process.env.AIW_UNDERSTAND = "code";                       // 3.9: Teams messages are read by the code reading in tests – never a real Claude call (tests inject one)

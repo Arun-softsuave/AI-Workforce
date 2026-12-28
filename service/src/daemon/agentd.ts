@@ -52,6 +52,9 @@ async function main(): Promise<void> {
       if (m.length) logger.info("shared brain migration", Object.fromEntries(m.map((x) => [x.project, x.skipped ?? `${x.sent} sent, ${x.queued} queued`])));
       const S = await import("../brain/shared/index.js");
       for (const pid of S.brainProjects()) await S.syncProject(pid).catch(() => {});
+      // 3.9.4 (O2): the host's space folders as Obsidian vaults
+      const O = await import("../brain/shared/obsidian.js");
+      if (O.isHost()) { const r = O.registerVaults(); if (r.added.length || r.pending.length) logger.info("obsidian vaults", { added: r.added.length, pending: r.pending.length }); }
     })
     .catch((e: any) => logger.warn("shared brain auto-connect failed", { error: e?.message }));
 

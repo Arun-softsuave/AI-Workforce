@@ -32,3 +32,10 @@ What is worth saving (keep the brain useful):
 
 `aiw brain graph <project>` opens the team's graph in the browser (a 12-hour link – do not share it);
 `aiw brain shared status` shows the space, notes by kind and whether the local knowledge was uploaded.
+
+## Reading project knowledge (3.9.4)
+AIW reads project knowledge only from the brain (its synced cache; the Handbook / lessons / rules / docs files are views
+of it). Each ticket brief starts with "Brain synced <time>" – a STALE line means the team brain was unreachable for long
+and newer decisions may be missing; say so if it matters. `aiw explain <ticket> --context` lists the brain note ids a
+brief was built from. On the memory server host, `aiw brain obsidian <project>` opens the project's space as its own
+Obsidian vault (Ctrl+G for its graph); edits saved there reach teammates.

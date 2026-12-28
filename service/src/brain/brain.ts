@@ -7,16 +7,15 @@ import { audit, getMeta, setMeta } from "../core/db.js";
 import { buildRulesCard } from "./rulesCard.js";
 import { logger } from "../core/log.js";
 import { buildCodeMap, loadCodeMap, findInMap, mapSummary, type CodeMap } from "./codemap.js";
-import { readDoc, setNarrative, addFact, activeFacts, setFactStatus, readHandbook, type HandbookFile } from "./handbook.js";
+import { readDoc, setNarrative, addFact, setFactStatus, type HandbookFile } from "./handbook.js";
 import { rebuildIndex, searchBrain, queryTerms, writeDiary, indexDiaryEntry } from "./index.js";
 import { getRunner, untrusted } from "../agents/runner.js";
 import { recordUsage } from "../engine/tasks.js";
 import { AGENTS } from "../agents/catalog.js";
 import { git } from "../git/git.js";
-import { listDocuments } from "./docs.js";
 import { detectConventions } from "./conventions.js";
 import { repoFactsText } from "./repoFacts.js";
-import { lessonsBlock } from "./lessons.js";
+import * as Knowledge from "./shared/knowledge.js";
 
 /** Day-one study of a project (Brain Architecture doc §2). Resumable and budgeted. */
 export async function onboardProject(projectId: string, opts: { useAi?: boolean; full?: boolean } = {}): Promise<{ map: CodeMap; facts: number; tokens: number; mode: "full" | "incremental" | "unchanged" | "offline" }> {
@@ -171,7 +170,7 @@ export function buildContextPack(projectId: string, ticketText: string, maxChars
   const stdFacts = standards.facts.filter((f) => f.status !== "replaced").map((f) => `- ${f.text}${f.status === "unverified" ? " (unverified)" : ""}`);
   parts.push(`## Team standards\n${truncate([standards.narrative, ...stdFacts].filter(Boolean).join("\n"), 1500)}`);
   // 21 Nov: what earlier work in this repository taught (CI checks, conflicts, flaky tests, contract mismatches…) – verified first
-  const lessons = lessonsBlock(p);
+  const lessons = Knowledge.lessonsText(p);
   if (lessons) parts.push(lessons);
   const prefs = readFirst(path.dirname(paths.globalPrefs()), ["me.md"], 600);
   if (prefs) parts.push(`## User preferences\n${prefs}`);
@@ -211,9 +210,9 @@ export function proposeFacts(targetRepo: string, facts: { file: string; text: st
 
 export function brainSummary(projectId: string): string {
   const p = mustProject(projectId);
-  const docs = readHandbook(p.local.path);
+  const docs = Knowledge.handbook(p.local.path);
   const map = loadCodeMap(projectId);
-  const facts = activeFacts(p.local.path);
+  const facts = Knowledge.facts(p.local.path, projectId);
   let factsText = "";
   try { factsText = repoFactsText(projectId); } catch { /* optional */ }
   return [
@@ -222,7 +221,7 @@ export function brainSummary(projectId: string): string {
     // 21 Nov: the lessons file has no summary of its own – it is counted on its own line
     `Handbook: ${docs.filter((d) => d.file !== "lessons" && d.narrative).length}/5 sections, ${facts.filter((f) => f.file !== "lessons").length} active facts (${facts.filter((f) => f.file !== "lessons" && f.status === "unverified").length} unverified)`,
     `Lessons from earlier work: ${facts.filter((f) => f.file === "lessons").length} (${facts.filter((f) => f.file === "lessons" && f.status === "verified").length} verified)`,
-    `Documents: ${listDocuments(projectId).map((d) => `${d.title}${d.private ? " (private)" : ""}`).join(", ") || "none – add a PRD with \`aiw brain add-doc\`"}`,
+    `Documents: ${Knowledge.documents(projectId).map((d) => `${d.title}${d.private ? " (private)" : ""}`).join(", ") || "none – add a PRD with \`aiw brain add-doc\`"}`,
     // 3.0: what Claude decided about this repository (CI job kinds, money) – correct it in projects.yaml if it is wrong
     ...(factsText ? ["", factsText] : []),
     "", truncate(docs[0].narrative, 1200),

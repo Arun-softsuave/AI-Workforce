@@ -7,7 +7,9 @@ import { v38On } from "../core/config.js";
 
 /** 3.8 (A3): what one Claude session was given and did – the context audit of a ticket. */
 export type SessionEventKind = "brief_sent" | "skill_loaded" | "source_read" | "source_skip" | "tool_cleared" | "compacted"
-  | "helper_report" | "fix_reported" | "finding_reopened" | "judge" | "mechanic" | "question_reused";
+  | "helper_report" | "fix_reported" | "finding_reopened" | "judge" | "mechanic" | "question_reused"
+  // 3.9.4 (B6): the brain note ids that went into a brief (ref = project, detail = comma-separated ids)
+  | "brain_notes";
 
 export interface SessionEvent { id: number; task_id: string; session_id: string | null; phase: string | null; kind: SessionEventKind;
   ref: string | null; detail: string | null; tokens: number | null; at: string }
@@ -53,7 +55,8 @@ export function savePrompt(taskId: string, phase: string, text: string, sessionI
 /** The audit as one object: for the dashboard Context tab and `aiw explain --context`. */
 export function contextAudit(taskId: string): { prompts: { file: string; phase: string | null; tokens: number | null; at: string }[];
   skills: { skill: string; phase: string | null; at: string }[]; sourcesRead: string[]; sourcesSkipped: { ref: string; why: string }[];
-  cleared: number; compactions: number; helperReports: { ref: string; tokens: number | null }[]; reopened: number } {
+  cleared: number; compactions: number; helperReports: { ref: string; tokens: number | null }[]; reopened: number;
+  brainNotes: { project: string; ids: string[]; at: string }[] } {
   const ev = eventsOf(taskId);
   return {
     prompts: ev.filter((e) => e.kind === "brief_sent").map((e) => ({ file: e.ref ?? "", phase: e.phase, tokens: e.tokens, at: e.at })),
@@ -64,5 +67,6 @@ export function contextAudit(taskId: string): { prompts: { file: string; phase: 
     compactions: ev.filter((e) => e.kind === "compacted").length,
     helperReports: ev.filter((e) => e.kind === "helper_report").map((e) => ({ ref: e.ref ?? "", tokens: e.tokens })),
     reopened: ev.filter((e) => e.kind === "finding_reopened").length,
+    brainNotes: ev.filter((e) => e.kind === "brain_notes").map((e) => ({ project: e.ref ?? "", ids: String(e.detail ?? "").split(",").filter(Boolean), at: e.at })),
   };
 }

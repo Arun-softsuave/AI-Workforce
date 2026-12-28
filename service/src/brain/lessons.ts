@@ -8,6 +8,7 @@ import { newId, redactSecrets as redactKnown, truncate } from "../core/util.js";
 import { redactSecrets as redactChat } from "../notify/chatLog.js";
 import { readDoc, writeDoc, type Fact } from "./handbook.js";
 import { fireShare } from "./shared/hook.js";
+import { noteRead } from "./shared/gate.js";
 
 /** 3.9.3 (G1): a recorded / proven lesson also goes to the project's shared brain (stable subject: kind + key). */
 function shareLessonOut(project: ProjectConfig | string, l: Lesson): void {
@@ -183,6 +184,7 @@ export function verifyLessons(project: ProjectConfig | string, opts: { source: s
 
 /** The project's lessons, most useful first: verified, then seen most often, then seen most recently. */
 export function listLessons(project: ProjectConfig | string, opts: { all?: boolean } = {}): Lesson[] {
+  noteRead("listLessons");                                    // 3.9.4 (B3): readers go through brain/shared/knowledge.ts
   const repo = repoOf(project);
   if (!repo) return [];
   const rank = (s: string) => (s === "verified" ? 0 : s === "unverified" ? 1 : 2);

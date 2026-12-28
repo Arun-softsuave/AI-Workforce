@@ -431,8 +431,8 @@ function docProject(ctx: BrokerCtx, repo?: string): string | undefined {
 const docBody = (file: string) => fs.readFileSync(file, "utf8").replace(/^<!-- aiw-doc: .*? -->\s*/s, "");
 
 async function findDocument(pid: string, name: string): Promise<{ title: string; file: string } | undefined> {
-  const { listDocuments } = await import("../brain/docs.js");
-  const docs = listDocuments(pid);
+  const K = await import("../brain/shared/knowledge.js");
+  const docs = K.documents(pid);
   const want = name.trim().toLowerCase();
   if (!want) return docs.length === 1 ? docs[0] : undefined;
   return docs.find((d) => d.title.toLowerCase() === want || path.basename(d.file, ".md").toLowerCase() === want)
@@ -443,9 +443,9 @@ async function findDocument(pid: string, name: string): Promise<{ title: string;
 export async function docOutline(args: { doc?: string; repo?: string }, ctx: BrokerCtx): Promise<BrokerResult> {
   const pid = docProject(ctx, args.repo);
   if (!pid) return fail("doc_outline", "No project for this lookup.");
-  const { listDocuments } = await import("../brain/docs.js");
+  const K = await import("../brain/shared/knowledge.js");
   const { outlineText } = await import("./outline.js");
-  const docs = listDocuments(pid);
+  const docs = K.documents(pid);
   if (!docs.length) return fail("doc_outline", `No product documents are stored for ${pid}.`);
   const name = String(args.doc ?? "").trim();
   if (!name && docs.length > 1) {
@@ -498,8 +498,8 @@ export async function handbookSection(args: { kind: string; repo?: string }, ctx
   const kinds = ["overview", "architecture", "standards", "decisions", "glossary", "lessons"];
   const kind = String(args.kind ?? "").trim().toLowerCase();
   if (!kinds.includes(kind)) return fail("handbook_section", `kind is one of: ${kinds.join(", ")}.`);
-  const { activeFacts } = await import("../brain/handbook.js");
-  const facts = activeFacts(root).filter((f) => f.file === kind);
+  const K = await import("../brain/shared/knowledge.js");
+  const facts = K.facts(root, pid).filter((f) => f.file === kind);
   if (!facts.length) return fail("handbook_section", `The ${pid} Handbook has no ${kind} facts.`);
   const body = `${pid} Handbook – ${kind} (${facts.length})\n${facts.map((f) => `- ${f.text}${f.status === "unverified" ? " (unverified)" : ""}`).join("\n")}`;
   const source = `handbook:${pid}:${kind}`;

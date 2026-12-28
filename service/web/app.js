@@ -455,6 +455,8 @@
       (src ? '<div class="muted">Required sources</div><ul>' + src + '</ul>' : '<div class="muted">No required sources recorded.</div>') +
       '<div class="muted">Skills per phase</div><ul>' + ph + '</ul>' +
       (pr ? '<div class="muted">Prompts sent (saved under the ticket folder: context/prompts)</div><ul>' + pr + '</ul>' : '') +
+      // 3.9.4 (B6): the brain notes each brief was built from (ids in the project's shared brain)
+      ((c.brainNotes || []).length ? '<div class="muted">Brain notes in the brief</div><ul>' + c.brainNotes.map(function (b) { return '<li>' + esc(b.project) + ' · ' + b.ids.length + ' note(s) <span class="muted">' + esc(hhmm(b.at)) + '</span><div class="mono" style="font-size:11px">' + b.ids.map(esc).join(', ') + '</div></li>'; }).join('') + '</ul>' : '') +
       '<div class="muted">Compactions: ' + Number(c.compactions || 0) + ' · helper reports: ' + (c.helperReports || []).length + ' · findings back after "fixed": ' + Number(c.reopened || 0) + '</div>' +
       (led ? '<div class="muted">Actions outside this computer</div><ul>' + led + '</ul>' : '') + '</div>';
   }

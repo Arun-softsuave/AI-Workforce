@@ -15,7 +15,8 @@ import { AGENTS, effortFor, type Effort } from "../agents/catalog.js";
 import { compact as compactOutput, failingTestIds, type CompactProfile } from "../agents/tools/compact.js";
 import { buildContextPack, proposeFacts, recordTaskMemory, refreshProject } from "../brain/brain.js";
 import { syncHandbookInto } from "../brain/handbook.js";
-import { lessonsBlock, lessonsFromConflict, lessonsFromEnvironment, lessonsFromFlaky, lessonsFromIntegration, noteReviewFindings, verifyLessons } from "../brain/lessons.js";
+import * as Knowledge from "../brain/shared/knowledge.js";
+import { lessonsFromConflict, lessonsFromEnvironment, lessonsFromFlaky, lessonsFromIntegration, noteReviewFindings, verifyLessons } from "../brain/lessons.js";
 import { loadCodeMap } from "../brain/codemap.js";
 import * as G from "../git/git.js";
 import { commitMerge } from "../git/hookGate.js";
@@ -779,7 +780,7 @@ export async function routeSpecGaps(ctx: StepCtx, raw: unknown, slots: number): 
     .slice(0, 5);
   if (!gaps.length) return { questions: [], assumed: [] };
   const { ask } = await import("../knowledge/askDesk.js");
-  const { findDecision } = await import("../knowledge/decisions.js");
+  const K = await import("../brain/shared/knowledge.js");
   const canAsk = !ctx.task.data.specGapsAsked && clarifyRoundsLeft(ctx.task, ctx.settings) > 0;
   const questions: Question[] = [];
   const assumed: string[] = [];
@@ -800,7 +801,7 @@ export async function routeSpecGaps(ctx: StepCtx, raw: unknown, slots: number): 
       continue;
     }
     // asked once already, no question rounds left, or no room in this message: the earlier answer, else the recommended one
-    const d = findDecision(ctx.task.id, g.question);
+    const d = K.answer(ctx.task.id, g.question);
     const answer = d?.answer || g.recommended;
     saved.push({ question: g.question, impact: g.impact, ...(answer ? { answer } : {}) });
     if (!d && answer) assumed.push(`${g.question} – assumed: ${answer}`);
@@ -3179,7 +3180,7 @@ export const STEPS: Record<string, StepFn> = {
       : "";
     const contract = `${leadTask?.data.contract ? `\n\n## Contract with the other repositories (this repository's side must match it)\n${contractText(leadTask.data.contract)}` : ""}${untested}`;
     // 21 Nov (lessons): the reviewers see what earlier work in this repository taught (they do not get the context pack)
-    const lessons = lessonsBlock(ctx.project);
+    const lessons = Knowledge.lessonsText(ctx.project);
     // F4: money held as a float in the diff goes to the code reviewer as findings to confirm (with their evidence)
     let money = "";
     try { const m = scanMoney(G.diffAgainst(wt, ctx.task.data.baseSha), wt, ctx.task.data.baseSha); if (m.findings.length) money = `\n\n## Money scan of the diff (confirm each; a major one must be fixed)\n${m.findings.slice(0, 15).map(numericFindingText).join("\n")}`; } catch { /* a scan never breaks the review */ }

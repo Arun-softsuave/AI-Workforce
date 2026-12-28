@@ -4,7 +4,7 @@
  * Generic fixtures only (no project names). Temp folders only.
  */
 import "./helpers.js";
-import { test, after } from "node:test";
+import { test, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -50,6 +50,9 @@ saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "aiw39brain-"));   // every folder this file makes is under here
 after(() => { resetBackends(); setBackendFactory(); setRunner(undefined); });
+// 3.9.3: background shared-brain writes never leak into the next test (helpers.ts keeps them off; brain tests turn them on)
+afterEach(async () => { const { flushShared } = await import("../brain/shared/hook.js"); await flushShared(); });
+const sharingOn = () => { delete process.env.AIW_SHARE_OFF; };
 
 const g = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", windowsHide: true }).trim();
 function repo(name: string): string {
@@ -179,7 +182,8 @@ test("M8 brief: 'What the team decided' from the cache, open notes labelled, hel
   finally { delete process.env.AIW_V39_OFF; }
   assert.ok(leadToolNames().some((n) => n.endsWith("__brain_search")));
   const lead = fs.readFileSync(path.join(SRC, "engine", "steps", "claudeLead.ts"), "utf8");
-  assert.ok(lead.indexOf("teamBlock(pr.id") > lead.indexOf("handbookBlock(pr.local.path"), "teamBlock comes after handbookBlock");
+  // (3.9.4: through the knowledge gateway – K.teamText wraps teamBlock)
+  assert.ok(lead.indexOf("K.teamText(pr.id") > lead.indexOf("handbookBlock(pr.local.path"), "teamBlock comes after handbookBlock");
 });
 
 test("M8 brain_search lead tool, the ask ladder checks it, the retro saves team facts (source ticket)", async () => {
@@ -783,6 +787,7 @@ test("3.9.3 switches: one v39 key per item, all on by default", async () => {
 });
 
 test("3.9.3 G1+G6: Handbook, lesson, rule, answer and document writes go to the shared brain with stable subjects and graph links; private docs and noise stay local", { timeout: 60_000 }, async () => {
+  sharingOn();
   const P = await import("../brain/shared/project.js");
   const { flushShared } = await import("../brain/shared/hook.js");
   const H = await import("../brain/handbook.js");
@@ -913,6 +918,7 @@ test("3.9.3 G2: a teammate's notes reach the local Handbook, lessons, rules, doc
 });
 
 test("3.9.3 G3: onboarding reuses the shared Handbook – incremental from the recorded commit, not a full study", { timeout: 60_000 }, async () => {
+  sharingOn();
   const P = await import("../brain/shared/project.js");
   const { onboardProject } = await import("../brain/brain.js");
   const { repo: r, be } = await sharedProject("pw3", "acme__pw3");
@@ -985,6 +991,7 @@ test("3.9.3 G5: no git-share question and no .claude/aiw export for a project on
 });
 
 test("3.9.3 switches off: no write-through, no links, no cache refresh, no migration, no graph", async () => {
+  sharingOn();
   const P = await import("../brain/shared/project.js");
   const H = await import("../brain/handbook.js");
   const { flushShared } = await import("../brain/shared/hook.js");
@@ -1005,6 +1012,7 @@ test("3.9.3 switches off: no write-through, no links, no cache refresh, no migra
 });
 
 test("3.9.3 integration: REAL memory server + fake GitHub – write-through, hubs, teammate note reaches the local Handbook, graph link opens", { timeout: 120_000 }, async () => {
+  sharingOn();
   const http = await import("node:http");
   const { setGithubTokenProvider } = await import("../brain/shared/backend.js");
   const { flushShared } = await import("../brain/shared/hook.js");
@@ -1060,4 +1068,175 @@ test("3.9.3 integration: REAL memory server + fake GitHub – write-through, hub
     await stopServer(srv);
     await new Promise<void>((x) => gh.close(() => x()));
   }
+});
+
+// ------------------------------------------------------------------ 3.9.4 Obsidian per space (O2–O5), brain-only reads (B1–B6)
+
+test("3.9.4 switches: one v39 key per item, all on by default", async () => {
+  const { V394_BRAIN_KEYS } = await import("../core/config.js");
+  assert.deepEqual(V394_BRAIN_KEYS, ["brainObsidian", "brainObsidianOpen", "brainReadableNotes", "brainObsidianEdits", "brainGateway", "brainViews", "brainBypassGuard", "brainFreshness", "brainLocalFallback", "brainBriefIds"]);
+  for (const k of V394_BRAIN_KEYS) { assert.equal(v39On(k), true, k); assert.ok(V39_BRAIN_KEYS.includes(k)); }
+});
+
+test("3.9.4 B1+B6: the gateway serves every kind from the brain cache and records which notes a brief used", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const K = await import("../brain/shared/knowledge.js");
+  const { projectKnowledge } = await import("../engine/steps/claudeLead.js");
+  const { contextAudit } = await import("../engine/sessionEvents.js");
+  const { repo: r, be } = await sharedProject("pw7", "acme__pw7");
+  setBackendFactory(() => be);
+  try {
+    await be.save([
+      P.factCandidate("architecture", "Orders are stored in the orders schema of PostgreSQL", "t", "verified"),
+      P.ruleCandidate("Never call the payment API from the browser", "team"),
+      P.lessonCandidate({ kind: "ci", key: "types", text: "In this repo, run the type check before the unit tests", source: "PW-2", status: "verified" }),
+      P.conventionCandidate("base-branch", "Pull requests target the develop branch."),
+      P.answerCandidate({ question_key: "k1", question: "Do orders need an invoice number?", answer: "Yes, from the billing API", scope: "global" }),
+      ...P.docCandidates("Orders PRD", "orders-prd", "# Orders\n\nOrders must show the delivery date.", [{ heading: "Orders", body: "Orders must show the delivery date." }]),
+      { project: "", kind: "decision", subject: "orders list paging", claim: "The orders list pages by 50 rows", source: "teams" },
+    ].map((c) => ({ ...c, project: "acme__pw7", said_by: "tess" })));
+    await syncProject("pw7", be);
+    const all = K.getKnowledge("pw7", { budget: 50_000 });
+    for (const k of ["fact", "rule", "lesson", "convention", "answer", "doc", "requirement", "decision"]) assert.ok(all.some((n) => n.kind === k), k);
+    assert.ok(K.getKnowledge("pw7", { kinds: ["requirement"], query: "delivery date" }).every((n) => n.kind === "requirement"));
+    K.takeUsed("pw7");
+    // a ticket brief: built only from the gateway; the note ids it used are recorded for aiw explain --context
+    const t = createTask({ projectId: "pw7", source: "jira", sourceId: "PW-20", title: "PW-20 orders list paging", kind: "assigned", data: { description: "Show the orders list with paging" } });
+    const brief = await projectKnowledge([{ project_id: "pw7", worktree: null }], t.id);
+    assert.match(brief, /Orders are stored in the orders schema/);
+    assert.match(brief, /run the type check before the unit tests/);
+    assert.match(brief, /Brain synced \d{4}-\d\d-\d\d \d\d:\d\d/);
+    const used = contextAudit(t.id).brainNotes;
+    assert.equal(used.length, 1); assert.equal(used[0].project, "pw7");
+    const factId = (await allNotes(be)).find((n) => n.claim.startsWith("Orders are stored"))!.id;
+    assert.ok(used[0].ids.includes(factId), "the fact's brain note id is listed");
+    void r;
+  } finally { setBackendFactory(); }
+});
+
+test("3.9.4 B3: no knowledge read bypasses the gateway (source scan) and a direct read is counted at run time", async () => {
+  const READERS = ["activeFacts", "readHandbook", "lessonsBlock", "listLessons", "projectRulesBlock", "readRules", "teamBlock", "brainSearch", "findDecision", "listDocuments", "searchCache"];
+  // the stores that define the readers, the gateway itself and the view writer (it regenerates the files from the cache)
+  const ALLOWED = new Set(["brain/shared/knowledge.ts", "brain/handbook.ts", "brain/lessons.ts", "brain/projectRules.ts", "knowledge/decisions.ts", "brain/docs.ts",
+    "brain/shared/brief.ts", "brain/shared/index.ts", "brain/shared/cache.ts", "brain/shared/project.ts"]);
+  const re = new RegExp(`(?<![\\w.])(?:\\w+\\.)?(${READERS.join("|")})\\(`, "g");
+  const bad: string[] = [];
+  const walk = (dir: string) => {
+    for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, f.name);
+      if (f.isDirectory()) { if (f.name !== "test") walk(p); continue; }
+      if (!f.name.endsWith(".ts")) continue;
+      const rel = path.relative(SRC, p).replace(/\\/g, "/");
+      if (ALLOWED.has(rel)) continue;
+      fs.readFileSync(p, "utf8").split("\n").forEach((line, i) => {
+        if (/^\s*(\/\/|\*)/.test(line) || /export (async )?function/.test(line) || line.includes("gateRead(")) return;
+        for (const m of line.matchAll(re)) if (!/^Knowledge\.|^K\./.test(m[0])) bad.push(`${rel}:${i + 1} ${m[1]}`);
+      });
+    }
+  };
+  walk(SRC);
+  assert.deepEqual(bad, [], `knowledge read outside brain/shared/knowledge.ts:\n${bad.join("\n")}`);
+  // run time: a direct read counts a bypass; the same read through the gateway does not
+  const G = await import("../brain/shared/gate.js");
+  const H = await import("../brain/handbook.js");
+  const K = await import("../brain/shared/knowledge.js");
+  G.resetBypassCounts();
+  K.facts(repoA);
+  assert.equal(G.bypassCounts().activeFacts, undefined);
+  H.activeFacts(repoA);
+  assert.equal(G.bypassCounts().activeFacts, 1);
+});
+
+test("3.9.4 B4: brief freshness label, stale warning when the brain is unreachable, brain_search syncs on demand", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const K = await import("../brain/shared/knowledge.js");
+  const { repo: _r, be } = await sharedProject("pw8", "acme__pw8");
+  setBackendFactory(() => be);
+  try {
+    assert.match(K.freshnessLine("pw8"), /not synced yet/);
+    await syncProject("pw8", be);
+    assert.match(K.freshnessLine("pw8"), /^Brain synced .*\(0 min ago\)\.$/);
+    await alertDown("pw8", "server", "connection refused");
+    assert.match(K.freshnessLine("pw8"), /unreachable right now; using the cache/);
+    assert.match(K.freshnessLine("pw8", Date.now() + 8 * 3600_000), /^Brain: STALE – .* \(8 h ago\)/);
+    upAgain("pw8", "server");
+    // a teammate's note that is not in the cache yet: brain_search pulls it with one quick sync
+    await be.save([{ ...P.ruleCandidate("Always version the public API under /v1", "team"), project: "acme__pw8", said_by: "tess" }]);
+    const hit = await K.searchTeam("pw8", "version public API");
+    assert.ok(hit.some((n) => /version the public API/.test(n.claim)));
+    process.env.AIW_V39_OFF = "brainFreshness";
+    try { assert.equal(K.freshnessLine("pw8"), ""); } finally { delete process.env.AIW_V39_OFF; }
+  } finally { setBackendFactory(); }
+});
+
+test("3.9.4 B5: a project with no team server uses the local backend through the same code", { timeout: 60_000 }, async () => {
+  sharingOn();
+  const { flushShared } = await import("../brain/shared/hook.js");
+  const K = await import("../brain/shared/knowledge.js");
+  const H = await import("../brain/handbook.js");
+  const r = repo("pw9-repo");
+  upsertProject(normaliseProject({ id: "pw9", local: { path: r }, roles: ["fullstack-developer"] }));     // no GitHub remote, no server
+  resetBackends(); setBackendFactory();
+  H.addFact(r, "architecture", "The CLI reads its settings from a YAML file", "scan");
+  await flushShared();
+  assert.ok(K.getKnowledge("pw9").some((n) => n.claim === "The CLI reads its settings from a YAML file" && n.kind === "fact"), "saved in the local backend and read through the gateway");
+  assert.ok(fs.existsSync(path.join(paths.home(), "brain-shared", "pw9", "vault")));
+  process.env.AIW_V39_OFF = "brainLocalFallback";
+  try {
+    H.addFact(r, "architecture", "The CLI writes logs to the home folder", "scan");
+    await flushShared();
+    assert.ok(!K.getKnowledge("pw9").some((n) => /writes logs/.test(n.claim)), "switch off: local-only projects keep only their files");
+  } finally { delete process.env.AIW_V39_OFF; }
+});
+
+test("3.9.4 O2+O3: space folders are registered as Obsidian vaults only while Obsidian is closed; new spaces too; open links", async () => {
+  const O = await import("../brain/shared/obsidian.js");
+  const root = path.join(TMP, "host-vault");
+  for (const d of ["acme__one/decision", "acme__two/fact", ".git", "notes-only-text"]) fs.mkdirSync(path.join(root, d), { recursive: true });
+  const cfgFile = path.join(TMP, "obsidian", "obsidian.json");
+  fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+  fs.writeFileSync(cfgFile, JSON.stringify({ vaults: { aaaa: { path: path.join(TMP, "my-own-vault"), ts: 1 } }, updateDisabled: true }));
+  process.env.AIW_BRAIN_VAULT = root; process.env.AIW_OBSIDIAN_CONFIG = cfgFile;
+  try {
+    assert.equal(O.isHost(), true);
+    assert.deepEqual(O.spaceFolders().map((d) => path.basename(d)).sort(), ["acme__one", "acme__two"]);
+    process.env.AIW_OBSIDIAN_RUNNING = "1";
+    const busy = O.registerVaults();
+    assert.equal(busy.written, false); assert.equal(busy.pending.length, 2);
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(cfgFile, "utf8")).vaults).length, 1, "never written while Obsidian runs");
+    assert.equal(O.pendingVaults().length, 2);
+    process.env.AIW_OBSIDIAN_RUNNING = "0";
+    const ok = O.registerVaults();
+    assert.equal(ok.written, true); assert.equal(ok.added.length, 2);
+    const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+    assert.equal(cfg.updateDisabled, true, "other settings kept");
+    assert.ok(cfg.vaults.aaaa, "the user's own vault kept");
+    assert.equal(Object.keys(cfg.vaults).length, 3);
+    assert.ok(fs.existsSync(`${cfgFile}.aiw-backup`));
+    assert.equal(O.registerVaults().added.length, 0, "idempotent");
+    // a new space (a new project / a teammate's repo) is registered on the next run
+    fs.mkdirSync(path.join(root, "acme__three", "rule"), { recursive: true });
+    assert.deepEqual(O.registerVaults().added.map((d) => path.basename(d)), ["acme__three"]);
+    // links: a registered vault opens by name; an unknown folder by path (which registers it in Obsidian)
+    assert.equal(O.obsidianUri(path.join(root, "acme__one")), "obsidian://open?vault=acme__one");
+    assert.match(O.obsidianUri(path.join(root, "acme__nine")), /^obsidian:\/\/open\?path=/);
+    await sharedProject("pw10", "acme__one");
+    let opened = "";
+    const r = O.openInObsidian("pw10", { open: (u) => { opened = u; } });
+    assert.equal(opened, "obsidian://open?vault=acme__one"); assert.equal(r.space, "acme__one");
+    process.env.AIW_V39_OFF = "brainObsidian";
+    try { assert.match(O.registerVaults().skipped ?? "", /switched off/); } finally { delete process.env.AIW_V39_OFF; }
+  } finally { delete process.env.AIW_BRAIN_VAULT; delete process.env.AIW_OBSIDIAN_CONFIG; delete process.env.AIW_OBSIDIAN_RUNNING; }
+  assert.equal(O.isHost(), false);
+  assert.throws(() => O.openInObsidian("pw10", { open: () => {} }), /not the memory server host – use: aiw brain graph/);
+});
+
+test("3.9.4 O4: readable notes – title-based ids and a header line (local backend saves like the server); views strip the header", async () => {
+  const P = await import("../brain/shared/project.js");
+  const be = freshLocal("o4space", "o4-vault");
+  const r = await be.save([{ project: "o4space", kind: "decision", subject: "refund window", claim: "Refunds are possible for 30 days", said_by: "ann", said_at: "2026-03-01T09:00:00Z", source: "teams", source_ref: "chat/1" }]);
+  const n = (await be.get(r.results[0].id!))!;
+  assert.match(n.id, /^refunds-are-possible-for-30-days-[0-9a-f]{8}$/);
+  assert.match(n.body, /^> \*\*Decision\*\* · ann · 2026-03-01 · teams: chat\/1\n\nRefunds are possible for 30 days/);
+  assert.equal(P.stripMeta(n.body), "Refunds are possible for 30 days");
 });

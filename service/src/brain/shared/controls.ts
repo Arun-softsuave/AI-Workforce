@@ -6,7 +6,7 @@
 import { v39On, getProject, loadProjects } from "../../core/config.js";
 import { getMeta } from "../../core/db.js";
 import { backendFor, brainOf, whoAmI, spaceOf } from "./backend.js";
-import { brainProjects, brainStats, brainSearch, isDown, syncProject } from "./index.js";
+import { brainProjects, brainStats, isDown, syncProject } from "./index.js";
 import { cacheNotes, readCache } from "./cache.js";
 import { outboxSize } from "./outbox.js";
 import { formatNotes } from "./reader.js";
@@ -44,7 +44,7 @@ export async function brainCommand(text: string, who = whoAmI()): Promise<string
   if (verb === "show") {
     if (!rest) return `Say what to show, e.g. "brain show login".`;
     await syncProject(project, be).catch(() => {});
-    const notes = await brainSearch(project, rest, 8);
+    const notes = await (await import("./knowledge.js")).searchTeam(project, rest, 8);
     return notes.length ? `**What the team decided about "${rest}" (${project})**\n${formatNotes(notes)}` : `Nothing in ${project}'s team notes about "${rest}".`;
   }
   if (verb === "undo") {
@@ -59,7 +59,7 @@ export async function brainCommand(text: string, who = whoAmI()): Promise<string
   // wrong
   if (!rest) return `Say "brain wrong <note id>" or "brain wrong <words from the note>".`;
   const byId = cacheNotes(project).find((n) => n.id === rest.trim());
-  const target = byId ?? (await brainSearch(project, rest, 1))[0];
+  const target = byId ?? (await (await import("./knowledge.js")).searchTeam(project, rest, 1))[0];
   if (!target) return `No note in ${project} matches "${rest}".`;
   const r = await be.markWrong(target.id, who, `marked wrong in Teams: ${rest}`.slice(0, 300));
   if (!r) return `Note ${target.id} is not on the server any more.`;
@@ -88,6 +88,8 @@ export interface BrainProjectStatus {
   gitShare?: boolean;
   /** 3.9.3: when the local knowledge was uploaded (G4), and the cached notes by kind */
   migrated?: string; byKind?: Record<string, number>;
+  /** 3.9.4 (O3): this computer is the memory server host and the space has a vault folder (the "Open in Obsidian" button) */
+  obsidian?: boolean;
 }
 
 /** Everything the dashboard Brain section and `aiw brain shared status` show. */
@@ -110,6 +112,7 @@ export async function brainStatus(projectIds = brainProjects(), o: { health?: bo
       gitShare: b.gitShare,
       migrated: (() => { try { return getMeta(`brain.migrated.${project}`) ?? undefined; } catch { return undefined; } })(),
       byKind: notes.filter((n) => n.status !== "replaced" && n.status !== "wrong").reduce((a, n) => ((a[n.kind] = (a[n.kind] ?? 0) + 1), a), {} as Record<string, number>),
+      obsidian: await import("./obsidian.js").then((O) => v39On("brainObsidianOpen") && !!O.spaceDir(project)).catch(() => false),
     });
   }
   return out;

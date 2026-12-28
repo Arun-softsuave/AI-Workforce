@@ -7,7 +7,8 @@ import { loadSettings, loadProjects, type ProjectConfig } from "../core/config.j
 import { VERSION, readRuntime } from "../core/runtime.js";
 import { listTasks, partsOf, type Task } from "../engine/tasks.js";
 import { quoteSafe } from "../engine/cloudKeys.js";
-import { activeFacts, type Fact } from "../brain/handbook.js";
+import { type Fact } from "../brain/handbook.js";
+import * as Knowledge from "../brain/shared/knowledge.js";
 import { readRulesCard, rulesCardPath } from "../brain/rulesCard.js";
 import { summary as designSummary, docPath } from "./designDoc.js";
 import { pluginHandbookText, pluginHandbookHash, buildPluginHandbook, lookupInHandbook, whatsNewFromHandbook, type WhatsNew } from "./pluginHandbook.js";
@@ -64,7 +65,7 @@ function rulesLines(projectId: string): string[] {
 
 function projectView(p: ProjectConfig, all: ProjectConfig[]): ProjectView {
   let facts: Fact[] = [];
-  try { if (p.local?.path && fs.existsSync(p.local.path)) facts = activeFacts(p.local.path); } catch { /* no Handbook */ }
+  try { if (p.local?.path && fs.existsSync(p.local.path)) facts = Knowledge.facts(p.local.path, p.id); } catch { /* no Handbook */ }
   const lessons = facts.filter(isLesson);
   const last = lessons.map((f, i) => ({ f, i })).sort((a, b) => (b.f.since ?? "").localeCompare(a.f.since ?? "") || b.i - a.i).slice(0, MAX_LESSONS).map((x) => safe(x.f.text, 200));
   const paired = [...new Set([...(p.group ? all.filter((x) => x.group === p.group && x.id !== p.id).map((x) => x.id) : []), ...(p.related ?? [])])].sort();

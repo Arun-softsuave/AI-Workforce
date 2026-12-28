@@ -8,7 +8,7 @@
  */
 import { getTask, mergeData } from "../engine/tasks.js";
 import { idPhrases } from "../brain/index.js";
-import { listDocuments } from "../brain/docs.js";
+import * as Knowledge from "../brain/shared/knowledge.js";
 import { knownPrefixes } from "../conductor/find.js";
 import { getProject } from "../core/config.js";
 
@@ -38,7 +38,7 @@ export function researchNeeds(data: Record<string, any>, projectId?: string): Re
   for (const l of Array.isArray(tk.linkedIssues) ? tk.linkedIssues : []) if (l?.key) add({ kind: "ticket", id: String(l.key), why: `linked ticket (${l.how ?? "relates to"})` });
   if (tk.parentKey) add({ kind: "ticket", id: String(tk.parentKey), why: "parent / epic" });
   const project = projectId ? getProject(projectId) : undefined;
-  const hasDocs = !!project && listDocuments(project.id).length > 0;
+  const hasDocs = !!project && Knowledge.documents(project.id).length > 0;
   if (hasDocs) {
     const jira = knownPrefixes();
     const ac = tk.acceptanceCriteria ?? tk.criteria ?? "";

@@ -7,7 +7,7 @@
 import { v39On, getProject, upsertProject, loadProjects, type ProjectBrain } from "../../core/config.js";
 import { setSecret, type SecretName } from "../../core/secrets.js";
 import { backendFor, keyRefFor, cfSecretRefFor } from "./backend.js";
-import { syncProject, brainSearch } from "./index.js";
+import { syncProject } from "./index.js";
 import { brainStatus } from "./controls.js";
 import { formatNotes } from "./reader.js";
 import { mcpSession, parseChatList, isReadTool } from "./sources/toolPolicy.js";
@@ -115,8 +115,10 @@ export async function sharedCommand(verb: string, projectId: string | undefined,
       || "Every project with a shared brain is migrated already.";
   }
   if (!projectId) return `Usage: aiw brain shared ${verb} <project>`;
+  // 3.9.4: --full fetches the whole space again (repairs a cache that missed notes) and regenerates the local views
+  if (verb === "sync" && rest.includes("--full")) { const { resetCacheSince } = await import("./cache.js"); resetCacheSince(projectId); }
   if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }
-  if (verb === "search") { const q = rest.join(" "); if (!q) return "Usage: aiw brain shared search <project> <words>"; const n = await brainSearch(projectId, q, 10); return n.length ? formatNotes(n) : "Nothing found."; }
+  if (verb === "search") { const q = rest.join(" "); if (!q) return "Usage: aiw brain shared search <project> <words>"; const n = await (await import("./knowledge.js")).searchTeam(projectId, q, 10); return n.length ? formatNotes(n) : "Nothing found."; }
   if (verb === "read") { const { runReader } = await import("./reader.js"); return (await runReader(projectId)).map((r) => `${r.source}: ${r.status}${r.detail ? ` – ${r.detail}` : ""}`).join("\n") || "No sources are set up."; }
   return "Usage: aiw brain shared setup|status|sync|search|read|migrate <project>";
 }

@@ -14,7 +14,7 @@ import { serviceRoot } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { backendFor, holderId, type BrainBackend } from "./backend.js";
 import { saveTeamNotes, alertDown, upAgain } from "./index.js";
-import { searchCache } from "./cache.js";
+import { searchTeamCache } from "./knowledge.js";
 import { KINDS, textHasSecret, type Candidate } from "./notes.js";
 import { sourcesFor, getCursor, setCursor, type SourceAdapter, type SourceBatch } from "./sources/index.js";
 
@@ -55,7 +55,7 @@ async function brainSearchServer(projectId: string): Promise<unknown> {
     name: BRAIN_SERVER, version: "1.0.0",
     tools: [tool("brain_search", "Search the team's existing notes (decisions, requirements, answers, owners, dates) before adding one.",
       { q: z.string().describe("Words to search for") },
-      async (a: any) => ({ content: [{ type: "text" as const, text: formatNotes(searchCache(projectId, String(a?.q ?? ""), { limit: 8 })) || "No notes found." }] }),
+      async (a: any) => ({ content: [{ type: "text" as const, text: formatNotes(searchTeamCache(projectId, String(a?.q ?? ""), { limit: 8 })) || "No notes found." }] }),
       { annotations: { readOnlyHint: true } })],
   });
 }
@@ -109,7 +109,7 @@ export function readerPrompt(projectId: string, source: SourceAdapter, batch: So
   let used = 0;
   const items = batch.items.filter((i) => (used += i.text.length) <= MAX_ITEMS_CHARS)
     .map((i) => `### ${i.where ?? i.id} (ref ${i.source_ref ?? i.id})${i.said_by ? ` – ${i.said_by}` : ""}${i.said_at ? `, ${i.said_at}` : ""}\n${i.text}`).join("\n\n");
-  const known = formatNotes(searchCache(projectId, batch.items.map((i) => i.text).join(" ").slice(0, 2000), { limit: 10 }));
+  const known = formatNotes(searchTeamCache(projectId, batch.items.map((i) => i.text).join(" ").slice(0, 2000), { limit: 10 }));
   return [
     `# Brain reader – project ${projectId}, source ${source.id}`,
     skillText(),
@@ -190,6 +190,8 @@ export async function readAllProjects(): Promise<ReaderRun[]> {
   const { brainProjects, syncProject } = await import("./index.js");
   // 3.9.2: projects not on the team server yet get another try (GitHub connected later, server back, remote added)
   try { const { autoConnectAll } = await import("./autoConnect.js"); await autoConnectAll(); } catch (e: any) { logger.warn("shared brain auto-connect failed", { error: e?.message }); }
+  // 3.9.4 (O2): on the memory server host, new spaces become Obsidian vaults (written only while Obsidian is closed)
+  try { const O = await import("./obsidian.js"); if (O.isHost()) O.registerVaults(); } catch (e: any) { logger.warn("obsidian registration failed", { error: e?.message }); }
   const all: ReaderRun[] = [];
   for (const pid of brainProjects()) {
     await syncProject(pid).catch(() => {});

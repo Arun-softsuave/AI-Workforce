@@ -21,8 +21,9 @@ import { paths } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { brainOf, spaceOf, whoAmI } from "./backend.js";
 import { cacheNotes } from "./cache.js";
-import { norm, tokens, type Candidate, type Note } from "./notes.js";
+import { norm, tokens, HEADER_RE, type Candidate, type Note } from "./notes.js";
 import { fireShare, withoutShare } from "./hook.js";
+import { gateRead } from "./gate.js";
 
 export const h8 = (s: string): string => createHash("sha256").update(norm(s)).digest("hex").slice(0, 8);
 const ascii = (s: string) => norm(s).replace(/[^a-z0-9 ]/g, "").trim().replace(/ +/g, "-").slice(0, 60).replace(/-+$/, "");
@@ -33,7 +34,9 @@ const ascii = (s: string) => norm(s).replace(/[^a-z0-9 ]/g, "").trim().replace(/
 export function sharesProject(projectId: string | undefined): projectId is string {
   if (!projectId || !v39On("brainWriteThrough")) return false;
   const p = getProject(projectId);
-  return !!p && brainOf(projectId).backend !== "local";
+  // 3.9.4 (B5): a project with no team server (no GitHub remote, no server URL) uses the LOCAL backend through the same
+  // code – its brain is a vault on this computer; only the storage differs
+  return !!p && (brainOf(projectId).backend !== "local" || v39On("brainLocalFallback"));
 }
 
 /** The project whose clone is exactly this folder (a ticket worktree is not the project: its knowledge is proposed, not shared). */
@@ -96,7 +99,7 @@ export function withLinks(c: Candidate): Candidate {
 
 /** The note body without the lines the brain adds (links, replaces, conflicts). */
 export function stripMeta(body: string): string {
-  return String(body ?? "").replace(/(\n\n(Links: \[\[.*|Replaces \[\[[^\]]+\]\]\.|Replaced by \[\[[^\]]+\]\]\.|Conflicts with \[\[[^\]]+\]\] \(not agreed\)\.))+\s*$/s, "").trimEnd();
+  return String(body ?? "").replace(HEADER_RE, "").replace(/(\n\n(Links: \[\[.*|Replaces \[\[[^\]]+\]\]\.|Replaced by \[\[[^\]]+\]\]\.|Conflicts with \[\[[^\]]+\]\] \(not agreed\)\.))+\s*$/s, "").trimEnd();
 }
 
 // ---------------------------------------------------------------------------- send (background)
@@ -411,7 +414,7 @@ export async function localKnowledge(projectId: string): Promise<Candidate[]> {
   const repo = p.local.path;
   const H = await import("../handbook.js");
   const out: Candidate[] = [];
-  for (const d of H.readHandbook(repo)) {
+  for (const d of gateRead(() => H.readHandbook(repo))) {
     if (d.narrative.trim() && d.file !== "lessons") out.push(narrativeCandidate(d.file, d.narrative));
     for (const f of d.facts) {
       if (f.status === "replaced") continue;
@@ -422,7 +425,7 @@ export async function localKnowledge(projectId: string): Promise<Candidate[]> {
     }
   }
   const { readRules } = await import("../projectRules.js");
-  for (const r of readRules(projectId)) if (r.state === "confirmed") out.push(ruleCandidate(r.rule, r.from, r.ticket));
+  for (const r of gateRead(() => readRules(projectId))) if (r.state === "confirmed") out.push(ruleCandidate(r.rule, r.from, r.ticket));
   try {
     const rows = db().prepare(`SELECT d.* , t.source_id, t.source_ref AS tref, t.title FROM decisions d LEFT JOIN tasks t ON t.id = d.scope_id
       WHERE d.source IN ('user','delegated') AND (t.project_id = ? OR d.scope = 'global')`).all(projectId) as any[];
@@ -430,7 +433,7 @@ export async function localKnowledge(projectId: string): Promise<Candidate[]> {
       ticket: String(`${r.source_id ?? ""} ${r.tref ?? ""} ${r.title ?? ""}`).match(TICKET)?.[0] }));
   } catch { /* no decisions table */ }
   const D = await import("../docs.js");
-  for (const d of D.listDocuments(projectId)) {
+  for (const d of gateRead(() => D.listDocuments(projectId))) {
     if (d.private) continue;
     const raw = fs.readFileSync(d.file, "utf8");
     const text = raw.replace(/<!-- aiw-doc:.*?-->\n?/, "").replace(/^# .*\n+/, "").trim();
@@ -461,7 +464,7 @@ export async function migrateProject(projectId: string, o: { force?: boolean } =
   const res: MigrationResult = { project: projectId, sent: 0, queued: 0, byKind: {} };
   if (!v39On("brainMigrate")) return { ...res, skipped: "switched off (workflow.v39.brainMigrate)" };
   if (!getProject(projectId)) return { ...res, skipped: "no such project" };
-  if (brainOf(projectId).backend === "local") return { ...res, skipped: "no shared brain (local only)" };
+  if (brainOf(projectId).backend === "local" && !v39On("brainLocalFallback")) return { ...res, skipped: "no shared brain (local only)" };
   if (migrationDone(projectId) && !o.force) return { ...res, skipped: `already migrated ${migrationDone(projectId)}` };
   res.backup = backupKnowledge(projectId);
   const cands = (await localKnowledge(projectId)).map((c) => ({ ...c, project: projectId }));
@@ -480,6 +483,6 @@ export async function migrateAll(): Promise<MigrationResult[]> {
   if (!v39On("brainMigrate")) return out;
   let ps: ProjectConfig[] = [];
   try { ps = loadProjects(); } catch { return out; }
-  for (const p of ps) if (brainOf(p.id).backend !== "local" && !migrationDone(p.id)) out.push(await migrateProject(p.id).catch((e: any) => ({ project: p.id, sent: 0, queued: 0, byKind: {}, error: String(e?.message ?? e) })));
+  for (const p of ps) if ((brainOf(p.id).backend !== "local" || v39On("brainLocalFallback")) && !migrationDone(p.id)) out.push(await migrateProject(p.id).catch((e: any) => ({ project: p.id, sent: 0, queued: 0, byKind: {}, error: String(e?.message ?? e) })));
   return out;
 }

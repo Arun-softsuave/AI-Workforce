@@ -3,7 +3,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import * as G from "../git/git.js";
 import { getMeta, setMeta } from "../core/db.js";
-import { listLessons, recordLesson } from "./lessons.js";
+import { recordLesson } from "./lessons.js";
+import * as Knowledge from "./shared/knowledge.js";
 
 /**
  * 3.4.3 (KAN-141): GUARD TESTS – tests that check the whole codebase, not one feature (an inventory of every route or
@@ -97,7 +98,7 @@ export function scoreGuardText(file: string, text: string, roots: string[], migD
 function historyCounts(projectId: string | undefined): Map<string, number> {
   const out = new Map<string, number>();
   if (!projectId) return out;
-  try { for (const l of listLessons(projectId, { all: true })) if (l.kind === "guard_test" && l.key.startsWith("guard:")) out.set(l.key.slice(6), l.seen); } catch { /* no lessons */ }
+  try { for (const l of Knowledge.lessonList(projectId, { all: true })) if (l.kind === "guard_test" && l.key.startsWith("guard:")) out.set(l.key.slice(6), l.seen); } catch { /* no lessons */ }
   return out;
 }
 

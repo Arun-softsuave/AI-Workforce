@@ -68,6 +68,8 @@ export async function createMemoryServer(opts) {
   const log = opts.log || ((m) => console.log(`[${new Date().toISOString()}] ${m}`));
   const store = new Store({ vault: opts.vault, log });
   await store.init();
+  // 3.9.4 (O2): a new space folder gets its own Obsidian vault config; the host's AIW registers it with Obsidian
+  store.onNewSpace = opts.onNewSpace || ((space) => log(`new space ${space}: Obsidian vault config written`));
   // 3.9.3 (G8): hand edits in the vault (Obsidian on the host) – on unless watch: false / --no-watch / AIW_MEMORY_WATCH=0
   // (started when the server listens, stopped when it closes – a store used without a listening server never watches)
   const watchOn = opts.watch ?? process.env.AIW_MEMORY_WATCH !== "0";

@@ -9,6 +9,7 @@ import { getRunner, untrusted } from "../agents/runner.js";
 import { recordUsage } from "../engine/tasks.js";
 import { AGENTS } from "../agents/catalog.js";
 import { fireShare } from "./shared/hook.js";
+import { noteRead } from "./shared/gate.js";
 
 /**
  * Product documents (PRD, requirements, specs) in the Brain.
@@ -130,6 +131,10 @@ export function indexDocument(projectId: string, file: string, title?: string): 
 }
 
 export function listDocuments(projectId: string): { title: string; file: string; private: boolean; added?: string }[] {
+  noteRead("listDocuments");                                  // 3.9.4 (B3): readers go through brain/shared/knowledge.ts
+  return docsOf(projectId);
+}
+function docsOf(projectId: string): { title: string; file: string; private: boolean; added?: string }[] {
   const p = getProject(projectId);
   if (!p) return [];
   const out: { title: string; file: string; private: boolean; added?: string }[] = [];
@@ -148,7 +153,7 @@ export function listDocuments(projectId: string): { title: string; file: string;
 }
 
 export function reindexDocuments(projectId: string): number {
-  return listDocuments(projectId).reduce((n, d) => n + indexDocument(projectId, d.file, d.title), 0);
+  return docsOf(projectId).reduce((n, d) => n + indexDocument(projectId, d.file, d.title), 0);
 }
 
 /** With a real model: pull durable product facts (business rules, glossary, constraints) out of the document. */

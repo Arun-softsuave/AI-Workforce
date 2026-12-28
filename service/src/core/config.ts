@@ -338,9 +338,15 @@ export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" 
   | "brainAutoConnect"
   // 3.9.3 one shared brain per project: write-through G1, cache reads G2, onboarding reuse G3, migration G4, git layer off
   // with a server G5, graph links G6, web graph G7, vault watcher G8 (the server's own switch is --no-watch / AIW_MEMORY_WATCH=0)
-  | "brainWriteThrough" | "brainCacheRead" | "brainOnboardReuse" | "brainMigrate" | "brainGitShareServerOff" | "brainLinks" | "brainGraph" | "brainVaultWatch";
+  | "brainWriteThrough" | "brainCacheRead" | "brainOnboardReuse" | "brainMigrate" | "brainGitShareServerOff" | "brainLinks" | "brainGraph" | "brainVaultWatch"
+  // 3.9.4: Obsidian per space O2, open command + dashboard button O3, readable notes O4 (server side; the key covers the
+  // client's header stripping), Obsidian edits O5 (server side, --no-watch); one read gateway B1, local files as views of
+  // the cache B2, bypass guard B3, freshness label B4, local-backend fallback B5, brief note ids B6
+  | "brainObsidian" | "brainObsidianOpen" | "brainReadableNotes" | "brainObsidianEdits"
+  | "brainGateway" | "brainViews" | "brainBypassGuard" | "brainFreshness" | "brainLocalFallback" | "brainBriefIds";
 export const V393_BRAIN_KEYS: V39Key[] = ["brainWriteThrough", "brainCacheRead", "brainOnboardReuse", "brainMigrate", "brainGitShareServerOff", "brainLinks", "brainGraph", "brainVaultWatch"];
-export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS];
+export const V394_BRAIN_KEYS: V39Key[] = ["brainObsidian", "brainObsidianOpen", "brainReadableNotes", "brainObsidianEdits", "brainGateway", "brainViews", "brainBypassGuard", "brainFreshness", "brainLocalFallback", "brainBriefIds"];
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS, ...V394_BRAIN_KEYS];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
   "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
