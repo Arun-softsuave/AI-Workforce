@@ -3,7 +3,21 @@ import { promises as fsp, existsSync, readdirSync, readFileSync, statSync } from
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, LIMITS, KINDS } from "./notes.js";
+import { createHash } from "node:crypto";
+import { watch } from "node:fs";
+import { parse, serialize, tokens, links, makeId, norm, safeName, validateCandidate, hasSecret, isHubTarget, LIMITS, KINDS } from "./notes.js";
+
+const sha = (s) => createHash("sha256").update(s).digest("hex");
+// 3.9.3 (G6): Obsidian graph colour groups by kind (folder), written once when missing; replaced / wrong notes hidden
+const GRAPH_COLORS = { decision: 0x4e79a7, requirement: 0xf28e2b, rule: 0xe15759, lesson: 0x76b7b2, fact: 0x59a14f, convention: 0xedc948,
+  doc: 0xb07aa1, answer: 0xff9da7, open: 0x9c755f, owner: 0xbab0ac, date: 0x86bcb6, hub: 0x8cd17d };
+export function obsidianGraphConfig() {
+  return {
+    "collapse-filter": false, search: "-\"status: \\\"replaced\\\"\" -\"status: \\\"wrong\\\"\"", showTags: false, showAttachments: false, hideUnresolved: false, showOrphans: true,
+    colorGroups: Object.entries(GRAPH_COLORS).map(([k, rgb]) => ({ query: `path:${k}/`, color: { a: 1, rgb } })),
+    showArrow: true, nodeSizeMultiplier: 1.2, lineSizeMultiplier: 1,
+  };
+}
 
 const exec = promisify(execFile);
 const DAY_MS = 24 * 3600 * 1000;
@@ -19,6 +33,9 @@ export class Store {
     /** @type {Map<string, Set<string>>} */ this.backlinks = new Map();
     this.removed = [];
     this.queue = Promise.resolve();
+    /** @type {Map<string, string>} path → sha of what the server itself last wrote (the watcher ignores those) */
+    this.written = new Map();
+    this.watcher = null;
   }
 
   async init() {
@@ -28,6 +45,11 @@ export class Store {
     // 3.9.2: the space → repositories list is server state, not note history (an undo must never revert it)
     const giText = readFileSync(gi, "utf8");
     if (!/^\.spaces\.json$/m.test(giText)) await fsp.writeFile(gi, giText.replace(/\n?$/, "\n") + ".spaces.json\n.spaces.json.tmp\n");
+    // 3.9.3: the graph view-token secret is server state; Obsidian's own layout files are noise (its graph config is kept)
+    const gi2 = readFileSync(gi, "utf8");
+    if (!/^\.viewkey$/m.test(gi2)) await fsp.writeFile(gi, gi2.replace(/\n?$/, "\n") + ".viewkey\n.obsidian/workspace*\n**/.obsidian/workspace*\n");
+    const og = join(this.vault, ".obsidian", "graph.json");
+    if (!existsSync(og)) { await fsp.mkdir(join(this.vault, ".obsidian"), { recursive: true }); await fsp.writeFile(og, JSON.stringify(obsidianGraphConfig(), null, 2)); }
     if (!existsSync(join(this.vault, ".git"))) {
       await this.git("init", "-q");
       await this.git("add", "-A");
@@ -78,7 +100,28 @@ export class Store {
     for (const l of links(n.body)) this.backlinks.get(l)?.delete(n.id);
   }
 
-  pathOf(n) { return join(this.vault, n.project, n.kind, `${n.id}.md`); }
+  // a hub's file is named after its link target (subject) so Obsidian resolves [[topic-x]] to it; its id is space-unique
+  pathOf(n) { return join(this.vault, n.project, n.kind, `${n.kind === "hub" && safeName(n.subject) ? n.subject : n.id}.md`); }
+
+  /** 3.9.3 (G6): hub notes for the topic / person / doc / ticket links of these notes that have none yet. */
+  hubsFor(notes, now) {
+    const out = [];
+    const seen = new Set();
+    for (const n of notes) {
+      if (n.kind === "hub") continue;
+      for (const t of links(n.body)) {
+        if (!isHubTarget(t)) continue;
+        const id = `${n.project}--${t}`;
+        if (seen.has(id) || this.notes.has(id)) continue;
+        seen.add(id);
+        const what = t.startsWith("topic-") ? "Topic" : t.startsWith("person-") ? "Person" : t.startsWith("doc-") ? "Document" : "Ticket";
+        out.push({ id, project: n.project, kind: "hub", status: "active", source: "aiw", source_ref: "", said_by: "aiw-memory-server", said_at: now,
+          subject: t, claim: `${what} ${t.replace(/^(topic|person|doc)-/, "")}`, body: `${what} hub: every note that links [[${t}]] belongs to this cluster.`,
+          seen_in: [], conflicts_with: [], tags: ["hub"], created_at: now, updated_at: now });
+      }
+    }
+    return out;
+  }
 
   get(id) {
     const n = this.notes.get(id);
@@ -126,13 +169,25 @@ export class Store {
     return p;
   }
 
-  async writeAndCommit(changed, message) {
+  /**
+   * Write the notes and commit. 3.9.3: only the files written here (and `extra` paths, e.g. folders a move emptied or
+   * .removed.json) are staged – never `add -A`, so a stray or secret file someone dropped into the vault is not committed.
+   */
+  async writeAndCommit(changed, message, extra = []) {
+    const staged = [];
     for (const n of changed) {
       await fsp.mkdir(join(this.vault, n.project, n.kind), { recursive: true });
-      await fsp.writeFile(this.pathOf(n), serialize(n));
+      const p = this.pathOf(n);
+      const text = serialize(n);
+      this.written.set(p, sha(text));
+      await fsp.writeFile(p, text);
+      staged.push(p);
     }
-    if (!changed.length) return null;
-    await this.git("add", "-A");
+    if (!changed.length && !extra.length) return null;
+    const rel = [...staged, ...extra].map((p) => p.startsWith(this.vault) ? p.slice(this.vault.length + 1) : p).map((p) => p.replace(/\\/g, "/"));
+    await this.git("add", "-A", "--", ...rel);
+    const { stdout: st } = await this.git("diff", "--cached", "--name-only");
+    if (!st.trim()) { for (const n of changed) this.indexNote(n); return null; }
     await this.git("commit", "-q", "-m", message);
     const { stdout } = await this.git("rev-parse", "HEAD");
     for (const n of changed) this.indexNote(n);
@@ -159,11 +214,14 @@ export class Store {
         const claim = norm(cand.claim);
         const ids = new Set([...this.notes.keys(), ...changed.keys()]);
         const live = [...ids].map((id) => changed.get(id) || structuredClone(this.notes.get(id)))
-          .filter((n) => n.project === cand.project && LIVE.has(n.status));
+          .filter((n) => n.project === cand.project && LIVE.has(n.status) && n.kind !== "hub");
         const same = live.find((n) => norm(n.claim) === claim && (!subj || norm(n.subject) === subj));
         if (same) {
           const ref = cand.source_ref || `${cand.source}:${cand.said_by}:${cand.said_at}`;
           if (!same.seen_in.includes(ref) && ref !== same.source_ref) { same.seen_in = [...same.seen_in, ref]; touch(same); }
+          // 3.9.3: a repeat may add tags (e.g. "verified" once a fact or lesson is proven)
+          const newTags = (cand.tags || []).filter((t) => !(same.tags || []).includes(t));
+          if (newTags.length) { same.tags = [...(same.tags || []), ...newTags].slice(0, 20); touch(same); }
           results.push({ action: "skipped", id: same.id });
           continue;
         }
@@ -196,7 +254,9 @@ export class Store {
       }
       if (droppedSecrets) this.log(`save: dropped ${droppedSecrets} note(s) that looked like they contain a secret`);
       const counts = results.reduce((a, r) => ((a[r.action] = (a[r.action] || 0) + 1), a), {});
-      const commit = await this.writeAndCommit([...changed.values()],
+      const hubs = this.hubsFor([...changed.values()], now);
+      if (hubs.length) counts.hub = hubs.length;
+      const commit = await this.writeAndCommit([...changed.values(), ...hubs],
         `save by ${user}: ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "nothing"}`);
       return { commit, results, droppedSecrets };
     });
@@ -209,6 +269,75 @@ export class Store {
       const upd = { ...n, status: "wrong", wrong_by: String(by || ""), wrong_reason: String(reason || "").slice(0, 500), updated_at: new Date().toISOString() };
       const commit = await this.writeAndCommit([upd], `mark wrong ${id} by ${upd.wrong_by}`);
       return { commit, note: upd };
+    });
+  }
+
+  /** 3.9.3 (G7): one space as a graph – every note (all statuses; the page filters) and its resolved [[links]]. */
+  graph(space) {
+    const nodes = [];
+    const edges = [];
+    const bySubjectHub = (t) => `${space}--${t}`;
+    for (const n of this.notes.values()) {
+      if (n.project !== space) continue;
+      nodes.push({ id: n.id, kind: n.kind, status: n.status, subject: n.subject, claim: String(n.claim || "").slice(0, 400), body: String(n.body || "").slice(0, 4000),
+        said_by: n.said_by, said_at: n.said_at, source: n.source, source_ref: n.source_ref, updated_at: n.updated_at });
+      for (const t of links(n.body)) {
+        const target = this.notes.get(t)?.project === space ? t : this.notes.has(bySubjectHub(t)) ? bySubjectHub(t) : null;
+        if (target && target !== n.id) edges.push({ from: n.id, to: target });
+      }
+    }
+    return { space, nodes, edges };
+  }
+
+  /**
+   * 3.9.3 (G8): watch the vault for notes edited or added by hand (Obsidian on the host). A valid note .md under
+   * <space>/<kind>/ is re-indexed, committed and shows in /changes; invalid files and files with a secret are logged and
+   * ignored (never staged). Files the server wrote itself are recognised by their hash. Deletions are only logged.
+   */
+  startWatch(debounceMs = 1000) {
+    if (this.watcher) return;
+    const pending = new Set();
+    let timer = null;
+    try {
+      this.watcher = watch(this.vault, { recursive: true }, (_ev, file) => {
+        if (!file || !String(file).endsWith(".md")) return;
+        pending.add(String(file));
+        clearTimeout(timer);
+        timer = setTimeout(() => { const list = [...pending]; pending.clear(); for (const f of list) this.handEdit(f).catch((e) => this.log(`watch: ${f}: ${e.message}`)); }, debounceMs);
+      });
+      this.watcher.on("error", (e) => this.log(`watch error: ${e.message}`));
+      this.watcher.unref?.();               // never keeps the process alive on its own
+    } catch (e) { this.log(`watch unavailable: ${e.message}`); }
+  }
+
+  stopWatch() { try { this.watcher?.close(); } catch { /* closed */ } this.watcher = null; }
+
+  handEdit(rel) {
+    return this.enqueue(async () => {
+      const parts = rel.split(/[\\/]/);
+      if (parts.length !== 3 || parts.some((p) => p.startsWith("."))) return { ignored: "not a note path" };
+      const [space, kind, file] = parts;
+      const abs = join(this.vault, space, kind, file);
+      if (!safeName(space) || !KINDS.includes(kind) || kind === "hub") return { ignored: "not a note folder" };
+      if (!existsSync(abs)) { this.log(`watch: ${rel} was removed by hand (not propagated)`); return { ignored: "removed" }; }
+      const text = readFileSync(abs, "utf8");
+      if (this.written.get(abs) === sha(text)) return { ignored: "own write" };
+      const n = parse(text);
+      const id = file.slice(0, -3);
+      if (!n || !safeName(id)) { this.log(`watch: ${rel} ignored – no valid frontmatter`); return { ignored: "invalid" }; }
+      if (n.kind && n.kind !== kind) { this.log(`watch: ${rel} ignored – kind "${n.kind}" does not match its folder`); return { ignored: "invalid" }; }
+      const v = validateCandidate({ ...n, project: space, kind, source: n.source || "obsidian" }, n.said_by || "obsidian");
+      if (v.error) { this.log(`watch: ${rel} ignored – ${v.error}`); return { ignored: "invalid" }; }
+      if (hasSecret(v.note)) { this.log(`watch: ${rel} ignored – looks like it contains a secret (not committed)`); return { ignored: "secret" }; }
+      const old = this.notes.get(id);
+      const now = new Date().toISOString();
+      const note = { ...v.note, id, status: ["active", "replaced", "wrong", "open"].includes(n.status) ? n.status : old?.status || "active",
+        replaces: n.replaces || old?.replaces, replaced_by: n.replaced_by || old?.replaced_by, seen_in: n.seen_in || [], conflicts_with: n.conflicts_with || [],
+        created_at: old?.created_at || n.created_at || now, updated_at: now };
+      if (old && serialize({ ...old, updated_at: "" }) === serialize({ ...note, updated_at: "" })) { this.written.set(abs, sha(text)); return { ignored: "unchanged" }; }
+      const commit = await this.writeAndCommit([note, ...this.hubsFor([note], now)], `hand edit ${space}/${kind}/${id}`);
+      this.log(`watch: re-indexed hand edit ${rel} (commit ${commit || "none"})`);
+      return { id, commit };
     });
   }
 
@@ -239,7 +368,8 @@ export class Store {
       // remove only the now-empty folders (never a recursive delete)
       for (const k of KINDS) await fsp.rmdir(join(this.vault, from, k)).catch(() => {});
       await fsp.rmdir(join(this.vault, from)).catch(() => {});
-      const commit = await this.writeAndCommit(moving, `move ${moving.length} note(s) from ${from} to ${to} by ${by}`);
+      const extra = [from, ...(this.removed.length ? [".removed.json"] : [])];
+      const commit = await this.writeAndCommit(moving, `move ${moving.length} note(s) from ${from} to ${to} by ${by}`, extra);
       return { moved: moving.length, commit };
     });
   }
@@ -264,8 +394,7 @@ export class Store {
         this.removed.push({ id, project: p?.project, at: now });
       }
       if (gone.length) await fsp.writeFile(join(this.vault, ".removed.json"), JSON.stringify(this.removed, null, 1));
-      const sync = changed.length || gone.length ? await this.writeAndCommit(changed.length ? changed : [], `sync after undo of ${commit}`) : null;
-      if (!sync && gone.length) { await this.git("add", "-A"); await this.git("commit", "-q", "-m", `sync after undo of ${commit}`); }
+      if (changed.length || gone.length) await this.writeAndCommit(changed, `sync after undo of ${commit}`, gone.length ? [".removed.json"] : []);
       return { reverted: commit, commit: stdout.trim(), changed: changed.map((n) => n.id), removed: gone };
     });
   }

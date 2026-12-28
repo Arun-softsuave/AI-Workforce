@@ -15,7 +15,7 @@ function args(argv) {
 }
 
 const USAGE = `Usage:
-  aiw-memory-server serve --vault <dir> [--port 8787] [--host 127.0.0.1] [--backup-dir <dir>]
+  aiw-memory-server serve --vault <dir> [--port 8787] [--host 127.0.0.1] [--backup-dir <dir>] [--no-watch]
   aiw-memory-server invite <name> --vault <dir>
   aiw-memory-server revoke <name> --vault <dir>`;
 
@@ -36,7 +36,7 @@ if (cmd === "invite") {
 } else if (cmd === "serve") {
   const port = Number(a.port || process.env.PORT || 8787);
   const host = a.host || "127.0.0.1";
-  const { server } = await createMemoryServer({ vault: vaultDir });
+  const { server } = await createMemoryServer({ vault: vaultDir, ...(a["no-watch"] ? { watch: false } : {}) });
   if (a["backup-dir"]) scheduleBackups(vaultDir, a["backup-dir"] === "true" ? `${vaultDir}-backups` : resolve(a["backup-dir"]));
   server.listen(port, host, () => console.log(`aiw-memory-server listening on http://${host}:${port} (vault ${vaultDir})`));
   const stop = () => server.close(() => process.exit(0));

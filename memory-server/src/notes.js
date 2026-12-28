@@ -1,14 +1,17 @@
 // Note model: frontmatter parse/serialize, validation, normalisation, secret scan.
 import { createHash } from "node:crypto";
 
-export const KINDS = ["decision", "requirement", "answer", "owner", "date", "fact", "open"];
+// 3.9.3: rule, lesson, convention, doc (full product document text) and hub (graph cluster notes made by the server)
+export const KINDS = ["decision", "requirement", "answer", "owner", "date", "fact", "open", "rule", "lesson", "convention", "doc", "hub"];
 export const STATUSES = ["active", "replaced", "wrong", "open"];
-export const SOURCES = ["teams", "slack", "transcript", "ticket"];
+export const SOURCES = ["teams", "slack", "transcript", "ticket", "document", "handbook", "aiw", "obsidian"];
 export const FIELDS = ["id", "project", "kind", "status", "source", "source_ref", "said_by", "said_at", "subject", "claim",
   "replaces", "replaced_by", "conflicts_with", "seen_in", "tags", "wrong_by", "wrong_reason", "created_at", "updated_at"];
 const ARRAY_FIELDS = new Set(["seen_in", "tags", "conflicts_with"]);
 
-export const LIMITS = { noteBytes: 8 * 1024, notesPerRequest: 200, requestBytes: 1024 * 1024 };
+// 3.9.3: 16 KB per note (Handbook sections), 900 KB for a "doc" note (a whole PRD), 2 MB per request
+export const LIMITS = { noteBytes: 16 * 1024, docBytes: 900 * 1024, notesPerRequest: 200, requestBytes: 2 * 1024 * 1024 };
+export const noteLimit = (kind) => (kind === "doc" ? LIMITS.docBytes : LIMITS.noteBytes);
 
 /** @typedef {{[k:string]: any, body: string}} Note */
 
@@ -62,6 +65,11 @@ export function links(body) {
   return [...out];
 }
 
+/** 3.9.3 (G6): link targets that get a lightweight hub note: topics, people, documents and ticket keys. */
+export function isHubTarget(t) {
+  return typeof t === "string" && safeName(t) && (/^(topic|person|doc)-[a-z0-9][a-z0-9-]{0,80}$/.test(t) || /^[A-Z][A-Z0-9]{1,9}-\d{1,7}$/.test(t));
+}
+
 export function slugify(s) {
   return norm(s).replace(/ /g, "-").slice(0, 48).replace(/-+$/, "") || "note";
 }
@@ -109,6 +117,6 @@ export function validateCandidate(c, defaultSaidBy) {
     body: String(c.body ?? claim),
   };
   if (Number.isNaN(Date.parse(note.said_at))) return { error: "bad said_at" };
-  if (Buffer.byteLength(serialize(note)) > LIMITS.noteBytes) return { error: "note too large" };
+  if (Buffer.byteLength(serialize(note)) > noteLimit(note.kind)) return { error: "note too large" };
   return { note };
 }

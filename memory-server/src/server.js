@@ -7,6 +7,8 @@ import { authenticate } from "./auth.js";
 import { LIMITS, safeName } from "./notes.js";
 import { GitHubAuth, githubToken } from "./github.js";
 import { spaceRepos, planRegister, recordSpace, loadSpaces } from "./spaces.js";
+import { issueViewToken, checkViewToken } from "./viewtoken.js";
+import { GRAPH_HTML } from "./graphPage.js";
 
 export class Locks {
   constructor() { /** @type {Map<string, {holder: string, expires: number}>} */ this.map = new Map(); }
@@ -35,6 +37,12 @@ function send(res, status, body) {
   res.end(s);
 }
 
+function sendHtml(res, html) {
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(html), "cache-control": "no-store",
+    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'", "referrer-policy": "no-referrer" });
+  res.end(html);
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
@@ -60,6 +68,9 @@ export async function createMemoryServer(opts) {
   const log = opts.log || ((m) => console.log(`[${new Date().toISOString()}] ${m}`));
   const store = new Store({ vault: opts.vault, log });
   await store.init();
+  // 3.9.3 (G8): hand edits in the vault (Obsidian on the host) – on unless watch: false / --no-watch / AIW_MEMORY_WATCH=0
+  // (started when the server listens, stopped when it closes – a store used without a listening server never watches)
+  const watchOn = opts.watch ?? process.env.AIW_MEMORY_WATCH !== "0";
   const locks = new Locks();
   const gh = new GitHubAuth({ api: opts.githubApi, cacheMs: opts.githubCacheMs });
 
@@ -69,6 +80,20 @@ export async function createMemoryServer(opts) {
       const path = url.pathname.replace(/\/+$/, "") || "/";
       const q = Object.fromEntries(url.searchParams);
       if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, notes: store.notes.size });
+      // 3.9.3 (G7): the web graph with a signed view token (read-only, one space, ≤ 12 h) – browsers cannot send GitHub tokens
+      const viewPaths = path === "/graph" || path === "/graph.json" || path.startsWith("/note/");
+      if (req.method === "GET" && viewPaths && q.vt) {
+        const vt = checkViewToken(opts.vault, q.vt);
+        if (!vt) return send(res, 401, { error: "view token invalid or expired – run: aiw brain graph" });
+        if (path === "/graph") return sendHtml(res, GRAPH_HTML);
+        if (path === "/graph.json") {
+          if ((q.space || vt.space) !== vt.space) return send(res, 403, { error: "view token is for another space" });
+          return send(res, 200, store.graph(vt.space));
+        }
+        const n = store.get(decodeURIComponent(path.slice(6)));
+        if (!n || n.project !== vt.space) return send(res, 404, { error: "not found" });
+        return send(res, 200, n);
+      }
       // who is calling: a GitHub token (checked against GitHub, never stored) or an invite key (admin / scripts)
       const ghToken = githubToken(req.headers);
       /** @type {{name: string, kind: "key" | "github", token?: string}} */
@@ -105,6 +130,12 @@ export async function createMemoryServer(opts) {
         if (n && !(await can(n.project, "read"))) return deny(n.project, "read");
         return n ? send(res, 200, n) : send(res, 404, { error: "not found" });
       }
+      if (req.method === "GET" && (path === "/graph" || path === "/graph.json")) {
+        if (path === "/graph") return sendHtml(res, GRAPH_HTML);
+        if (!safeName(q.space)) return send(res, 400, { error: "space required" });
+        if (!(await can(q.space, "read"))) return deny(q.space, "read");
+        return send(res, 200, store.graph(q.space));
+      }
       if (req.method === "GET" && path.startsWith("/spaces/")) {
         const space = decodeURIComponent(path.slice(8));
         if (!safeName(space)) return send(res, 400, { error: "bad space" });
@@ -134,6 +165,14 @@ export async function createMemoryServer(opts) {
           if (m.moved) { migrated[from] = m.moved; log(`moved ${m.moved} note(s) from ${from} to ${space} by ${user}`); }
         }
         return send(res, 200, { space, repos: spaceRepos(opts.vault, space), migrated, read: await can(space, "read"), write: await can(space, "write") });
+      }
+      if (path === "/view-token") {
+        const space = String(body.space || "");
+        if (!safeName(space)) return send(res, 400, { error: "bad space" });
+        if (!(await can(space, "read"))) return deny(space, "read");
+        const t = issueViewToken(opts.vault, space, user, body.ttlSec);
+        log(`view token for ${space} issued to ${user} (until ${t.expires})`);
+        return send(res, 200, { space, ...t, path: `/graph?space=${encodeURIComponent(space)}&vt=${t.token}` });
       }
       if (path === "/save") {
         const list = Array.isArray(body) ? body : Array.isArray(body.notes) ? body.notes : null;
@@ -177,6 +216,8 @@ export async function createMemoryServer(opts) {
       if (!res.headersSent) send(res, status, { error: status === 500 ? "internal error" : e.message });
     }
   });
+  if (watchOn) server.on("listening", () => store.startWatch(opts.watchDebounceMs ?? 1000));
+  server.on("close", () => store.stopWatch());
   return { server, store, locks, github: gh };
 }
 
