@@ -1684,7 +1684,10 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     for (let round = 0; round < maxRounds; round++) {
       const holder: { outcome?: any } = {};
       const before = state.sessionId;
+      const MA = await import("../../core/modelAccess.js");
+      const onKey = !!MA.activeKeyLabel();
       const run = await runLead(lead, parts, prompt, state.sessionId, holder);
+      if (onKey) await MA.noteKeySpend(run.costUsd).catch(() => {});
       if (run.sessionId) state.sessionId = run.sessionId;
       // a new session (the first one, or a fresh one for a new phase) is listed for the dashboard and "resume"
       if (run.sessionId && run.sessionId !== before) state.sessions = [...(state.sessions ?? []), { phase: state.phase === "build" ? "build" : "plan", sessionId: run.sessionId, at: new Date().toISOString() }];
@@ -1705,6 +1708,8 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       // 2.4 (G4): a usage limit is waited out – the same session resumes by itself at the reset time
       if (!o && USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`)) {
         const retryAt = usageResetAt(`${run.text ?? ""} ${run.error ?? ""}`);
+        // 3.9 (C2): with workflow.v39.limitFallback "api-key" the same session goes on with a labelled key until the reset
+        if ((await MA.switchToKey(retryAt)).ok) { round--; continue; }
         return { status: "later", reason: `Claude usage limit reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC (same session, nothing is lost)`, retryAt };
       }
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };

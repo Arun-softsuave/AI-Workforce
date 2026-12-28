@@ -54,7 +54,7 @@ function item(ref: string, data: Record<string, any> = {}, state?: string) {
 
 test("3.9 switches: every item is on by default and AIW_V39_OFF turns one off; numbers have defaults", () => {
   for (const k of V39_KEYS) assert.equal(v39On(k), true, k);
-  assert.equal(V39_KEYS.length, 9, "one key per item T1–T9");
+  assert.equal(V39_KEYS.length, 14, "one key per item T1–T9 and C1–C5");
   process.env.AIW_V39_OFF = "live,keep";
   try { assert.equal(v39On("live"), false); assert.equal(v39On("keep"), false); assert.equal(v39On("brief"), true); }
   finally { delete process.env.AIW_V39_OFF; }
@@ -326,4 +326,140 @@ test("3.9 skill: the understanding instructions live in a lead-kit skill with ex
   assert.match(s, /^---\nname: aiw-understand/);
   assert.match(s, /## Examples/);
   assert.match(s, /forTicket/);
+});
+
+// ------------------------------------------------------------------ Phase C: model access without stopping
+
+import * as MA from "../core/modelAccess.js";
+import { agentEnv } from "../agents/runner.js";
+import { loadSettings } from "../core/config.js";
+import { main as cliMain } from "../cli/main.js";
+
+/** A fake vault and notifier – tests never touch the OS vault or Teams; keys are fake. */
+function fakeDeps() {
+  const store = new Map<string, string>();
+  const sent: { title: string; body: string }[] = [];
+  MA.setModelAccessDeps({ vault: { get: (n) => store.get(n), set: (n, v) => { store.set(n, v); }, del: (n) => { store.delete(n); } }, notify: (title, body) => { sent.push({ title, body }); } });
+  try { fs.rmSync(path.join(process.env.AIW_HOME!, "model-access.json"), { force: true }); } catch { /* fresh */ }
+  return { store, sent };
+}
+function withProvider(provider: "claude" | "claude-login", v39: Record<string, unknown> = {}) {
+  const s = loadSettings();
+  saveSettings({ ...s, models: { ...s.models, provider }, workflow: { ...s.workflow, v39: { ...v39 } } as any });
+}
+const FAKE = "sk-ant-fake-key-for-tests-0001";
+
+test("C1: labelled keys go to the vault (labels only in the state file), are listed without values and removed; the legacy key shows as default", async () => {
+  const { store } = fakeDeps();
+  MA.addKey("team-a", FAKE);
+  assert.equal(store.get("anthropic.key.team-a"), FAKE);
+  assert.deepEqual(MA.listKeys(), ["team-a"]);
+  const stateText = fs.readFileSync(path.join(process.env.AIW_HOME!, "model-access.json"), "utf8");
+  assert.ok(!stateText.includes(FAKE), "the state file never holds a key value");
+  assert.throws(() => MA.addKey("default", FAKE));
+  assert.throws(() => MA.addKey("bad label!", FAKE));
+  store.set("anthropic.apiKey", "sk-ant-fake-legacy");
+  assert.deepEqual(MA.listKeys(), ["team-a", "default"]);
+  assert.equal(MA.removeKey("team-a"), true);
+  assert.equal(store.has("anthropic.key.team-a"), false);
+  assert.deepEqual(MA.listKeys(), ["default"]);
+  // the CLI lists labels only
+  const logs: string[] = []; const orig = console.log; console.log = (...x: any[]) => { logs.push(x.join(" ")); };
+  try { assert.equal(await cliMain(["model", "keys", "--json"]), 0); assert.equal(await cliMain(["model", "remove-key", "nope"]), 0); }
+  finally { console.log = orig; }
+  assert.match(logs.join("\n"), /"default"/);
+  assert.ok(!logs.join("\n").includes("sk-ant"), "values are never printed");
+  MA.setModelAccessDeps({});
+});
+
+test("C2: at the login's usage limit a key takes over (recorded, notified), and after the reset it switches back; pause when no key or limitFallback=pause", async () => {
+  const { sent } = fakeDeps();
+  withProvider("claude-login");
+  const now = new Date("2026-12-28T10:00:00Z");
+  const reset = "2026-12-28T13:00:00.000Z";
+  assert.equal(MA.limitFallback(), "pause", "no key -> pause by default");
+  assert.equal((await MA.switchToKey(reset, now)).ok, false);
+  MA.addKey("backup", FAKE);
+  assert.equal(MA.limitFallback(), "api-key", "a key exists -> api-key by default");
+  withProvider("claude-login", { limitFallback: "pause" });
+  assert.equal((await MA.switchToKey(reset, now)).ok, false);
+  withProvider("claude-login");
+  const r = await MA.switchToKey(reset, now);
+  assert.deepEqual(r, { ok: true, label: "backup" });
+  assert.equal((await MA.switchToKey(reset, now)).ok, false, "never switches twice (bounded retry)");
+  assert.equal(MA.activeKeyLabel(new Date("2026-12-28T12:59:00Z")), "backup");
+  assert.match(sent.at(-1)!.body, /backup/);
+  assert.ok(sent.at(-1)!.body.length < 140, "short Teams message");
+  assert.equal(MA.activeKeyLabel(new Date("2026-12-28T13:00:01Z")), undefined, "back on the login after the reset");
+  const sw = MA.recentSwitches();
+  assert.deepEqual(sw.map((x) => x.to), ["api-key:backup", "claude-login"]);
+  // the autoSwitch switch off -> pause
+  withProvider("claude-login", { autoSwitch: false });
+  assert.equal(MA.limitFallback(), "pause");
+  withProvider("claude");
+  MA.setModelAccessDeps({});
+});
+
+test("C3: the Teams 'model' command and `aiw model` show the provider, the reset time when limited and today's key spend", async () => {
+  fakeDeps();
+  withProvider("claude-login");
+  MA.addKey("backup", FAKE);
+  const reset = new Date(Date.now() + 3600_000).toISOString();
+  await MA.switchToKey(reset);
+  await MA.noteKeySpend(1.25);
+  const t = await executeCommand({ cmd: "model" } as any, "tester");
+  assert.match(t, /api-key:backup/);
+  assert.match(t, new RegExp(reset.slice(11, 16)));
+  assert.match(t, /\$1\.25 of \$20/);
+  assert.ok(!t.includes(FAKE));
+  const v = MA.modelView();
+  assert.equal(v.current, "api-key:backup"); assert.equal(v.resetAt, reset); assert.equal(v.spendTodayUsd, 1.25);
+  const skill = fs.readFileSync(path.join(serviceRoot(), "..", "skills", "aiw-model", "SKILL.md"), "utf8");
+  assert.match(skill, /^---\nname: aiw-model/);
+  assert.ok(fs.existsSync(path.join(serviceRoot(), "..", "commands", "aiw-model.md")));
+  withProvider("claude-login", { modelView: false });
+  assert.match(await executeCommand({ cmd: "model" } as any, "tester"), /Unknown command/);
+  withProvider("claude");
+  MA.setModelAccessDeps({});
+});
+
+test("C4: claude-login removes ANTHROPIC_API_KEY; when switched the key is in the session env copy only, never process.env", async () => {
+  fakeDeps();
+  const before = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "sk-ant-fake-global";
+  try {
+    withProvider("claude-login");
+    assert.equal(agentEnv("claude-login").ANTHROPIC_API_KEY, undefined);
+    MA.addKey("backup", FAKE);
+    await MA.switchToKey(new Date(Date.now() + 3600_000).toISOString());
+    const env = agentEnv("claude-login");
+    assert.equal(env.ANTHROPIC_API_KEY, FAKE);
+    assert.equal(process.env.ANTHROPIC_API_KEY, "sk-ant-fake-global", "process.env is never changed");
+    withProvider("claude-login", { keyEnv: false });
+    assert.equal(agentEnv("claude-login").ANTHROPIC_API_KEY, undefined);
+  } finally {
+    if (before === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = before;
+    withProvider("claude");
+    MA.setModelAccessDeps({});
+  }
+});
+
+test("C5: key spend alerts once at 80% and at 100% switches back to pausing; no new switch the same day", async () => {
+  const { sent } = fakeDeps();
+  withProvider("claude-login", { keyDailyCapUsd: 10 });
+  MA.addKey("backup", FAKE);
+  const now = new Date("2026-12-28T10:00:00Z");
+  await MA.switchToKey("2026-12-28T15:00:00.000Z", now);
+  await MA.noteKeySpend(8.5, now);
+  assert.match(sent.at(-1)!.title, /80%/);
+  await MA.noteKeySpend(0.2, now);
+  assert.equal(sent.filter((x) => /80%/.test(x.title)).length, 1, "the 80% alert is sent once");
+  await MA.noteKeySpend(1.5, now);
+  assert.match(sent.at(-1)!.title, /cap reached/);
+  assert.equal(MA.activeKeyLabel(now), undefined, "back to the login (which pauses until its reset)");
+  assert.equal(MA.capReached(now), true);
+  assert.deepEqual(await MA.switchToKey("2026-12-28T15:00:00.000Z", now), { ok: false, why: "daily key cap reached" });
+  assert.equal(MA.capReached(new Date("2026-12-29T00:01:00Z")), false, "a new day starts fresh");
+  withProvider("claude");
+  MA.setModelAccessDeps({});
 });

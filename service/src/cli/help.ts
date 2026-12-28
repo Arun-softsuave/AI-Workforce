@@ -10,6 +10,7 @@ Setup
   aiw doctor <project> [--smoke] [--verbose]   Can this project's tests run here? (versions, packages, .env names, database)
   aiw service install|start|stop|restart|status|uninstall   (stop/restart let running steps finish first; --now skips that)
   aiw model --provider claude|claude-login|mock [--key-stdin] [--small ID --medium ID --large ID]
+  aiw model add-key <label> --key-stdin | aiw model keys | aiw model remove-key <label>   (fallback keys for the login's usage limit)
                                     claude = API key · claude-login = your Claude Code login · mock = offline dry run
   aiw profile --name N --roles r1,r2 [--tz Area/City] [--hours 09:00-18:00]
   aiw roles                         List roles and recommended connectors

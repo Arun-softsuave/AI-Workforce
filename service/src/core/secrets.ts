@@ -12,7 +12,8 @@ const useMemory = () => process.env.AIW_SECRETS === "memory";
 export type SecretName =
   | "anthropic.apiKey" | "jira.token" | "github.token" | "slack.botToken" | "slack.appToken"
   | "teams.webhookUrl" | "notion.token" | "figma.token" | "api.sessionToken"
-  | `qa.${string}`;                        // the QA demo account per product (qa.<project>.email / .password)
+  | `qa.${string}`                         // the QA demo account per product (qa.<project>.email / .password)
+  | `anthropic.key.${string}`;             // 3.9 (C1): labelled Anthropic API keys
 
 /**
  * The Windows credential vault holds at most 2560 bytes (1280 UTF-16 characters) per entry; cloud session tokens and

@@ -56,12 +56,13 @@ export const TEAMS_HELP = [
   "• aiw rules – the project rules I learned from you · aiw rule confirm <id> · aiw rule reject <id>",
   "• aiw waiting – what is waiting on you, and for how long",
   "• aiw inputs KAN-42 – the links, files and notes you gave for a ticket, and whether each was read",
+  "• aiw model – which model access is in use, the reset time if limited, and today's API key spend",
   "",
   "Or just ask a question, e.g. \"which KAN tickets are in progress?\" or \"where is buyer input validated?\"",
   "(in your own Notes chat, start questions with \"aiw\"). I can read your code, the project Brain, tasks and Jira – I can't change anything.",
 ].join("\n");
 
-export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new", "rule", "rules", "waiting", "inputs"]);
+export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new", "rule", "rules", "waiting", "inputs", "model"]);
 
 /**
  * What a chat message means:
@@ -172,6 +173,12 @@ export async function executeCommand(c: ParsedCommand, who: string): Promise<str
       const rows = UI.inputsView(t.id);
       if (!rows.length) return `${t.source_ref ?? c.ref}: you gave no links, files or notes for it.`;
       return `${t.source_ref ?? c.ref} – your inputs:\n${rows.map((r) => `• ${r.label}${r.kind === "text_note" ? "" : ` – ${r.state === "read" ? "✓ read" : r.state === "skipped" ? `✗ skipped${r.why ? ` (${r.why})` : ""}` : "… not read yet"}`}${r.check && !r.check.ok ? ` ⚠️ ${r.check.detail}` : ""}`).join("\n")}`;
+    }
+    // 3.9 (C3): which model access is in use now (login or a labelled key), the reset time and today's key spend
+    case "model": {
+      const { v39On } = await import("../core/config.js");
+      if (!v39On("modelView")) return `Unknown command "${c.cmd}". Type "aiw help".`;
+      return (await import("../core/modelAccess.js")).modelViewText();
     }
     default: return `Unknown command "${c.cmd}". Type "aiw help".`;
   }

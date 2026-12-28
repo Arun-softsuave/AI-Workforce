@@ -425,6 +425,11 @@ async function onStepError(job: Job, item: Item, owned: boolean, step: string, e
   // 3.2 (Step 5): a Claude usage limit waits for its reset – the same step resumes then (autoResume, retry_at); never
   // counted as a crash, never retried at once
   if (e instanceof UsageLimit) {
+    // 3.9 (C2): a labelled API key takes over until the reset – the step runs again at once instead of pausing
+    try {
+      const { switchToKey } = await import("../core/modelAccess.js");
+      if ((await switchToKey(e.resetAt)).ok) return patchJob(job.id, { state: "queued", error: truncate(`${step}: login limit – continuing on an API key`, 2000), data: { ...job.data, retryAt: null } });
+    } catch { /* fall back to waiting for the reset */ }
     if (owned) {
       const t = await pause(item, `${e.message}. It continues by itself at the reset, or say \`resume ${ref}\`.`, { waitsFor: "retry_at", until: e.resetAt });
       return toWaiting(job, `${step}: usage limit until ${e.resetAt.slice(11, 16)} UTC`, { retryAt: t.data.retryAt ?? e.resetAt });

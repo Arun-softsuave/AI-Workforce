@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadSettings, type Tier } from "../core/config.js";
 import { getSecret } from "../core/secrets.js";
+import { sessionKey, activeKeyLabel, noteKeySpend } from "../core/modelAccess.js";
 import { logger } from "../core/log.js";
 import { wrapUntrusted, UNTRUSTED_NOTE, UNTRUSTED_RULE_TEXT } from "../policy/untrusted.js";
 import { effortFor, maxTurnsFor, type Effort } from "./catalog.js";
@@ -117,7 +118,9 @@ export class ClaudeSdkRunner implements Runner {
     const ctrl = new AbortController();
     // stopped only when the agent goes silent (or after the ceiling) – never while it is still working
     const watch = agentWatchdog(ctrl);
-    const env = agentEnv(loadSettings().models.provider);
+    const provider = loadSettings().models.provider;
+    const env = agentEnv(provider);
+    const onKey = provider === "claude-login" && !!activeKeyLabel();     // 3.9 (C5): this run's cost counts toward the key cap
     // long Bash output is cut by the CLI itself, so a noisy command can't flood the context (§9.1.2)
     if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = "20000";
     const opts = callOptions(req, model);
@@ -202,6 +205,7 @@ export class ClaudeSdkRunner implements Runner {
         add(run.result);
       }
       const result = run.result;
+      if (onKey) await noteKeySpend(used.costUsd).catch(() => {});
       // a thrown error with no usable result fails the call; a result that came before the throw is judged below
       if (run.error && !result) {
         if (watch.reason) run.error = watch.reason === "idle"
@@ -245,6 +249,10 @@ export function agentEnv(provider: string): Record<string, string | undefined> {
   if (provider === "claude-login") {
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
+    // 3.9 (C2/C4): while the login is at its usage limit and a labelled key took over, the key goes into THIS session's
+    // env copy only – process.env is never changed and the value is never logged
+    const key = sessionKey(provider);
+    if (key) env.ANTHROPIC_API_KEY = key;
     return env;
   }
   const apiKey = getSecret("anthropic.apiKey") ?? process.env.ANTHROPIC_API_KEY;

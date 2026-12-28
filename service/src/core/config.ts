@@ -89,7 +89,7 @@ export interface Settings {
     /** 3.8: "works like a human" items (all default on) plus numbers: briefTokens, remindAfterH, maxCheckerRounds. */
     v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
     /** 3.9: Teams understanding switches (all on by default), plus inputRoots (extra folders a local path may be in). */
-    v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[] };
+    v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[]; limitFallback?: "api-key" | "pause"; keyDailyCapUsd?: number };
     /**
      * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
@@ -296,8 +296,11 @@ export function v38Num(key: string, dflt: number, s?: { workflow?: { v38?: Recor
 }
 
 /** 3.9: is one "Claude understands every Teams message" item on (workflow.v39.<key>, default true; AIW_V39_OFF=key1,key2 turns some off)? */
-export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" | "live" | "keep" | "helpers" | "visible";
-export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible"];
+// Phase C (model access): modelKeys C1, autoSwitch C2, modelView C3, keyEnv C4, costGuard C5
+export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" | "live" | "keep" | "helpers" | "visible"
+  | "modelKeys" | "autoSwitch" | "modelView" | "keyEnv" | "costGuard";
+export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
+  "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard"];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
   if ((process.env.AIW_V39_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
   let w = s?.workflow;

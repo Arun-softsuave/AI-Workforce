@@ -46,6 +46,15 @@ export function parseArgs(argv: string[]): Args {
 
 const out = (o: unknown, json: boolean) => console.log(json ? JSON.stringify(o, null, 2) : typeof o === "string" ? o : JSON.stringify(o, null, 2));
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+/** 3.9 (C3): current model access, reset time if limited, today's key spend (labels only, never key values). */
+async function modelAccessView(): Promise<Record<string, unknown>> {
+  try {
+    const { v39On } = await import("../core/config.js");
+    if (!v39On("modelView")) return {};
+    const v = (await import("../core/modelAccess.js")).modelView();
+    return { current: v.current, ...(v.resetAt ? { resetAt: v.resetAt } : {}), keys: v.keys, onLimit: v.limitFallback, keySpendTodayUsd: v.spendTodayUsd, keyDailyCapUsd: v.capUsd };
+  } catch { return {}; }
+}
 const list = (v: unknown) => (typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
 
 function progress(step: string, status: "done" | "skipped" | "pending" | "failed", detail?: string): void {
@@ -261,6 +270,27 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "model": {
+      // 3.9 (C1): labelled API keys – the value is read hidden from stdin and kept only in the OS vault; labels are listed, never values
+      if (sub === "add-key" || sub === "keys" || sub === "remove-key") {
+        const MA = await import("../core/modelAccess.js");
+        const { v39On } = await import("../core/config.js");
+        if (!v39On("modelKeys")) { out("Labelled keys are switched off (workflow.v39.modelKeys).", json); return 1; }
+        if (sub === "keys") { out({ keys: MA.listKeys() }, json); return 0; }
+        const label = str(third);
+        if (!label) { out(`Usage: aiw model ${sub} <label>${sub === "add-key" ? " --key-stdin" : ""}`, json); return 1; }
+        if (sub === "remove-key") { out(MA.removeKey(label) ? `Removed key "${label}" from the OS vault.` : `No key "${label}".`, json); return 0; }
+        if (!MA.validLabel(label)) { out("Label must be letters, digits, . _ - (max 40) and not \"default\".", json); return 1; }
+        if (!a["key-stdin"]) { out(`Usage: aiw model add-key ${label} --key-stdin`, json); return 1; }
+        const key = await readStdin();
+        if (!key) { out("No key on stdin.", json); return 1; }
+        if (!a["skip-test"]) {
+          const test = await testAnthropicKey(key, loadSettings().models.small);
+          if (!test.ok) { out(`API key rejected: ${test.detail}`, json); return 1; }
+        }
+        MA.addKey(label, key);
+        out(`Saved key "${label}" in the OS credential vault. It is used only when the Claude login hits its usage limit (workflow.v39.limitFallback).`, json);
+        return 0;
+      }
       const provider = str(a.provider) as "claude" | "claude-login" | "mock" | undefined;
       if (provider && !["claude", "claude-login", "mock"].includes(provider)) { out("Provider must be claude, claude-login or mock.", json); return 1; }
       const s = updateSettings((x) => {
@@ -288,12 +318,12 @@ export async function main(argv: string[]): Promise<number> {
           }
         }
         progress("model", "done", "Claude Code login (your Claude subscription)");
-        out({ provider: "claude-login", small: s.models.small, medium: s.models.medium, large: s.models.large, auth: "Claude Code login" }, json);
+        out({ provider: "claude-login", small: s.models.small, medium: s.models.medium, large: s.models.large, auth: "Claude Code login", ...(await modelAccessView()) }, json);
         return 0;
       }
       const hasKey = s.models.provider === "mock" || !!process.env.ANTHROPIC_API_KEY || !!(await import("../core/secrets.js")).getSecret("anthropic.apiKey");
       progress("model", hasKey ? "done" : "pending", s.models.provider === "mock" ? "offline mock model (no AI calls)" : hasKey ? "Anthropic API key stored in OS vault" : "API key missing");
-      out({ provider: s.models.provider, small: s.models.small, medium: s.models.medium, large: s.models.large, apiKey: s.models.provider === "mock" ? "not needed" : hasKey ? "stored" : "missing" }, json);
+      out({ provider: s.models.provider, small: s.models.small, medium: s.models.medium, large: s.models.large, apiKey: s.models.provider === "mock" ? "not needed" : hasKey ? "stored" : "missing", ...(await modelAccessView()) }, json);
       return 0;
     }
     case "profile": {
