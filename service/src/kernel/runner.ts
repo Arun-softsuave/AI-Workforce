@@ -420,7 +420,7 @@ async function endFailed(job: Job, item: Item, owned: boolean, reason: string): 
 }
 
 /** A step threw: budget → pause; otherwise retry with back-off, then pause for a person (v1 rules). */
-async function onStepError(job: Job, item: Item, owned: boolean, step: string, e: any): Promise<Job> {
+export async function onStepError(job: Job, item: Item, owned: boolean, step: string, e: any): Promise<Job> {
   const ref = item.source_ref ?? item.id;
   // 3.2 (Step 5): a Claude usage limit waits for its reset – the same step resumes then (autoResume, retry_at); never
   // counted as a crash, never retried at once

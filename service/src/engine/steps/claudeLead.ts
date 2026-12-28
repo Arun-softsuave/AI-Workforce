@@ -271,7 +271,7 @@ export function ciWorktrees(parts: Task[], repo?: string): string[] {
 export const LEAD_BASH_MAX_OUTPUT = "8000";
 /** A Claude usage / rate limit – continuing would only fail again (3.2: kept in engine/machine.ts for every step). */
 export { USAGE_LIMIT, usageResetAt } from "../machine.js";
-import { USAGE_LIMIT, usageResetAt } from "../machine.js";
+import { USAGE_LIMIT, usageResetAt, usageLimitText } from "../machine.js";
 /** Where Claude Code writes background-task output (L15). */
 export const LEAD_TEMP_DIR = path.join(os.tmpdir(), "claude");
 
@@ -1117,6 +1117,12 @@ export function keepUsage(leadId: string, run: Pick<LeadRun, "usage">, phase: st
 /** work = the ticket's own build turns; chat = answer the user (read-only + Teams); fix = PR comments / CI failure on the built code. */
 export type LeadMode = "work" | "chat" | "fix";
 
+/** The work-turn runner of the claude_lead step (replaceable in tests – the step's own decisions run for real). */
+let leadRunner: (lead: Task, parts: Task[], prompt: string, resume: string | undefined, holder: any) => Promise<LeadRun> = (l, p, pr, r, h) => runLead(l, p, pr, r, h);
+export function setLeadRunnerForTests(f?: (lead: Task, parts: Task[], prompt: string, resume: string | undefined, holder: any) => Promise<Partial<LeadRun>>): void {
+  leadRunner = f ? async (...a) => ({ tokensIn: 0, tokensOut: 0, costUsd: 0, ...(await f(...a)) }) : (l, p, pr, r, h) => runLead(l, p, pr, r, h);
+}
+
 async function runLead(lead: Task, parts: Task[], prompt: string, resume: string | undefined, holder: any, mode: LeadMode = "work"): Promise<LeadRun> {
   const project = getProject(lead.project_id);
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
@@ -1258,6 +1264,10 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   const plugins = leadKitPlugins();
 
   const used = { tokensIn: 0, tokensOut: 0, freshIn: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+  // 3.9.1 (C5 in flight): on a key, the cost is counted as the session streams and the session stops at the daily cap
+  const MAk = await import("../../core/modelAccess.js");
+  const meter = settings.models.provider === "claude-login" && MAk.activeKeyLabel()
+    ? new MAk.KeySpendMeter((await import("../../bench/costView.js")).priceUsd, modelFor("large")) : undefined;
   const addResult = (r: any) => {
     const u = splitUsage(r.usage);
     used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; used.costUsd = Math.max(used.costUsd, r.total_cost_usd ?? 0);
@@ -1313,6 +1323,11 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       for await (const m of q as AsyncIterable<any>) {
         watch.alive();
         if (m?.session_id) sessionId = m.session_id;
+        if (meter && !meter.stopped && meter.see(m)) {
+          holder.keyCapStop = true;
+          logger.warn("lead: API key daily cap reached during the session – stopping it", { lead: lead.id, costUsd: meter.costUsd });
+          ctrl.abort();
+        }
         // 3.3 (F2): the running session is known at once, so the dashboard can show what it and its helpers read so far
         // (the totals were only saved when the run ended – the drawer showed 3.5M while ~43M had been read)
         if (sessionId && !liveSaved && mode !== "chat") { liveSaved = true; try { mergeData(lead.id, { leadLive: { sessionId, cwd: dirs[0], at: new Date().toISOString() } }); } catch { /* display only */ } }
@@ -1388,7 +1403,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       // a ci_checks still running (it outlives a stopped session) keeps the new watchdog paused until it ends
       for (let i = 0; i < ci.active; i++) watch.pause();
     };
-    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && run.sessionId && !USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && !holder.keyCapStop && run.sessionId &&!USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
       // streaming input: the nudges already went into the open session – only a silent stop is continued here
       if (stream && !ctrl.signal.aborted) break;
       if (ctrl.signal.aborted) {
@@ -1415,6 +1430,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       }
       run = await once(CONTINUE_LEAD, run.sessionId);
     }
+    if (meter) run = { ...run, costUsd: Math.max(run.costUsd, meter.costUsd) };
     return fromTranscripts(run);
   } finally {
     watch.stop();
@@ -1692,11 +1708,14 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     // 3.2 (bench): a bench run answers its own questions (recorded answers first, else the recommended option) – a few more rounds
     const maxRounds = lead.data.bench ? 6 : 3;
     for (let round = 0; round < maxRounds; round++) {
-      const holder: { outcome?: any } = {};
+      const holder: { outcome?: any; keyCapStop?: boolean } = {};
       const before = state.sessionId;
       const MA = await import("../../core/modelAccess.js");
-      const onKey = !!MA.activeKeyLabel();
-      const run = await runLead(lead, parts, prompt, state.sessionId, holder);
+      // 3.9.1 (C5): before each new turn on a key – the cap reached meanwhile sends it back to the login (pause)
+      const keyUntil = MA.activeKeyUntil();
+      if (keyUntil && MA.endKeyForCap()) return { status: "later", reason: `API key daily cap reached – I carry on by myself at ${keyUntil.slice(11, 16)} UTC when the Claude login resets (same session)`, retryAt: keyUntil };
+      const onKey = !!keyUntil;
+      const run = await leadRunner(lead, parts, prompt, state.sessionId, holder);
       if (onKey) await MA.noteKeySpend(run.costUsd).catch(() => {});
       if (run.sessionId) state.sessionId = run.sessionId;
       // a new session (the first one, or a fresh one for a new phase) is listed for the dashboard and "resume"
@@ -1715,11 +1734,19 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
       const keptUsage = getTask(lead.id)?.data.lead?.usage;
       ctx.save({ lead: { ...state, ...live, ...(keptUsage ? { usage: keptUsage } : {}), seen: nextSeen, phase: nextSeen.plan || state.phase === "build" ? "build" : "plan", turns: (state.turns ?? 0) + 1, lastAt: new Date().toISOString() } });
       const o = holder.outcome;
+      // 3.9.1 (C5 in flight): the session was stopped at the key's daily cap – wait for the login's reset (same session)
+      if (!o && holder.keyCapStop) {
+        if (keyUntil) MA.endKeyForCap();
+        const retryAt = keyUntil ?? usageResetAt("");
+        return { status: "later", reason: `API key daily cap reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC when the Claude login resets (same session, nothing is lost)`, retryAt };
+      }
       // 2.4 (G4): a usage limit is waited out – the same session resumes by itself at the reset time
       if (!o && USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`)) {
         const retryAt = usageResetAt(`${run.text ?? ""} ${run.error ?? ""}`);
-        // 3.9 (C2): with workflow.v39.limitFallback "api-key" the same session goes on with a labelled key until the reset
-        if ((await MA.switchToKey(retryAt)).ok) { round--; continue; }
+        // 3.9 (C2): with workflow.v39.limitFallback "api-key" the same session goes on with a labelled key until the reset.
+        // 3.9.1: only the CLI's own usage-limit wording switches to a (paid) key – "rate limit" text (a test, an API's
+        // 429) never does (the same strict check the kernel path uses)
+        if (usageLimitText(run.text, run.error) && (await MA.switchToKey(retryAt)).ok) { round--; continue; }
         return { status: "later", reason: `Claude usage limit reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC (same session, nothing is lost)`, retryAt };
       }
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };

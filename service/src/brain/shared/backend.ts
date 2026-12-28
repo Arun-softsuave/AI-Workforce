@@ -148,6 +148,21 @@ export class LocalBackend implements BrainBackend {
 export class GitBackend extends LocalBackend {
   override readonly kind = "git" as const;
   constructor(project: string, private url: string, dir: string = path.join(sharedDir(project), "repo")) { super(project, dir, true); }
+  private async head(): Promise<string | undefined> { try { return String((await this.g("rev-parse", "HEAD")).stdout).trim() || undefined; } catch { return undefined; } }
+  /**
+   * 3.9.1: take back a lock commit whose push was refused – never `reset --hard HEAD~1` (that dropped whatever HEAD was
+   * after the pull --rebase, and threw away local changes). Back to the recorded commit only while HEAD is still our
+   * lock commit; when the rebase rewrote it, only when it is the ONE local commit on top of the upstream. `--keep`
+   * refuses rather than discard uncommitted work.
+   */
+  private async undoLockCommit(pre: string | undefined, ours: string | undefined, msg: string): Promise<void> {
+    const now = await this.head();
+    if (pre && ours && now === ours) { await this.g("reset", "--quiet", "--keep", pre).catch(() => {}); return; }
+    try {
+      const local = String((await this.g("log", "--format=%H %s", "@{u}..HEAD")).stdout).trim().split(/\r?\n/).filter(Boolean);
+      if (local.length === 1 && local[0].slice(41) === msg) await this.g("reset", "--quiet", "--keep", "@{u}");
+    } catch { /* no upstream: leave it – the next pull/push settles it */ }
+  }
   private g(...args: string[]) { return exec("git", ["-c", "user.name=aiw-brain", "-c", "user.email=aiw-brain@localhost", "-c", "commit.gpgsign=false", "-C", this.dir, ...args], { windowsHide: true, timeout: 60_000 }); }
   private async ensureClone(): Promise<void> {
     if (fs.existsSync(path.join(this.dir, ".git"))) return;
@@ -177,8 +192,11 @@ export class GitBackend extends LocalBackend {
       const expires = new Date(Date.now() + ttlSec * 1000).toISOString();
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, JSON.stringify({ holder, expires }));
-      await this.g("add", "-A", "--", ".locks"); await this.g("commit", "-q", "-m", `lock ${source} by ${holder}`);
-      try { await this.after(); } catch { await this.g("reset", "--hard", "HEAD~1").catch(() => {}); return { ok: false, holder: "unknown (push refused)" }; }
+      const pre = await this.head();
+      const msg = `lock ${source} by ${holder}`;
+      await this.g("add", "-A", "--", ".locks"); await this.g("commit", "-q", "-m", msg);
+      const ours = await this.head();
+      try { await this.after(); } catch { await this.undoLockCommit(pre, ours, msg); return { ok: false, holder: "unknown (push refused)" }; }
       return { ok: true, holder, expires };
     },
     release: async (source: string, holder: string): Promise<LockResult> => {

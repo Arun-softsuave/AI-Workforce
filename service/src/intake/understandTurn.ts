@@ -21,14 +21,15 @@ export const newTurn = (): TurnInputs => ({ stored: [], pending: [] });
 const DONE = ["DONE", "CANCELLED", "CLOSED", "MERGED"];
 
 /** Returns a reply to send instead of acting (an unclear decision), or undefined (the usual path goes on). */
-export async function understandFirst(text: string, who: string, ctx: TurnMeta, turn: TurnInputs): Promise<string | undefined> {
+export async function understandFirst(text: string, who: string, ctx: TurnMeta, turn: TurnInputs, o: { inputsOnly?: boolean } = {}): Promise<string | undefined> {
   if (!v39On("understand")) return undefined;
   const U = await import("./understand.js");
   if (!U.needsUnderstanding(text)) return undefined;
   const focus = String(ctx.quotedItem ?? getFocus() ?? "") || undefined;
   const u = await U.understandMessage(text, await U.understandCtx(ctx.quotedContext, focus));
   turn.understood = u;
-  if (u.via === "claude") {
+  // inputsOnly (3.9.1): read before a waiting follow-up – the follow-up decides, this only keeps the inputs
+  if (u.via === "claude" && !o.inputsOnly) {
     const { pendingItems } = await import("../conductor/tools.js");
     const waiting = pendingItems().approvals.map((a) => a.task.source_ref ?? a.task.id);
     const chk = U.riskyActionCheck(u, text, waiting);

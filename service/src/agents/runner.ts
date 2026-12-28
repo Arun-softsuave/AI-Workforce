@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadSettings, type Tier } from "../core/config.js";
 import { getSecret } from "../core/secrets.js";
-import { sessionKey, activeKeyLabel, noteKeySpend } from "../core/modelAccess.js";
+import { sessionKey, activeKeyLabel, noteKeySpend, activeKeyUntil, KeySpendMeter } from "../core/modelAccess.js";
 import { logger } from "../core/log.js";
 import { wrapUntrusted, UNTRUSTED_NOTE, UNTRUSTED_RULE_TEXT } from "../policy/untrusted.js";
 import { effortFor, maxTurnsFor, type Effort } from "./catalog.js";
@@ -136,6 +136,9 @@ export class ClaudeSdkRunner implements Runner {
     const provider = loadSettings().models.provider;
     const env = agentEnv(provider);
     const onKey = provider === "claude-login" && !!activeKeyLabel();     // 3.9 (C5): this run's cost counts toward the key cap
+    // 3.9.1 (C5 in flight): counted while the run streams; the run stops at the cap instead of overshooting it
+    const keyUntil = onKey ? activeKeyUntil() : undefined;
+    const meter = onKey ? new KeySpendMeter((await import("../bench/costView.js")).priceUsd, model) : undefined;
     // long Bash output is cut by the CLI itself, so a noisy command can't flood the context (§9.1.2)
     if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = "20000";
     const opts = callOptions(req, model);
@@ -206,6 +209,7 @@ export class ClaudeSdkRunner implements Runner {
             watch.alive();
             if (m?.session_id) sessionId = m.session_id;
             if (m.type === "result") result = m;
+            if (meter && !meter.stopped && meter.see(m)) { logger.warn("agent: API key daily cap reached during the run – stopping it", { agent: req.agent }); ctrl.abort(); }
           }
           return { result, sessionId };
         } catch (e: any) { return { result, sessionId, error: String(e?.message ?? e) }; }
@@ -225,7 +229,14 @@ export class ClaudeSdkRunner implements Runner {
         add(run.result);
       }
       const result = run.result;
+      if (meter) used.costUsd = Math.max(used.costUsd, meter.costUsd);
       if (onKey) await noteKeySpend(used.costUsd).catch(() => {});
+      // stopped at the key's daily cap: reported in the CLI's usage-limit wording, so the step waits for the login's
+      // reset (UsageLimit, "in N minutes") instead of failing or retrying at once
+      if (meter?.stopped) {
+        const mins = Math.max(5, Math.ceil(((keyUntil ? Date.parse(keyUntil) : Date.now() + 3600_000) - Date.now()) / 60_000));
+        return { ...fail(model, `Claude usage limit reached and the API key daily cap is reached – back on the login in ${mins} minutes`), ...used, effort: opts.effort };
+      }
       // a thrown error with no usable result fails the call; a result that came before the throw is judged below
       if (run.error && !result) {
         if (watch.reason) run.error = watch.reason === "idle"

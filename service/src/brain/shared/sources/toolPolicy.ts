@@ -35,8 +35,9 @@ export function chatArgs(input: Record<string, unknown>): string[] {
 }
 
 /**
- * The guard for one session: refuses non-read tools, and any call that names a chat that was not chosen. Calls that
- * name no chat (list my chats, search) are allowed – their results only point at chats; reading one is guarded.
+ * The guard for one session: refuses non-read tools, any call that names a chat that was not chosen, and (3.9.1) any
+ * call that names NO chat – a search or list across all chats returns messages and titles of chats that were not
+ * chosen. Every call must be scoped to a chosen chat through a chat argument (chatId / chat / conversationId …).
  */
 export function readGuard(server: string, chosen: string[]): (tool: string, input: Record<string, unknown>) => string | undefined {
   const ok = new Set(chosen.map((c) => c.trim().toLowerCase()).filter(Boolean));
@@ -44,6 +45,7 @@ export function readGuard(server: string, chosen: string[]): (tool: string, inpu
     if (!tool.startsWith(`mcp__${server}__`)) return undefined;              // not this source's tool
     if (!isReadTool(tool)) return `Refused: ${tool} is not a read-only tool (the brain reader never sends or changes anything).`;
     const chats = chatArgs(input);
+    if (!chats.length) return `Refused: ${tool} must be limited to one of the chosen chats (${[...ok].join(", ") || "none"}) – pass it as chatId (or chat / conversationId). Searches and lists across all chats are not allowed.`;
     const bad = chats.filter((c) => !ok.has(c.trim().toLowerCase()));
     if (bad.length) {
       return `Refused: chat ${bad.join(", ")} is not one of the chosen chats for this project (${[...ok].join(", ") || "none"}).`;

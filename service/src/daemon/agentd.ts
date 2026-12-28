@@ -15,6 +15,7 @@ import { SlackSocket } from "../connectors/slack.js";
 import { pollTeamsCommands } from "../intake/teamsCommands.js";
 import { registerTimer, runTimed, setNextRun } from "../core/timers.js";
 import { startHealthLoop } from "../intake/health.js";
+import { brainReaderTick } from "./brainTick.js";
 
 /**
  * aiw-agentd – the always-on local worker. Starts at login, keeps working while Claude Code is closed,
@@ -95,10 +96,7 @@ async function main(): Promise<void> {
     if (now - lastGraph > 15 * 60_000) { lastGraph = now; void import("../brain/graph.js").then((G) => runTimed("Graph refresh", () => G.refreshGraphs())).catch(() => {}); }
     // 3.9 Shared Brain (M6): the team-talk reader – every workflow.v39.brainReadMin minutes (default 20); it skips while
     // work is paused for the usage limit and for projects with no sources (inside readAllProjects)
-    if (v39On("brainTimer") && now - lastBrain > v39Num("brainReadMin", 20) * 60_000) {
-      lastBrain = now;
-      void import("../brain/shared/reader.js").then((R) => runTimed("Brain reader", () => R.readAllProjects())).catch((e) => logger.warn("brain reader failed", { error: e?.message }));
-    }
+    lastBrain = brainReaderTick(now, lastBrain);
     if (now - lastBatch > 5 * 60_000) {
       lastBatch = now;
       void import("../agents/batch.js").then(async (B) => {

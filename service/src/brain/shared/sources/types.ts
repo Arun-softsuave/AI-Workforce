@@ -23,6 +23,8 @@ export interface McpGrant {
   guard: (tool: string, input: Record<string, unknown>) => string | undefined;
   /** What the reader should read, for the prompt. */
   instructions: string;
+  /** 3.9.1: a note is kept only when its source_ref names one of these (the chosen chats) – checked in code. */
+  refsWithin?: string[];
 }
 
 export interface SourceBatch { items: SourceItem[]; cursor: string; mcp?: McpGrant }

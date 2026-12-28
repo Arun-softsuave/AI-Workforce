@@ -280,9 +280,9 @@ test("M5 reader: lock first (held → skip), only brain_search + read tools, JSO
   setBackendFactory((pid) => bes.get(pid)!);
   const reqs: AgentRequest[] = [];
   setRunner({ run: async (req) => { reqs.push(req); return { ok: true, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model: "m", data: { notes: [
-    { claim: "Checkout uses Stripe elements", subject: "checkout payments", kind: "decision", said_by: "Ann", said_at: "2026-03-01T10:00:00Z", source_ref: "msg-1" },
-    { claim: "QX-12 must ship before the audit", subject: "audit deadline", kind: "date", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "msg-2" },
-    { claim: "the token: abcdefghijkl1234", subject: "creds", kind: "fact", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "msg-3" },
+    { claim: "Checkout uses Stripe elements", subject: "checkout payments", kind: "decision", said_by: "Ann", said_at: "2026-03-01T10:00:00Z", source_ref: "19:chosen/msg-1" },
+    { claim: "QX-12 must ship before the audit", subject: "audit deadline", kind: "date", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "19:chosen/msg-2" },
+    { claim: "the token: abcdefghijkl1234", subject: "creds", kind: "fact", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "19:chosen/msg-3" },
     { claim: "", subject: "x", kind: "decision", said_by: "", said_at: "", source_ref: "" },
   ] } }; } });
   try {
@@ -318,7 +318,7 @@ test("M5 reader: lock first (held → skip), only brain_search + read tools, JSO
 test("M6 timer: registered in the service loop at workflow.v39.brainReadMin (default 20); skipped while paused / switched off", async () => {
   const d = fs.readFileSync(path.join(SRC, "daemon", "agentd.ts"), "utf8");
   assert.match(d, /registerTimer\("Brain reader", v39Num\("brainReadMin", 20/);
-  assert.match(d, /readAllProjects\(\)/);
+  assert.match(d, /brainReaderTick\(now, lastBrain\)/);   // the tick itself is driven for real in the 3.9.1 (6) test
   let ran = 0;
   setRunner({ run: async () => { ran++; return { ok: true, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model: "m", data: { notes: [] } }; } });
   try {
@@ -546,4 +546,82 @@ test("end to end: real memory server – save, search, cache sync, outbox replay
     await stopServer(srv);
     upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
   }
+});
+
+// ------------------------------------------------------------------ 3.9.1 audit fixes
+
+test("3.9.1 (1): the retrospective never writes .claude/aiw into the project's own clone (the PR branch worktree does)", async () => {
+  const t = createTask({ projectId: "pb1", source: "jira", sourceId: "PB-91", sourceRef: "PB-91", title: "retro clone", kind: "assigned", data: {} });
+  GL.setGitShare("pb1", true);
+  const { addFact } = await import("../brain/handbook.js");
+  addFact(repoA, "architecture", "Payments go through the billing service", "PB-91", "verified");
+  const layer = path.join(repoA, ".claude", "aiw");
+  fs.rmSync(layer, { recursive: true, force: true });
+  setBackendFactory(() => freshLocal("pb1", "retro-391"));
+  try {
+    await applyRetro({ id: t.id, project_id: "pb1", source_ref: "PB-91" }, { lessons: [{ repo: "pb1", text: "Billing owns payments", evidence: "PB-91" }], rules: [], projectAnswers: [], skillFeedback: [], teamFacts: [] }, ["pb1"]);
+    assert.equal(fs.existsSync(layer), false, "nothing written into the team clone's working tree");
+  } finally { setBackendFactory(); }
+});
+
+test("3.9.1 (4): the Teams reader can't search or list across chats, and a note from a chat that was not chosen is dropped in code", async () => {
+  const guard = readGuard(TEAMS_SERVER, ["19:chosen"]);
+  assert.match(guard(`mcp__${TEAMS_SERVER}__search_messages`, { query: "refund" })!, /must be limited to one of the chosen chats/);
+  assert.match(guard(`mcp__${TEAMS_SERVER}__list_chats`, {})!, /must be limited/);
+  assert.equal(guard(`mcp__${TEAMS_SERVER}__search_messages`, { query: "refund", chatId: "19:chosen" }), undefined);
+  assert.match(guard(`mcp__${TEAMS_SERVER}__search_messages`, { query: "refund", chatId: "19:other" })!, /not one of the chosen/);
+  const p = getProject("pb1")!;
+  upsertProject({ ...p, brain: { ...p.brain!, teamsChats: ["19:chosen"], teamsMcpUrl: "https://mcp.example.test/mcp" } });
+  setTeamsDiscovery(async () => ["search_messages", "get_messages"]);
+  const be = freshLocal("pb1", "reader-391");
+  setBackendFactory(() => be);
+  setRunner({ run: async () => ({ ok: true, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model: "m", data: { notes: [
+    { claim: "Invoices are emailed nightly", subject: "invoices", kind: "decision", said_by: "Ann", said_at: "2026-03-01T10:00:00Z", source_ref: "19:chosen/m1" },
+    { claim: "Salary review moved to May", subject: "salary", kind: "date", said_by: "Bob", said_at: "2026-03-01T10:00:00Z", source_ref: "19:private-hr/m9" },
+    { claim: "Office closes early Friday", subject: "office", kind: "fact", said_by: "Bob", said_at: "2026-03-01T10:00:00Z", source_ref: "" },
+  ] } }) });
+  try {
+    const b = await teamsSource.listNew("pb1", undefined);
+    assert.deepEqual(b.mcp!.refsWithin, ["19:chosen"]);
+    const runs = await runReader("pb1", { holder: "me" });
+    assert.equal(runs.find((r) => r.source === "teams")!.status, "ok");
+    assert.equal((await be.search({ q: "invoices" })).length, 1);
+    assert.equal((await be.search({ q: "salary" })).length, 0, "another chat's note is dropped");
+    assert.equal((await be.search({ q: "office" })).length, 0, "a note with no chat is dropped");
+  } finally { setTeamsDiscovery(); setRunner(undefined); setBackendFactory(); upsertProject(p); }
+});
+
+test("3.9.1 (6): the service timer tick calls the reader when due, not before, and not when switched off", async () => {
+  const { brainReaderTick } = await import("../daemon/brainTick.js");
+  let calls = 0;
+  const read = async () => { calls++; return []; };
+  const t0 = 10 * 3600_000;
+  assert.equal(brainReaderTick(t0, 0, read), t0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls, 1, "due → the reader ran");
+  assert.equal(brainReaderTick(t0 + 60_000, t0, read), t0, "1 minute later → not due");
+  assert.equal(brainReaderTick(t0 + 21 * 60_000, t0, read), t0 + 21 * 60_000);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls, 2);
+  process.env.AIW_V39_OFF = "brainTimer";
+  try { assert.equal(brainReaderTick(t0 + 99 * 60_000, t0, read), t0); } finally { delete process.env.AIW_V39_OFF; }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls, 2, "switched off → never called");
+});
+
+test("3.9.1 (7): a refused lock push takes back ONLY our lock commit (no reset --hard HEAD~1) and keeps local work", async () => {
+  const remote = path.join(TMP, "lock391.git"); fs.mkdirSync(remote); g(remote, "init", "-q", "--bare");
+  const dir = path.join(TMP, "git-lock391");
+  const A = new GitBackend("pb1", remote, dir);
+  assert.equal((await A.save([cand({ subject: "queue", claim: "Jobs use the outbox table" })])).results[0].action, "created");
+  const before = g(dir, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(remote, "hooks", "pre-receive"), "#!/bin/sh\nexit 1\n");
+  fs.chmodSync(path.join(remote, "hooks", "pre-receive"), 0o755);
+  fs.writeFileSync(path.join(dir, "scratch.txt"), "local work");
+  const r = await A.lock.acquire("teams", "host-a");
+  assert.equal(r.ok, false);
+  assert.equal(g(dir, "rev-parse", "HEAD"), before, "back to the recorded commit – the earlier note commit is kept");
+  assert.equal(fs.readFileSync(path.join(dir, "scratch.txt"), "utf8"), "local work", "uncommitted work is kept");
+  assert.equal(fs.existsSync(path.join(dir, ".locks", "teams.json")), false);
+  assert.doesNotMatch(fs.readFileSync(path.join(SRC, "brain", "shared", "backend.ts"), "utf8"), /"reset", "--hard", "HEAD~1"/);
 });

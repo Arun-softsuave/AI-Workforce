@@ -51,7 +51,8 @@ export const teamsSource: SourceAdapter = {
         allow: split ? split.allow : [`mcp__${TEAMS_SERVER}`],
         deny: split ? split.deny : [],
         guard: readGuard(TEAMS_SERVER, chats),
-        instructions: `Read the messages posted between ${sinceIso} and ${now} in ONLY these Teams chats: ${chats.map((c) => `"${c}"`).join(", ")}. Use only the ${TEAMS_SERVER} read/search tools. Never send, reply or react.`,
+        instructions: `Read the messages posted between ${sinceIso} and ${now} in ONLY these Teams chats: ${chats.map((c) => `"${c}"`).join(", ")}. Use only the ${TEAMS_SERVER} read/search tools, and pass the chat in every call (chatId) – calls across all chats are refused. Never send, reply or react. Each note's source_ref is "<chat>/<message id>" with the chat exactly as listed above (notes from any other chat are dropped).`,
+        refsWithin: chats,
       },
     };
   },

@@ -463,3 +463,124 @@ test("C5: key spend alerts once at 80% and at 100% switches back to pausing; no 
   withProvider("claude");
   MA.setModelAccessDeps({});
 });
+
+// ------------------------------------------------------------------ 3.9.1 audit fixes
+
+/** A lead item with one part whose worktree is a real git folder, resumed from a session – for the claude_lead step. */
+function leadWithPart(ref: string) {
+  const wt = fs.mkdtempSync(path.join(os.tmpdir(), "aiw391-wt-"));
+  execFileSync("git", ["init", "-q"], { cwd: wt, windowsHide: true });
+  const lead = item(ref, { lead: { sessionId: "sess-1", phase: "plan", seen: { clar: 0, feedback: 0 } } });
+  const part = createTask({ projectId: "p39", source: "jira", sourceId: `${ref}#p39`, sourceRef: `${ref}@p39`, title: "part", kind: "part", data: { leadId: lead.id } });
+  updateTask(part.id, { worktree: wt, state: "BUILDING" } as any);
+  return getTask(lead.id)!;
+}
+function stepCtx(t: ReturnType<typeof getTask>): any {
+  return { task: t, project: {}, settings: loadSettings(), runner: {}, params: {}, usage: { tokensIn: 0, tokensOut: 0, cost: 0, agents: [] },
+    agent: async () => ({ ok: false }), save: (patch: Record<string, any>) => { const { mergeData } = TASKS; mergeData(t!.id, patch); return getTask(t!.id)!; } };
+}
+import * as TASKS from "../engine/tasks.js";
+import { execFileSync } from "node:child_process";
+
+test("3.9.1 (2+6): in the claude_lead step the CLI's usage-limit text switches to the key and the same session goes on; 'rate limit' text never switches", async () => {
+  const { CLAUDE_STEPS, setLeadRunnerForTests } = await import("../engine/steps/claudeLead.js");
+  fakeDeps();
+  withProvider("claude-login");
+  MA.addKey("backup", FAKE);
+  const prompts: (string | undefined)[] = [];
+  try {
+    // a test / API "rate limit" message: waits as before, never moves to the paid key
+    setLeadRunnerForTests(async (_l, _p, _pr, resume) => { prompts.push(resume); return { sessionId: "sess-1", text: "API rate limit exceeded (429) in the payments test", error: "error_during_execution" }; });
+    const r1: any = await CLAUDE_STEPS.claude_lead(stepCtx(leadWithPart("ZT-391")));
+    assert.equal(r1.status, "later");
+    assert.equal(MA.activeKeyLabel(), undefined, "no switch on 'rate limit' text");
+    assert.equal(prompts.length, 1);
+    // the CLI's own limit wording: the key takes over and the SAME session runs again at once
+    prompts.length = 0;
+    let n = 0;
+    setLeadRunnerForTests(async (_l, _p, _pr, resume, holder) => {
+      prompts.push(resume); n++;
+      if (n === 1) return { sessionId: "sess-1", text: "You've hit your limit · resets 9pm (UTC)", error: "success" };
+      holder.outcome = { kind: "ask", questions: ["Which colour should the badge use?"] };
+      return { sessionId: "sess-1", text: "asked" };
+    });
+    const r2: any = await CLAUDE_STEPS.claude_lead(stepCtx(leadWithPart("ZT-392")));
+    assert.equal(r2.status, "need_info", JSON.stringify(r2));
+    assert.equal(n, 2, "ran again after the switch");
+    assert.deepEqual(prompts, ["sess-1", "sess-1"], "the same session continues");
+    assert.equal(MA.activeKeyLabel(), "backup");
+  } finally { setLeadRunnerForTests(); withProvider("claude"); MA.setModelAccessDeps({}); }
+});
+
+test("3.9.1 (3): key spend is counted while the run streams – the meter stops at the cap; the lead step stops at the cap mid-session and before a new turn", async () => {
+  fakeDeps();
+  withProvider("claude-login", { keyDailyCapUsd: 10 });
+  MA.addKey("backup", FAKE);
+  const now = new Date();
+  await MA.switchToKey(new Date(Date.now() + 2 * 3600_000).toISOString(), now);
+  await MA.noteKeySpend(2, now);
+  // fake usage stream: $1 per 1000 output tokens; a message's usage repeated per block counts once
+  const meter = new MA.KeySpendMeter((_m, u) => (u.output_tokens ?? 0) / 1000, "m", now);
+  const asst = (id: string, out: number) => ({ type: "assistant", message: { id, model: "m", usage: { output_tokens: out } } });
+  assert.equal(meter.see(asst("a1", 3000)), false);
+  assert.equal(meter.see(asst("a1", 3000)), false, "same message id → counted once");
+  assert.equal(meter.costUsd, 3);
+  assert.equal(meter.see({ type: "system" }), false);
+  assert.equal(meter.see(asst("a2", 5000)), true, "2 spent + 8 this run = the $10 cap → stop now");
+  const m2 = new MA.KeySpendMeter(() => 0, "m", now);
+  assert.equal(m2.see({ type: "result", total_cost_usd: 8.5 }), true, "the result's running total counts too");
+  const { CLAUDE_STEPS, setLeadRunnerForTests } = await import("../engine/steps/claudeLead.js");
+  try {
+    // the session was stopped at the cap (the meter inside the run): wait for the login's reset, back on the login
+    setLeadRunnerForTests(async (_l, _p, _pr, _r, holder) => { holder.keyCapStop = true; return { sessionId: "sess-1", costUsd: 8, error: "aborted" }; });
+    const r: any = await CLAUDE_STEPS.claude_lead(stepCtx(leadWithPart("ZT-393")));
+    assert.equal(r.status, "later"); assert.match(r.reason, /daily cap/);
+    assert.equal(MA.activeKeyLabel(), undefined, "back on the login");
+    // already at the cap with a key still active: no new turn starts at all
+    MA.setModelAccessDeps({ vault: { get: () => FAKE, set: () => {}, del: () => {} }, notify: () => {} });
+    const st = JSON.parse(fs.readFileSync(path.join(process.env.AIW_HOME!, "model-access.json"), "utf8"));
+    st.active = { label: "backup", since: now.toISOString(), until: new Date(Date.now() + 3600_000).toISOString(), reason: "login usage limit" };
+    fs.writeFileSync(path.join(process.env.AIW_HOME!, "model-access.json"), JSON.stringify(st));
+    let ran = 0;
+    setLeadRunnerForTests(async () => { ran++; return { sessionId: "sess-1" }; });
+    const r2: any = await CLAUDE_STEPS.claude_lead(stepCtx(leadWithPart("ZT-394")));
+    assert.equal(r2.status, "later"); assert.equal(ran, 0, "checked before the turn");
+    assert.equal(MA.activeKeyLabel(), undefined);
+  } finally { setLeadRunnerForTests(); withProvider("claude"); MA.setModelAccessDeps({}); }
+});
+
+test("3.9.1 (6): the kernel runner re-queues the step at once when a key takes over at the usage limit; waits for the reset without a key", async () => {
+  const { onStepError } = await import("../kernel/runner.js");
+  const { createJob } = await import("../kernel/mailbox.js");
+  const { getItem } = await import("../kernel/items.js");
+  const { UsageLimit } = await import("../engine/machine.js");
+  fakeDeps();
+  withProvider("claude-login");
+  try {
+    const t = item("ZT-395", {}, "BUILDING");
+    const job = createJob({ itemId: t.id, type: "build", recipe: "dev-claude", data: { retryAt: "x" } } as any);
+    const noKey = await onStepError(job, getItem(t.id)!, false, "build", new UsageLimit("You've hit your limit · resets 9pm"));
+    assert.ok(noKey.data.retryAt && noKey.data.retryAt !== "x", "no key → waits for the reset");
+    MA.addKey("backup", FAKE);
+    const j2 = createJob({ itemId: t.id, type: "build", recipe: "dev-claude", data: {} } as any);
+    const onKey = await onStepError(j2, getItem(t.id)!, true, "build", new UsageLimit("You've hit your limit · resets 9pm"));
+    assert.equal(onKey.state, "queued");
+    assert.equal(onKey.data.retryAt, null, "runs again at once on the key");
+    assert.equal(MA.activeKeyLabel(), "backup");
+  } finally { withProvider("claude"); MA.setModelAccessDeps({}); }
+});
+
+test("3.9.1 (5): 'start ZT-N <file>' while a follow-up waits is not swallowed – the inputs are kept and the follow-up still answers its own replies", async () => {
+  const { setAwaiting, getAwaiting, clearAwaiting } = await import("../conductor/state.js");
+  const t = item("ZT-396", {}, "AWAITING_START");
+  setAwaiting({ type: "confirm_cancel", ref: "ZT-9999", at: Date.now() });
+  const reply = await handleChatMessage(`start ZT-396 please use the compact layout for the list, spec in ${pdf}`, "me");
+  const ins = UI.inputsOf(t.id);
+  assert.ok(ins.some((i) => i.kind === "local_file" && i.path === pdf), `${reply}\n${JSON.stringify(ins)}`);
+  assert.doesNotMatch(reply, /was not cancelled/, "the start was not taken as the answer to 'cancel?'");
+  assert.equal(getAwaiting()?.type, "confirm_cancel", "the follow-up keeps waiting");
+  // a real answer to the follow-up still works
+  const yes = await handleChatMessage("yes", "me");
+  assert.match(yes, /can't find ZT-9999|Cancelled/);
+  clearAwaiting();
+});

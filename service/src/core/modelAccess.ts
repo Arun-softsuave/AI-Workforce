@@ -132,6 +132,52 @@ export async function noteKeySpend(usd: number, now = new Date(), s?: S): Promis
   if (msg) await notifier(msg[0], msg[1], `keycap:${d}:${st.alerted[d]}`);
 }
 
+/**
+ * 3.9.1 (C5 in flight): the cost of a run on a key, counted WHILE it streams – the cap was only checked when the run
+ * ended, so one long session could overshoot it by its whole cost. Feed every SDK message to see(); it returns true
+ * once today's recorded key spend plus this run's cost so far reaches the cap (the caller then stops the run).
+ *  - assistant messages: priced from their usage (once per message id – the SDK repeats a message's usage per block),
+ *  - result messages: their total_cost_usd (the authoritative running total) replaces the estimate when larger.
+ */
+export class KeySpendMeter {
+  private est = 0;
+  private total = 0;
+  private seenIds = new Set<string>();
+  stopped = false;
+  private readonly base: number;
+  constructor(private price: (model: string, usage: Record<string, number>) => number | undefined, private model: string, now = new Date(), private s?: S) {
+    this.base = spendToday(now);
+  }
+  /** This run's cost so far (USD). */
+  get costUsd(): number { return Math.max(this.est, this.total); }
+  see(m: any): boolean {
+    if (m?.type === "assistant" && m.message?.usage) {
+      const id = String(m.message.id ?? m.uuid ?? "");
+      if (!id || !this.seenIds.has(id)) {
+        if (id) this.seenIds.add(id);
+        this.est += this.price(String(m.message.model || this.model), m.message.usage) ?? 0;
+      }
+    }
+    if (m?.type === "result" && typeof m.total_cost_usd === "number") this.total = Math.max(this.total, m.total_cost_usd);
+    if (!this.stopped && v39On("costGuard", this.s) && this.base + this.costUsd >= keyDailyCap(this.s)) this.stopped = true;
+    return this.stopped;
+  }
+}
+
+/** When the key in use goes back to the login (its reset time), or undefined when no key is in use. */
+export function activeKeyUntil(now = new Date()): string | undefined { return activeKeyLabel(now) ? load().active?.until : undefined; }
+
+/** The cap is reached while a key is still in use (checked before a new run / turn): go back to the login now. */
+export function endKeyForCap(now = new Date(), s?: S): boolean {
+  if (!capReached(now, s)) return false;
+  const st = load();
+  if (!st.active) return false;
+  st.switches.push({ at: now.toISOString(), from: `api-key:${st.active.label}`, to: "claude-login", reason: "daily key cap reached" });
+  st.active = undefined;
+  save(st);
+  return true;
+}
+
 // ------------------------------------------------------------------ C2 auto-switch
 
 /** The label in use instead of the login now, or undefined. Past the reset time it switches back (recorded, notified). */

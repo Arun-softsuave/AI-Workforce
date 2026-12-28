@@ -34,6 +34,8 @@ export { pendingItems };
 
 const refOf = (t: Task) => t.source_ref ?? t.id;
 const KEY = /\b([A-Z][A-Z0-9]+-\d+(?:@[\w-]+)?)\b/;
+/** 3.9.1: a message that starts a ticket ("start KAN-5 …", "please work on KAN-5 …") – never a follow-up's answer. */
+const START_WORDS = /^\s*(?:please\s+)?(?:start|begin|pick up|work on)\b/i;
 const YES = /^(y|ya|yes|yeah|yep|yup|ok|okay|k|sure|approve|approved|go|go ahead|go for it|looks good|looks great|lgtm|ship it|proceed|do it|confirm|confirmed|correct|perfect|fine|raise it|raise the pr|create the pr|start|start it)[\s.!👍✅]*$/i;
 // "no need to ask", "no problem", "no rush" are not a "no" (the old rules read "no need to ask for approval" as a rejection)
 const NO = /^(no|nope|nah|reject|don'?t|do not|change|instead|not quite|wrong|not like that)\b(?!\s+(?:need|problem|worries|rush|hurry|pressure|issues?)\b)[\s,:.\-–]*([\s\S]*)$/i;
@@ -587,7 +589,20 @@ async function handleChatMessageInner(text: string, who: string, ctx: MessageCon
   // "more": the rest of the last reply that was shortened (R-MSG)
   { const { moreReply } = await import("../messenger/details.js"); const more = moreReply(text); if (more) return more; }
   const awaiting = getAwaiting();
+  // 3.9.1: a message that starts a ticket or carries links / files is read for its inputs BEFORE a waiting follow-up
+  // can take it ("start KAN-5 <link>" while a question waited lost its link and its start). A start is never the
+  // answer to a follow-up, so it skips it (the follow-up keeps waiting); links in a real answer are kept as well.
+  let startMsg = false;
   if (awaiting) {
+    const UIx = await import("../engine/userInputs.js");
+    const ex = UIx.extractInputs(text);
+    startMsg = ex.tickets.length > 0 && START_WORDS.test(text);
+    if (startMsg || ex.inputs.length) {
+      try { const r = await (await import("./understandTurn.js")).understandFirst(text, who, ctx, turn, { inputsOnly: !startMsg }); if (r) return r; }
+      catch (e: any) { logger.warn("understanding the message failed – the usual path reads it", { error: e.message }); }
+    }
+  }
+  if (awaiting && !startMsg) {
     const r = await handleAwaiting(awaiting, text, who);
     if (r) { audit(`user:${who}`, "teams.followup", undefined, { type: awaiting.type }); return r; }
   }
@@ -617,7 +632,7 @@ async function handleChatMessageInner(text: string, who: string, ctx: MessageCon
     if (done) return done;
   } catch { /* the normal path decides */ }
   // 3.9 (T1–T4): Claude reads the message; every link, file, folder and note is checked and kept on its ticket
-  try { const r = await (await import("./understandTurn.js")).understandFirst(text, who, ctx, turn); if (r) return r; }
+  if (!turn.understood) try { const r = await (await import("./understandTurn.js")).understandFirst(text, who, ctx, turn); if (r) return r; }
   catch (e: any) { logger.warn("understanding the message failed – the usual path reads it", { error: e.message }); }
   // 3.5.1 (L27/L29): design and document links given for a ticket are attached FIRST, whatever answers the message (the
   // Operator, the link reader, the Conductor) – the facts go with the message, and a reply may only claim those

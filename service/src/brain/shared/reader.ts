@@ -75,14 +75,23 @@ export function routeProject(defaultProject: string, text: string, projects = lo
   return defaultProject;
 }
 
+/** Does a note's source_ref name one of the allowed chats ("<chat>" or "<chat>/<message>", case ignored)? */
+export function refWithin(ref: string, allowed: string[]): boolean {
+  const r = ref.trim().toLowerCase();
+  if (!r) return false;
+  return allowed.map((a) => a.trim().toLowerCase()).filter(Boolean).some((a) => r === a || r.startsWith(`${a}/`) || r.startsWith(`${a}#`));
+}
+
 /** Validate the reader's JSON into candidates per project (secrets dropped, capped). */
-export function readerCandidates(projectId: string, sourceKind: string, data: any, projects = loadProjects()): { byProject: Map<string, Candidate[]>; dropped: number; secrets: number } {
+export function readerCandidates(projectId: string, sourceKind: string, data: any, projects = loadProjects(), refsWithin?: string[]): { byProject: Map<string, Candidate[]>; dropped: number; secrets: number } {
   const byProject = new Map<string, Candidate[]>();
   let dropped = 0, secrets = 0, n = 0;
   for (const x of Array.isArray(data?.notes) ? data.notes : []) {
     const claim = String(x?.claim ?? "").trim();
     const kind = String(x?.kind ?? "");
     if (!claim || claim.length > 1000 || !(KINDS as readonly string[]).includes(kind)) { dropped++; continue; }
+    // 3.9.1: a session-read source (Teams) – the note must come from a chosen chat, whatever the session saw
+    if (refsWithin && !refWithin(String(x?.source_ref ?? ""), refsWithin)) { dropped++; continue; }
     const c: Candidate = { project: projectId, kind, claim, subject: String(x?.subject ?? "").trim().slice(0, 200), source: sourceKind,
       source_ref: String(x?.source_ref ?? "").slice(0, 300), said_by: String(x?.said_by ?? "").slice(0, 100),
       ...(x?.said_at && !Number.isNaN(Date.parse(x.said_at)) ? { said_at: new Date(x.said_at).toISOString() } : {}) };
@@ -152,7 +161,7 @@ async function readOne(projectId: string, src: SourceAdapter): Promise<ReaderRun
   });
   try { const { recordUsage } = await import("../../engine/tasks.js"); recordUsage(`brain:${projectId}`, r as any, { agent: "brain-reader" }); } catch { /* usage is best effort */ }
   if (!r.ok) { setCursor(projectId, src.id, undefined, false, String(r.error ?? "reader failed")); return { source: src.id, status: "failed", detail: String(r.error ?? "reader failed").slice(0, 200) }; }
-  const { byProject, dropped, secrets } = readerCandidates(projectId, src.kind, r.data);
+  const { byProject, dropped, secrets } = readerCandidates(projectId, src.kind, r.data, undefined, batch.mcp?.refsWithin);
   let saved = 0, queued = 0;
   for (const [pid, cands] of byProject) {
     const s = await saveTeamNotes(pid, cands);

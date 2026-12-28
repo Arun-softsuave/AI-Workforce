@@ -117,7 +117,9 @@ async function shareRetro(task: { id: string; project_id: string }, data: any, r
       n = r.saved ? (r.result?.results ?? []).filter((x) => x.action === "created" || x.action === "replaced" || x.action === "open").length : r.queued ? facts.length : 0;
     } catch { /* never blocks the ticket */ }
   }
-  try { const GL = await import("../brain/shared/gitLayer.js"); for (const r of repos) GL.exportGitLayer(r); } catch { /* not shared */ }
+  // 3.9.1: code facts are NOT written here – a write without a folder landed in the team clone's working tree. The PR
+  // branch commit (gitLayerOnPrBranch) writes .claude/aiw/*.md inside the ticket's own worktree from the Handbook.
+  void repos;
   return n;
 }
 
