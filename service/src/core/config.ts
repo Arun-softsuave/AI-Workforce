@@ -221,6 +221,10 @@ export interface ProjectBrain {
   url?: string;
   /** The OS credential vault entry holding the API key (e.g. brain.<project>.key). */
   keyRef?: string;
+  /** Cloudflare Access service token Client ID (plain, not secret), sent as CF-Access-Client-Id. */
+  cfAccessClientId?: string;
+  /** The OS credential vault entry holding the Cloudflare Access service token secret (e.g. brain.<project>.cfAccessSecret). */
+  cfAccessSecretRef?: string;
   /** Teams chats (ids or exact titles) the reader may read – nothing else is read. */
   teamsChats?: string[];
   /** Slack channel ids the reader may read. */
@@ -415,6 +419,8 @@ function normaliseBrain(b: any): ProjectBrain {
     backend: b.backend === "server" || b.backend === "git" ? b.backend : "local",
     ...(b.url ? { url: String(b.url) } : {}),
     ...(b.keyRef ? { keyRef: String(b.keyRef) } : {}),
+    ...(b.cfAccessClientId ? { cfAccessClientId: String(b.cfAccessClientId) } : {}),
+    ...(b.cfAccessSecretRef ? { cfAccessSecretRef: String(b.cfAccessSecretRef) } : {}),
     teamsChats: list(b.teamsChats), slackChannels: list(b.slackChannels),
     ...(b.teamsMcpUrl ? { teamsMcpUrl: String(b.teamsMcpUrl) } : {}),
     ...(typeof b.gitShare === "boolean" ? { gitShare: b.gitShare } : {}),

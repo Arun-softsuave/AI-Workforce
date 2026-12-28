@@ -59,16 +59,19 @@ export class HttpError extends Error { constructor(public status: number, msg: s
 
 export class ServerBackend implements BrainBackend {
   readonly kind = "server" as const;
-  constructor(private project: string, private url: string, private key: () => string | undefined, private timeoutMs = 10_000) {}
+  constructor(private project: string, private url: string, private key: () => string | undefined, private timeoutMs = 10_000,
+    private access: () => { id?: string; secret?: string } = () => ({})) {}
   private async call(method: string, p: string, body?: unknown, okStatuses: number[] = []): Promise<any> {
     const key = this.key();
+    const cf = this.access();
+    const cfHeaders: Record<string, string> = cf.id && cf.secret ? { "CF-Access-Client-Id": cf.id, "CF-Access-Client-Secret": cf.secret } : {};
     if (!key && p !== "/health") throw new HttpError(401, "no memory server key in the OS vault – run: aiw brain shared setup <project>");
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
       const r = await fetch(this.url.replace(/\/+$/, "") + p, {
         method, signal: ctrl.signal,
-        headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+        headers: { "content-type": "application/json", ...cfHeaders, ...(key ? { authorization: `Bearer ${key}` } : {}) },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const j = await r.json().catch(() => ({}));
@@ -198,10 +201,13 @@ export function setBackendFactory(f?: (projectId: string) => BrainBackend): void
 
 export function backendFor(projectId: string, b: ProjectBrain = brainOf(projectId)): BrainBackend {
   if (override) return override(projectId);
-  if (b.backend === "server" && b.url) return new ServerBackend(projectId, b.url, () => (b.keyRef ? getSecret(b.keyRef as SecretName) : undefined));
+  if (b.backend === "server" && b.url) return new ServerBackend(projectId, b.url, () => (b.keyRef ? getSecret(b.keyRef as SecretName) : undefined), 10_000,
+    () => ({ id: b.cfAccessClientId, secret: b.cfAccessSecretRef ? getSecret(b.cfAccessSecretRef as SecretName) : undefined }));
   if (b.backend === "git" && b.url) return new GitBackend(projectId, b.url);
   return new LocalBackend(projectId);
 }
 
 /** The vault entry name for a project's key. */
 export const keyRefFor = (projectId: string): SecretName => `brain.${projectId}.key`;
+/** The vault entry name for a project's Cloudflare Access service token secret. */
+export const cfSecretRefFor = (projectId: string): SecretName => `brain.${projectId}.cfAccessSecret`;

@@ -6,7 +6,7 @@
  */
 import { v39On, getProject, upsertProject, type ProjectBrain } from "../../core/config.js";
 import { setSecret, type SecretName } from "../../core/secrets.js";
-import { backendFor, keyRefFor } from "./backend.js";
+import { backendFor, keyRefFor, cfSecretRefFor } from "./backend.js";
 import { syncProject, brainSearch } from "./index.js";
 import { brainStatus } from "./controls.js";
 import { formatNotes } from "./reader.js";
@@ -51,6 +51,19 @@ export async function sharedSetup(projectId: string, flags: Record<string, unkno
     if (key) { keyRef = keyRefFor(projectId); setSecret(keyRef as SecretName, key); }
     if (!keyRef) return { ok: false, message: "The server backend needs an API key." };
   }
+  // optional Cloudflare Access service token (only when the server sits behind Cloudflare Access)
+  let cfAccessClientId = backend === "server" ? cur.cfAccessClientId : undefined;
+  let cfAccessSecretRef = backend === "server" ? cur.cfAccessSecretRef : undefined;
+  if (backend === "server") {
+    const id = (await pick("cf-access-client-id", "Cloudflare Access service token Client ID (empty = not behind Access)", cur.cfAccessClientId ?? "")).trim();
+    cfAccessClientId = id || undefined;
+    if (!cfAccessClientId) cfAccessSecretRef = undefined;
+    else if (!flags.yes) {
+      const sec = (await io.askHidden("Cloudflare Access service token Client Secret (input is hidden; Enter keeps the saved one): ")).trim();
+      if (sec) { cfAccessSecretRef = cfSecretRefFor(projectId); setSecret(cfAccessSecretRef as SecretName, sec); }
+    }
+    if (cfAccessClientId && !cfAccessSecretRef) return { ok: false, message: "A Cloudflare Access Client ID needs its Client Secret too." };
+  }
   // sources
   const teamsMcpUrl = (await pick("teams-mcp-url", "Teams Personal MCP URL (empty = no Teams source)", cur.teamsMcpUrl ?? "")) || undefined;
   let teamsChats = list(flags["teams-chats"]) ?? cur.teamsChats ?? [];
@@ -66,7 +79,8 @@ export async function sharedSetup(projectId: string, flags: Record<string, unkno
   }
   const slackChannels = list(flags["slack-channels"]) ?? (flags.yes ? cur.slackChannels ?? [] : list(await io.ask(`Slack channel ids to read, comma-separated [${(cur.slackChannels ?? []).join(",")}]: `)) ?? cur.slackChannels ?? []);
   const gs = typeof flags["git-share"] === "string" ? String(flags["git-share"]).toLowerCase() : flags.yes ? "" : (await io.ask("Share confirmed code knowledge in .claude/aiw/ with ticket PRs (changes .gitignore)? yes/no/later: ")).trim().toLowerCase();
-  const brain: ProjectBrain = { backend, ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}), teamsChats, slackChannels,
+  const brain: ProjectBrain = { backend, ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}),
+    ...(cfAccessClientId ? { cfAccessClientId } : {}), ...(cfAccessSecretRef ? { cfAccessSecretRef } : {}), teamsChats, slackChannels,
     ...(teamsMcpUrl ? { teamsMcpUrl } : {}), ...(gs === "yes" || gs === "y" ? { gitShare: true } : gs === "no" || gs === "n" ? { gitShare: false } : typeof cur.gitShare === "boolean" ? { gitShare: cur.gitShare } : {}) };
   upsertProject({ ...p, brain });
   if (brain.gitShare === true) { const GL = await import("./gitLayer.js"); GL.setGitShare(projectId, true); }

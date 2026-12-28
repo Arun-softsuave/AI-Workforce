@@ -443,6 +443,39 @@ test("M11 setup: URL + hidden key into the OS vault (never YAML), chats chosen, 
   upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
 });
 
+test("3.9.0 Cloudflare Access: optional service token – id in settings, secret only in the vault, both headers sent when set", async () => {
+  const http = await import("node:http");
+  const seen: Record<string, string | string[] | undefined>[] = [];
+  const srv = http.createServer((req, res) => { seen.push(req.headers); res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ ok: true, notes: 0 })); });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as net.AddressInfo).port;
+  try {
+    const hidden = ["aiwm_cf_key_1", "cf_secret_value_9"];
+    const io = { ask: async () => "", askHidden: async () => hidden.shift() ?? "", say: () => {} };
+    const r = await sharedSetup("pb2", { backend: "server", url: `http://127.0.0.1:${port}`, "cf-access-client-id": "abc.access", "teams-mcp-url": "", "teams-chats": "", "slack-channels": "", "git-share": "no" }, io);
+    assert.equal(r.ok, true, r.message);
+    const b = getProject("pb2")!.brain!;
+    assert.equal(b.cfAccessClientId, "abc.access");
+    assert.ok(b.cfAccessSecretRef);
+    assert.equal(getSecret(b.cfAccessSecretRef as any), "cf_secret_value_9");
+    assert.doesNotMatch(fs.readFileSync(paths.projects(), "utf8"), /cf_secret_value_9/);
+    seen.length = 0;
+    resetBackends();
+    const { backendFor } = await import("../brain/shared/backend.js");
+    assert.equal((await backendFor("pb2").health()).ok, true);
+    assert.equal(seen[0]?.["cf-access-client-id"], "abc.access");
+    assert.equal(seen[0]?.["cf-access-client-secret"], "cf_secret_value_9");
+    // without a token no CF headers are sent
+    seen.length = 0;
+    assert.equal((await new ServerBackend("pb2", `http://127.0.0.1:${port}`, () => "k").health()).ok, true);
+    assert.equal(seen[0]?.["cf-access-client-id"], undefined);
+    assert.match(fs.readFileSync(path.join(ROOT, "memory-server", "README.md"), "utf8"), /service token[\s\S]*cfAccessClientId/i);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
+  }
+});
+
 // ------------------------------------------------------------------ end to end with the real memory server
 
 async function freePort(): Promise<number> {

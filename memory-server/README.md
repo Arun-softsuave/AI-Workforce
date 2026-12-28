@@ -75,6 +75,7 @@ Every endpoint except `/health` needs the header `Authorization: Bearer <key>`. 
 6. In Cloudflare Zero Trust, go to **Access → Applications → Add → Self-hosted** and set the domain to `memory.example.com`.
    - Add a policy that allows your team's emails or identity-provider group, for browsers.
    - Create a **Service Token** (Access → Service credentials) and add a "Service Auth" policy for it, for the AIW clients. The clients then send `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers in addition to `Authorization: Bearer <key>`.
+     On each AIW machine, `aiw brain shared setup <project>` asks (optionally) for the service token's Client ID (kept in the project settings as `brain.cfAccessClientId`) and its Client Secret (hidden input, kept only in the OS vault via `brain.cfAccessSecretRef`). Flags: `--cf-access-client-id <id>`; leave both empty when the server is not behind Access.
    - Optionally leave `/health` on a bypass policy for monitoring.
 7. Keep the server bound to `127.0.0.1`, so the only way in is through the tunnel and Access.
 
