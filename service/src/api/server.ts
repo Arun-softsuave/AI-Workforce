@@ -117,6 +117,8 @@ r("POST", /^\/api\/brain\/shared\/sync$/, async (_m, b) => {
   const ids = b.project ? [String(b.project)] : S.brainProjects();
   return { results: await Promise.all(ids.map(async (id) => ({ project: id, ...(await S.syncProject(id)) }))) };
 });
+// 3.9.3 (G7): the web graph link with a fresh 12 h view token (the page opens it; never logged)
+r("POST", /^\/api\/brain\/shared\/graph$/, async (_m, b) => (await import("../brain/shared/project.js")).graphUrl(String(b.project ?? "")));
 r("POST", /^\/api\/brain\/shared\/read$/, async (_m, b) => {
   const R = await import("../brain/shared/reader.js");
   return { runs: b.project ? await R.runReader(String(b.project)) : await R.readAllProjects() };

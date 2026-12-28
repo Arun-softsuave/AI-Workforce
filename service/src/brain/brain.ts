@@ -28,6 +28,10 @@ export async function onboardProject(projectId: string, opts: { useAi?: boolean;
   let tokens = 0;
   let factCount = 0;
   let mode: "full" | "incremental" | "unchanged" | "offline" = "offline";
+  // 3.9.3 (G3): the project's shared brain first – a Handbook a teammate's AIW already built is imported, and only what
+  // changed since the commit it was studied at is read (instead of a full study)
+  let reused: string | undefined;
+  if (!opts.full) reused = await reuseSharedHandbook(projectId, repo);
   // What was studied last time: re-onboarding only reads what changed since then (git diff), not the whole repository again.
   const head = git(repo, ["rev-parse", "HEAD"], { allowFail: true }).trim();
   const lastSha = getMeta(`brain.sha.${projectId}`);
@@ -85,8 +89,32 @@ export async function onboardProject(projectId: string, opts: { useAi?: boolean;
   rebuildIndex(projectId, repo);
   if (head) setMeta(`brain.sha.${projectId}`, head);
   if (changed && changed.length === 0) mode = "unchanged";
-  audit("service", "brain.onboarded", projectId, { files: map.files.length, facts: factCount, tokens, mode });
+  // record the studied commit in the shared brain (replaces the previous one) – teammates start from here
+  if (head) { try { (await import("./shared/project.js")).shareStudiedCommit(projectId, head); } catch { /* no shared brain */ } }
+  audit("service", "brain.onboarded", projectId, { files: map.files.length, facts: factCount, tokens, mode, ...(reused ? { reusedFrom: reused } : {}) });
   return { map, facts: factCount, tokens, mode };
+}
+
+/**
+ * 3.9.3 (G3): import the Handbook from the project's shared brain and point the "last studied" commit at the one it was
+ * studied at (when this clone has that commit), so onboarding does an incremental refresh. Returns that commit, or
+ * undefined (no shared brain, nothing there yet, switch off, commit unknown here).
+ */
+export async function reuseSharedHandbook(projectId: string, repo: string): Promise<string | undefined> {
+  try {
+    const { v39On } = await import("../core/config.js");
+    const P = await import("./shared/project.js");
+    if (!v39On("brainOnboardReuse") || !P.sharesProject(projectId)) return undefined;
+    const { syncProject } = await import("./shared/index.js");
+    await Promise.race([syncProject(projectId), new Promise((r) => setTimeout(r, 15_000))]);
+    await P.materialize(projectId, { all: true });
+    const sha = P.studiedCommit(projectId);
+    if (!sha || !readDoc(repo, "overview").narrative) return undefined;
+    if (!git(repo, ["cat-file", "-t", sha], { allowFail: true }).trim().startsWith("commit")) return undefined;
+    setMeta(`brain.sha.${projectId}`, sha);
+    logger.info("onboarding: reusing the shared Handbook", { project: projectId, commit: sha });
+    return sha;
+  } catch (e: any) { logger.warn("onboarding: shared Handbook not reused", { error: e?.message }); return undefined; }
 }
 
 /** Re-map only changed files and refresh the index (after pulls or finished tasks). */

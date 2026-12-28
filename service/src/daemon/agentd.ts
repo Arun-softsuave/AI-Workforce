@@ -45,6 +45,14 @@ async function main(): Promise<void> {
   // 3.9.2: every project joins its repository's notes space on the team server with the GitHub sign-in (background)
   void import("../brain/shared/autoConnect.js").then((A) => A.autoConnectAll())
     .then((r) => { if (Object.keys(r).length) logger.info("shared brain auto-connect", Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.ok ? `ok ${v.space}` : v.reason]))); })
+    // 3.9.3: then the one-time upload of local knowledge (G4) and a cache sync + local refresh of every shared project (G2)
+    .then(async () => {
+      const P = await import("../brain/shared/project.js");
+      const m = await P.migrateAll();
+      if (m.length) logger.info("shared brain migration", Object.fromEntries(m.map((x) => [x.project, x.skipped ?? `${x.sent} sent, ${x.queued} queued`])));
+      const S = await import("../brain/shared/index.js");
+      for (const pid of S.brainProjects()) await S.syncProject(pid).catch(() => {});
+    })
     .catch((e: any) => logger.warn("shared brain auto-connect failed", { error: e?.message }));
 
   const slack = new SlackSocket(async (a) => {

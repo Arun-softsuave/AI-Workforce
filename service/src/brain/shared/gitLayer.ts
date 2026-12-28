@@ -21,6 +21,11 @@ const FILE_TO_KIND: Record<LayerFile, string> = { structure: "architecture", rul
 const IMPORTED_SOURCE = "shared (.claude/aiw)";
 
 export function gitShareOf(projectId: string): boolean | undefined { return getProject(projectId)?.brain?.gitShare; }
+/** 3.9.3 (G5): gitShare not chosen and the project is on a server backend → the git layer stays off (no ask, no export). */
+export function gitLayerOffForServer(projectId: string): boolean {
+  const b = getProject(projectId)?.brain;
+  return v39On("brainGitShareServerOff") && b?.gitShare === undefined && b?.backend === "server";
+}
 
 /** Save the one-time answer (and, after yes, make sure .claude/aiw/ is not git-ignored in the project folder). */
 export function setGitShare(projectId: string, yes: boolean): boolean {
@@ -34,6 +39,9 @@ export function setGitShare(projectId: string, yes: boolean): boolean {
 /** Ask once (Teams / the inbox) when the answer is not set; never again after that. Returns true when asked now. */
 export async function askGitShareOnce(projectId: string): Promise<boolean> {
   if (!v39On("brainGit") || gitShareOf(projectId) !== undefined) return false;
+  // 3.9.3 (G5): a project on a team memory server already shares through it – no question, no .claude/aiw export
+  // (brain.gitShare = true still turns the git layer on for teams that want both)
+  if (gitLayerOffForServer(projectId)) return false;
   const key = `brain.gitShare.asked.${projectId}`;
   if (getMeta(key)) return false;
   setMeta(key, new Date().toISOString());

@@ -186,3 +186,94 @@ test("backup copies vault once per day", () => {
   assert.equal(days.length, 1);
   assert.ok(existsSync(join(dir, days[0], ".git")));
 });
+
+// ------------------------------------------------------------------ 3.9.3 one shared brain per project
+import { writeFileSync, mkdirSync as mkd, readFileSync as rf } from "node:fs";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("3.9.3 G1: project kinds and sources accepted, unknown kind rejected, doc size cap separate, tags merge on repeat", async () => {
+  const p = { project: "k1", said_by: "ann" };
+  for (const kind of ["rule", "lesson", "convention", "doc", "fact"]) {
+    const r = await save([{ ...p, kind, subject: `s ${kind}`, claim: `A useful ${kind} statement for the project`, source: "handbook" }]);
+    assert.equal(r.body.results[0].action, "created", kind);
+  }
+  assert.equal((await save([{ ...p, kind: "gossip", claim: "nope nope nope" }])).body.results[0].reason, "bad kind");
+  assert.equal((await save([{ ...p, kind: "requirement", claim: "Must export CSV", source: "document", source_ref: "PRD §Export" }])).body.results[0].action, "created");
+  const big = "x".repeat(20 * 1024);
+  assert.equal((await save([{ ...p, kind: "fact", claim: "big fact", body: big }])).body.results[0].reason, "note too large");
+  assert.equal((await save([{ ...p, kind: "doc", subject: "doc big", claim: "Big PRD (document)", body: big }])).body.results[0].action, "created");
+  const a = await save([{ ...p, kind: "lesson", subject: "lesson ci lint", claim: "Run the linter before pushing changes", tags: ["lesson:ci"] }]);
+  const b = await save([{ ...p, kind: "lesson", subject: "lesson ci lint", claim: "Run the linter before pushing changes", tags: ["lesson:ci", "verified"] }]);
+  assert.equal(b.body.results[0].action, "skipped");
+  assert.deepEqual((await call("GET", `/note/${a.body.results[0].id}`)).body.tags, ["lesson:ci", "verified"]);
+});
+
+test("3.9.3 G6: hub notes for topic / person / doc / ticket links; graph.json resolves links", async () => {
+  const r = await save([{ project: "g1", kind: "decision", subject: "checkout tax", claim: "Tax is computed at checkout", said_by: "ann",
+    body: "Tax is computed at checkout\n\nLinks: [[topic-checkout]] [[KAN-12]] [[person-ann]] [[doc-prd]] [[not a hub]]" }]);
+  const id = r.body.results[0].id;
+  for (const t of ["topic-checkout", "KAN-12", "person-ann", "doc-prd"]) {
+    const h = (await call("GET", `/note/g1--${t}`)).body;
+    assert.equal(h.kind, "hub", t); assert.equal(h.subject, t);
+    assert.ok(existsSync(join(vault, "g1", "hub", `${t}.md`)), "hub file is named after the link target (Obsidian resolves it)");
+  }
+  assert.equal((await call("GET", "/note/g1--not a hub")).status, 404);
+  // a second note on the same topic reuses the hub (no new hub, no replace of the hub)
+  const r2 = await save([{ project: "g1", kind: "fact", subject: "checkout currency", claim: "Prices are shown in EUR", body: "Prices are shown in EUR\n\nLinks: [[topic-checkout]]" }]);
+  assert.equal(r2.body.results[0].action, "created");
+  const g = await call("GET", "/graph.json?space=g1");
+  assert.equal(g.status, 200);
+  assert.ok(g.body.nodes.some((n) => n.id === id && n.kind === "decision"));
+  assert.ok(g.body.edges.some((e) => e.from === id && e.to === "g1--topic-checkout"));
+  assert.ok(g.body.edges.some((e) => e.from === r2.body.results[0].id && e.to === "g1--topic-checkout"));
+  assert.ok(g.body.nodes.every((n) => !n.id.startsWith("k1")), "only the asked space");
+  assert.ok(existsSync(join(vault, ".obsidian", "graph.json")));
+  assert.match(rf(join(vault, ".gitignore"), "utf8"), /\.viewkey/);
+});
+
+test("3.9.3 G7: view token – issued with read access, opens /graph and graph.json of ONE space, rejects bad and expired", async () => {
+  assert.equal((await call("POST", "/view-token", { space: "g1" }, null)).status, 401);
+  const t = await call("POST", "/view-token", { space: "g1" });
+  assert.equal(t.status, 200);
+  assert.ok(Date.parse(t.body.expires) - Date.now() <= 12 * 3600 * 1000 + 1000);
+  const page = await fetch(`${base}/graph?space=g1&vt=${t.body.token}`);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /<canvas/); assert.doesNotMatch(html, /https?:\/\/(cdn|unpkg|jsdelivr)/);
+  const gj = await fetch(`${base}/graph.json?space=g1&vt=${t.body.token}`);
+  assert.equal(gj.status, 200); assert.ok((await gj.json()).nodes.length > 0);
+  assert.equal((await fetch(`${base}/graph.json?space=k1&vt=${t.body.token}`)).status, 403, "another space");
+  assert.equal((await fetch(`${base}/search?project=g1&vt=${t.body.token}`)).status, 401, "a view token is not a key");
+  const bad = t.body.token.slice(0, -2) + (t.body.token.endsWith("AA") ? "BB" : "AA");
+  assert.equal((await fetch(`${base}/graph?vt=${bad}`)).status, 401);
+  const short = await call("POST", "/view-token", { space: "g1", ttlSec: 1 });
+  await sleep(1300);
+  assert.equal((await fetch(`${base}/graph.json?space=g1&vt=${short.body.token}`)).status, 401, "expired");
+  assert.equal((await fetch(`${base}/graph`)).status, 401, "no token, no key");
+});
+
+test("3.9.3 G8: a hand-edited note is re-indexed, committed and in /changes; invalid and secret files are ignored and not committed", async () => {
+  const since = new Date().toISOString();
+  const dir = join(vault, "w1", "fact"); mkd(dir, { recursive: true });
+  writeFileSync(join(dir, "hand-note.md"), `---\nkind: "fact"\nsubject: "deploy day"\nclaim: "We deploy on Tuesdays"\nsaid_by: "ann"\n---\n\nWe deploy on Tuesdays. [[topic-deploy]]\n`);
+  writeFileSync(join(dir, "broken.md"), "no frontmatter here");
+  writeFileSync(join(dir, "leak.md"), `---\nkind: "fact"\nclaim: "the key"\n---\n\napi_key = sk-ant-abcdefghijklmnopqrstuvwxyz\n`);
+  let got;
+  for (let i = 0; i < 40 && !got; i++) { await sleep(250); got = (await call("GET", `/changes?project=w1&since=${since}`)).body.notes.find((n) => n.id === "hand-note"); }
+  assert.ok(got, "the hand edit shows in /changes");
+  assert.equal(got.claim, "We deploy on Tuesdays"); assert.equal(got.status, "active"); assert.equal(got.source, "obsidian");
+  await sleep(1500);
+  const tracked = execFileSync("git", ["-C", vault, "ls-files", "w1"], { encoding: "utf8" });
+  assert.match(tracked, /w1\/fact\/hand-note\.md/);
+  assert.doesNotMatch(tracked, /broken|leak/, "invalid and secret files are never committed");
+  assert.ok(logs.some((l) => /broken\.md ignored/.test(l)));
+  assert.ok(logs.some((l) => /leak\.md ignored – looks like it contains a secret/.test(l)));
+  assert.ok(!logs.some((l) => l.includes("sk-ant-")), "the secret is never logged");
+  // the server's own writes do not loop back as hand edits
+  const n = logs.filter((l) => /re-indexed hand edit/.test(l)).length;
+  await save([{ project: "w1", kind: "fact", subject: "own", claim: "Saved through the API itself" }]);
+  await sleep(1800);
+  assert.equal(logs.filter((l) => /re-indexed hand edit/.test(l)).length, n);
+  // a later save does not sweep the stray files into a commit either
+  assert.doesNotMatch(execFileSync("git", ["-C", vault, "ls-files", "w1"], { encoding: "utf8" }), /leak/);
+});

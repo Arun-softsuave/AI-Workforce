@@ -7,6 +7,13 @@ import { logger } from "../core/log.js";
 import { newId, redactSecrets as redactKnown, truncate } from "../core/util.js";
 import { redactSecrets as redactChat } from "../notify/chatLog.js";
 import { readDoc, writeDoc, type Fact } from "./handbook.js";
+import { fireShare } from "./shared/hook.js";
+
+/** 3.9.3 (G1): a recorded / proven lesson also goes to the project's shared brain (stable subject: kind + key). */
+function shareLessonOut(project: ProjectConfig | string, l: Lesson): void {
+  const pid = typeof project === "string" ? project : project.id;
+  fireShare(async () => (await import("./shared/project.js")).shareLesson(pid, l));
+}
 
 /**
  * 21 Nov: Lessons – what the plugin learned while working in a repository, remembered automatically in that project's
@@ -114,8 +121,10 @@ export function recordLesson(project: ProjectConfig | string, input: LessonInput
       if (evidence) x.evidence = evidence;
       same.extra = x;
       // proven now: verified; a later unproven duplicate never downgrades a verified (or a person's disputed) lesson
+      const wasUnverified = same.status === "unverified";
       if (input.verified && same.status === "unverified") { same.status = "verified"; x.verifiedAt = today(); }
       writeDoc(repo, doc);
+      if (wasUnverified && same.status === "verified") shareLessonOut(project, toLesson(same));
       return toLesson(same);
     }
     const fact: Fact = { id: newId("l"), file: "lessons", text, source: refs[0] ?? "", status: input.verified ? "verified" : "unverified", since: today(),
@@ -123,6 +132,7 @@ export function recordLesson(project: ProjectConfig | string, input: LessonInput
     doc.facts.push(fact);
     capLessons(doc.facts);
     writeDoc(repo, doc);
+    shareLessonOut(project, toLesson(fact));
     return toLesson(fact);
   } catch (e: any) {
     logger.warn("lesson not recorded", { kind: input.kind, error: e?.message });
@@ -161,6 +171,7 @@ export function verifyLessons(project: ProjectConfig | string, opts: { source: s
       f.status = "verified";
       f.extra = { ...(f.extra ?? {}), verifiedAt: today() };
       n++;
+      shareLessonOut(project, toLesson(f));
     }
     if (n) writeDoc(repo, doc);
     return n;

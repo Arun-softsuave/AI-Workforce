@@ -10,6 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { paths } from "../core/paths.js";
 import { v38On } from "../core/config.js";
+import { fireShare } from "./shared/hook.js";
 
 export type ProfileKey = "install" | "test" | "testTargeted" | "lint" | "format" | "typecheck" | "appStart" | "health" | "junit" | "services" | "envNames" | "login";
 
@@ -55,7 +56,10 @@ export function recordEntry(projectId: string, repo: string, key: ProfileKey, va
   const ok = !!proof && proof.exit === 0;
   p.entries[key] = { value, ok, ...(proof ? { provenBy: proof, provenAt: new Date().toISOString() } : {}), ...(note ? { note } : {}) };
   if (ok) p.failures[key] = 0;
-  return save(p);
+  const out = save(p);
+  // 3.9.3 (G1): a PROVEN entry is project knowledge for the team
+  if (ok) fireShare(async () => (await import("./shared/project.js")).shareProfileEntry(projectId, key, value, ok));
+  return out;
 }
 
 export function recordRepair(projectId: string, repair: Omit<Repair, "at">): void {

@@ -28,8 +28,9 @@ export async function saveTeamNotes(projectId: string, candidates: Candidate[], 
   if (!v39On("brainClient")) return { saved: false, queued: 0, droppedSecrets: 0, off: true };
   let droppedSecrets = 0;
   const clean: Candidate[] = [];
-  for (const c of candidates) {
-    const withProject = { ...c, project: projectId };
+  const { withLinks } = await import("./project.js");
+  for (const c0 of candidates) {
+    const withProject = withLinks({ ...c0, project: projectId });       // 3.9.3 (G6): graph links on every note
     const v = validateCandidate(withProject, "x");
     if (v.error) continue;
     if (hasSecret(v.note!)) { droppedSecrets++; continue; }
@@ -39,7 +40,7 @@ export async function saveTeamNotes(projectId: string, candidates: Candidate[], 
   if (!clean.length) return { saved: false, queued: 0, droppedSecrets };
   try {
     await replayOutbox(projectId, (c) => be.save(c)).then((r) => { if (r.error) throw new Error(r.error); });
-    const result = await be.save(clean);
+    const result = await saveBatches(be, clean);
     upAgain(projectId, "server");
     if (result.commit) { try { setMeta(`brain.lastCommit.${projectId}`, result.commit); } catch { /* no db */ } }
     await syncCache(projectId, be).catch(() => {});
@@ -51,6 +52,26 @@ export async function saveTeamNotes(projectId: string, candidates: Candidate[], 
     mergeIntoCache(projectId, clean.map((c, i) => pendingNote(projectId, c, i)));
     return { saved: false, queued, droppedSecrets, error: String(e?.message ?? e) };
   }
+}
+
+/** 3.9.3: send in batches (≤ 100 notes and ≤ 1.5 MB each; a whole document goes on its own). */
+export async function saveBatches(be: BrainBackend, list: Candidate[]): Promise<SaveResult> {
+  const out: SaveResult = { commit: null, droppedSecrets: 0, results: [] };
+  let batch: Candidate[] = [];
+  let bytes = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const r = await be.save(batch);
+    out.results.push(...r.results); out.droppedSecrets += r.droppedSecrets ?? 0; if (r.commit) out.commit = r.commit;
+    batch = []; bytes = 0;
+  };
+  for (const c of list) {
+    const size = Buffer.byteLength(JSON.stringify(c));
+    if (batch.length && (batch.length >= 100 || bytes + size > 1_500_000)) await flush();
+    batch.push(c); bytes += size;
+  }
+  await flush();
+  return out;
 }
 
 function pendingNote(projectId: string, c: Candidate, i: number): Note {
@@ -68,6 +89,8 @@ export async function syncProject(projectId: string, be: BrainBackend = backendF
     if (!r.left) dropPending(projectId);
     const s = await syncCache(projectId, be);
     upAgain(projectId, "server");
+    // 3.9.3 (G2): the local knowledge files become views of the shared brain
+    try { const { materialize } = await import("./project.js"); await materialize(projectId); } catch (e: any) { logger.warn("shared brain: local refresh failed", { project: projectId, error: e?.message }); }
     return { ok: true, sent: r.sent, left: r.left, changed: s.changed, total: s.total };
   } catch (e: any) {
     await alertDown(projectId, "server", String(e?.message ?? e));

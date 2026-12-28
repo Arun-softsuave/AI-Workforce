@@ -9,6 +9,7 @@ import { clients } from "../connectors/registry.js";
 import { detectStandards, docstringLine } from "./standards.js";
 import { detectCiPipeline, ciSummaryLines } from "./ciPipeline.js";
 import { readRulesCard } from "./rulesCard.js";
+import { fireShare } from "./shared/hook.js";
 
 /**
  * Project conventions, detected dynamically per repository (and per Jira project) – nothing is hard-coded.
@@ -286,6 +287,8 @@ export async function detectConventions(projectId: string): Promise<Conventions>
   if (py && p.local.testCommand && /^python3?\s/.test(p.local.testCommand)) p.local.testCommand = p.local.testCommand.replace(/^python3?/, q(py));
   upsertProject(p);
   audit("service", "conventions.detected", projectId, { base: merged.baseBranch, branch: merged.branchTemplate, commit: merged.commitTemplate, checks: merged.checks.length });
+  // 3.9.3 (G1): the team's conventions in the shared brain (stable subjects: a changed convention replaces the old one)
+  fireShare(async () => (await import("./shared/project.js")).shareConventions(projectId, merged));
   return merged;
 }
 

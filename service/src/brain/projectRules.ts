@@ -8,6 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { paths } from "../core/paths.js";
 import { v38On } from "../core/config.js";
+import { fireShare } from "./shared/hook.js";
 
 export interface ProjectRule { id: string; rule: string; from: string; ticket?: string; state: "proposed" | "confirmed" | "rejected"; at: string; decidedAt?: string }
 
@@ -39,8 +40,13 @@ export function decideRule(pid: string, id: string, state: "confirmed" | "reject
   const rules = readRules(pid);
   const r = rules.find((x) => x.id === id);
   if (!r) return undefined;
+  const was = r.state;
   r.state = state; r.decidedAt = new Date().toISOString();
   save(pid, rules);
+  // 3.9.3 (G1): only a CONFIRMED rule is project knowledge for the team; un-confirming it retires the shared note
+  const rr = { ...r };
+  if (state === "confirmed" && was !== "confirmed") fireShare(async () => (await import("./shared/project.js")).shareRule(pid, rr));
+  if (state !== "confirmed" && was === "confirmed") fireShare(async () => (await import("./shared/project.js")).retireRule(pid, rr.rule));
   return r;
 }
 
@@ -49,6 +55,8 @@ export function deleteRule(pid: string, id: string): boolean {
   const rest = rules.filter((x) => x.id !== id);
   if (rest.length === rules.length) return false;
   save(pid, rest);
+  const gone = rules.find((x) => x.id === id);
+  if (gone?.state === "confirmed") fireShare(async () => (await import("./shared/project.js")).retireRule(pid, gone.rule));
   return true;
 }
 

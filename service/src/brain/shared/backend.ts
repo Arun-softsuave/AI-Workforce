@@ -96,6 +96,11 @@ export class ServerBackend implements BrainBackend {
   async registerSpace(repos: string[], migrateFrom: string[] = []): Promise<{ space: string; repos: string[]; migrated: Record<string, number>; read: boolean; write: boolean }> {
     return this.call("POST", "/spaces/register", { space: this.project, repos, migrateFrom });
   }
+  /** 3.9.3 (G7): a short-lived (≤ 12 h) read-only view token for the web graph of this space. */
+  async viewToken(ttlSec?: number): Promise<{ space: string; token: string; expires: string; path: string }> {
+    return this.call("POST", "/view-token", { space: this.project, ...(ttlSec ? { ttlSec } : {}) });
+  }
+  get baseUrl(): string { return this.url.replace(/\/+$/, ""); }
   private async call(method: string, p: string, body?: unknown, okStatuses: number[] = []): Promise<any> {
     const key = await this.key();
     const cf = this.access();
@@ -135,10 +140,15 @@ export class ServerBackend implements BrainBackend {
 
 // ---------------------------------------------------------------------------- local + git (shared VaultStore code)
 
-const stores = new Map<string, VaultStore>();
+// 3.9.3: the init PROMISE is cached – concurrent first saves (write-through fires several at once) share one init
+const stores = new Map<string, Promise<VaultStore>>();
 async function storeAt(dir: string, git: boolean): Promise<VaultStore> {
   let s = stores.get(dir);
-  if (!s) { s = new VaultStore({ vault: dir, git }); await s.init(); stores.set(dir, s); }
+  if (!s) {
+    s = (async () => { const v = new VaultStore({ vault: dir, git }); await v.init(); return v; })();
+    stores.set(dir, s);
+    s.catch(() => stores.delete(dir));
+  }
   return s;
 }
 /** For tests: forget cached vaults. */

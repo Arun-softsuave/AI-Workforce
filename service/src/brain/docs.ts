@@ -8,6 +8,7 @@ import { addFact, type HandbookFile } from "./handbook.js";
 import { getRunner, untrusted } from "../agents/runner.js";
 import { recordUsage } from "../engine/tasks.js";
 import { AGENTS } from "../agents/catalog.js";
+import { fireShare } from "./shared/hook.js";
 
 /**
  * Product documents (PRD, requirements, specs) in the Brain.
@@ -105,6 +106,9 @@ export async function addDocument(projectIds: string[], source: string, opts: { 
     indexDocument(id, file, title);
     let n = 0;
     if (!opts.private) for (const f of facts.slice(0, 15)) { addFact(p.local.path, f.file as HandbookFile, f.text, `document: ${title}`, "unverified"); n++; }
+    // 3.9.3 (G1): a non-private document goes to the shared brain – full text (kind doc) + requirements / rules /
+    // decisions / open questions per section; private documents never leave this computer
+    if (!opts.private) { const t = text, ss = sections; fireShare(async () => (await import("./shared/project.js")).shareDoc(id, title, slug, t, ss, false)); }
     results.push({ project: id, file, title, sections: sections.length, chars: text.length, private: !!opts.private, facts: n });
     audit("user", "brain.add_doc", id, { title, sections: sections.length, private: !!opts.private });
   }

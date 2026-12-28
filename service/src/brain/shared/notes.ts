@@ -5,9 +5,10 @@
  */
 import { createHash } from "node:crypto";
 
-export const KINDS = ["decision", "requirement", "answer", "owner", "date", "fact", "open"] as const;
+// 3.9.3: project-level kinds (rule, lesson, convention, doc) and hub (graph clusters, made by the server)
+export const KINDS = ["decision", "requirement", "answer", "owner", "date", "fact", "open", "rule", "lesson", "convention", "doc", "hub"] as const;
 export const STATUSES = ["active", "replaced", "wrong", "open"] as const;
-export const SOURCES = ["teams", "slack", "transcript", "ticket"] as const;
+export const SOURCES = ["teams", "slack", "transcript", "ticket", "document", "handbook", "aiw", "obsidian"] as const;
 export type NoteKind = (typeof KINDS)[number];
 export type NoteStatus = (typeof STATUSES)[number];
 export type NoteSource = (typeof SOURCES)[number];
@@ -15,7 +16,8 @@ export const FIELDS = ["id", "project", "kind", "status", "source", "source_ref"
   "replaces", "replaced_by", "conflicts_with", "seen_in", "tags", "wrong_by", "wrong_reason", "created_at", "updated_at"] as const;
 const ARRAY_FIELDS = new Set(["seen_in", "tags", "conflicts_with"]);
 
-export const LIMITS = { noteBytes: 8 * 1024, notesPerRequest: 200, requestBytes: 1024 * 1024 };
+export const LIMITS = { noteBytes: 16 * 1024, docBytes: 900 * 1024, notesPerRequest: 200, requestBytes: 2 * 1024 * 1024 };
+export const noteLimit = (kind: string): number => (kind === "doc" ? LIMITS.docBytes : LIMITS.noteBytes);
 
 export interface Note {
   id: string; project: string; kind: NoteKind; status: NoteStatus; source: NoteSource; source_ref: string;
@@ -137,6 +139,6 @@ export function validateCandidate(c: any, defaultSaidBy?: string): { note: Omit<
     body: String(c.body ?? claim),
   };
   if (Number.isNaN(Date.parse(note.said_at))) return { error: "bad said_at" };
-  if (Buffer.byteLength(serialize(note as any)) > LIMITS.noteBytes) return { error: "note too large" };
+  if (Buffer.byteLength(serialize(note as any)) > noteLimit(note.kind)) return { error: "note too large" };
   return { note };
 }

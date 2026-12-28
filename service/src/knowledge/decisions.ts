@@ -1,6 +1,7 @@
 import { db } from "../core/db.js";
 import { newId, nowIso, safeJson, sha256 } from "../core/util.js";
 import { chainOf, precedenceOf, type DirectiveScope } from "../policy/directives.js";
+import { fireShare } from "../brain/shared/hook.js";
 
 /**
  * The decision log (W11 step 1, O4): every question that was answered – by you, by the knowledge agent with
@@ -75,6 +76,8 @@ export function recordDecision(n: NewDecision): Decision {
   };
   d.prepare(`INSERT INTO decisions (id, scope, scope_id, question_key, question, answer, source, confidence, evidence, created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?)`).run(rec.id, rec.scope, rec.scope_id, rec.question_key, rec.question, rec.answer, rec.source, rec.confidence, rec.evidence, rec.created_at);
+  // 3.9.3 (G1): the user's answers also go to the project's shared brain (background; only user / delegated answers)
+  fireShare(async () => (await import("../brain/shared/project.js")).shareAnswer(rec));
   return row2d(rec);
 }
 
@@ -114,8 +117,34 @@ export function findDecision(itemId: string | undefined | null, question: string
     }
     if (best) return row2d(best.r);
   }
-  return undefined;
+  return sharedAnswer(itemId, question, key);
 }
+
+/**
+ * 3.9.3 (G2): a teammate's answer to the same question (exact key) from the project's shared-brain cache – global and
+ * scoped answers, but an item-scoped one only for the same ticket. Returned as a "knowledge" decision with its evidence.
+ */
+function sharedAnswer(itemId: string | undefined | null, question: string, key: string): Decision | undefined {
+  try {
+    let projects: string[] = [];
+    let ticket: string | undefined;
+    if (itemId) {
+      const row: any = db().prepare("SELECT project_id, source_id, source_ref, title FROM tasks WHERE id=?").get(itemId);
+      if (row?.project_id) projects = [row.project_id];
+      ticket = String(`${row?.source_id ?? ""} ${row?.source_ref ?? ""} ${row?.title ?? ""}`).match(/\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b/)?.[0];
+    }
+    if (!projects.length) return undefined;
+    const P = sharedProjectModule();
+    const hit = P?.cachedAnswer(projects, key, ticket);
+    if (!hit) return undefined;
+    return { id: `shared:${hit.note.id}`, scope: "item", scope_id: itemId ?? null, question_key: key, question: hit.question || question, answer: hit.answer,
+      source: "knowledge", confidence: "high", evidence: [{ source: "shared brain", ref: hit.note.id, quote: `${hit.note.said_by || "team"}, ${String(hit.note.said_at ?? "").slice(0, 10)}` }], created_at: String(hit.note.updated_at ?? nowIso()) };
+  } catch { return undefined; }
+}
+let sharedMod: typeof import("../brain/shared/project.js") | undefined;
+function sharedProjectModule() { return sharedMod; }
+// loaded once in the background (findDecision stays synchronous; the cache lookup is available right after start-up)
+void import("../brain/shared/project.js").then((m) => { sharedMod = m; }).catch(() => undefined);
 
 /** The meaningful words of a question, roughly stemmed ("orders" → "order", "shown" → "show"). */
 function keyWords(q: string): Set<string> {

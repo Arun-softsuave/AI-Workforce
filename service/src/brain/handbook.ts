@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { paths, ensureDir } from "../core/paths.js";
 import { newId } from "../core/util.js";
+import { fireShare } from "./shared/hook.js";
+
+// 3.9.3 (G1): every Handbook write also goes to the project's shared brain (background; no-op without one)
+const share = (fn: (m: typeof import("./shared/project.js")) => void) => fireShare(async () => fn(await import("./shared/project.js")));
 
 /**
  * The Handbook: human-readable markdown in <repo>/.ai-workforce/knowledge/.
@@ -69,8 +73,10 @@ export function readHandbook(repo: string): HandbookDoc[] {
 
 export function setNarrative(repo: string, file: HandbookFile, narrative: string): void {
   const doc = readDoc(repo, file);
+  const changed = doc.narrative.trim() !== narrative.trim();
   doc.narrative = narrative;
   writeDoc(repo, doc);
+  if (changed) share((m) => m.shareNarrative(repo, file, narrative));
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/\s*\*\((unverified|disputed[^)]*)\)\*\s*/g, "").replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
@@ -83,6 +89,7 @@ export function addFact(repo: string, file: HandbookFile, text: string, source: 
   const fact: Fact = { id: newId("f"), file, text: text.trim().replace(/\s+/g, " "), source, status, since: today() };
   doc.facts.push(fact);
   writeDoc(repo, doc);
+  share((m) => m.shareFact(repo, file, fact.text, source, status));
   return fact;
 }
 
@@ -92,10 +99,14 @@ export function replaceFact(repo: string, factId: string, newText: string, sourc
     const doc = readDoc(repo, file);
     const old = doc.facts.find((f) => f.id === factId);
     if (!old) continue;
-    const next: Fact = { id: newId("f"), file, text: newText, source, status: "unverified", since: today() };
+    // shareKey: the text the shared note's stable subject is made of – kept along a chain of replacements
+    const shareKey = String((old.extra as any)?.shareKey ?? old.text);
+    const next: Fact = { id: newId("f"), file, text: newText, source, status: "unverified", since: today(), extra: { shareKey } };
     old.status = "replaced"; old.until = today(); old.replacedBy = next.id;
     doc.facts.push(next);
     writeDoc(repo, doc);
+    // the same stable subject as the old fact: the shared brain keeps the old one as replaced (history)
+    share((m) => m.shareFact(repo, file, newText, source, "unverified", shareKey));
     return next;
   }
   return undefined;
@@ -107,7 +118,11 @@ export function setFactStatus(repo: string, ids: string[] | "all-unverified", st
     const doc = readDoc(repo, file);
     let changed = false;
     for (const f of doc.facts) {
-      if ((ids === "all-unverified" && f.status === "unverified") || (Array.isArray(ids) && ids.includes(f.id))) { f.status = status; changed = true; n++; }
+      if ((ids === "all-unverified" && f.status === "unverified") || (Array.isArray(ids) && ids.includes(f.id))) {
+        f.status = status; changed = true; n++;
+        // verified / disputed travel as tags (a repeat of the same note adds them on the server)
+        if (file !== "lessons" && (status === "verified" || status === "disputed")) { const t = f.text, s = f.source, k = String((f.extra as any)?.shareKey ?? f.text); share((m) => m.shareFact(repo, file, t, s, status, k)); }
+      }
     }
     if (changed) writeDoc(repo, doc);
   }

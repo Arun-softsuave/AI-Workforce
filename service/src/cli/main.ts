@@ -539,8 +539,28 @@ export async function main(argv: string[]): Promise<number> {
         }
         out(await S.sharedCommand(verb, pid, a._.slice(4)), json); return 0;
       }
+      // 3.9.3 (G7): aiw brain graph [project] [--check] – opens the team's web graph with a 12 h view token
+      if (sub === "graph") {
+        const P = await import("../brain/shared/project.js");
+        const pid = third ?? loadProjects().find((p) => P.sharesProject(p.id))?.id;
+        if (!pid) { out("No project is on a team memory server yet – usage: aiw brain graph <project>", json); return 1; }
+        try {
+          const g = await P.graphUrl(pid);
+          if (a.check) {
+            // prove the link works without showing it (the token is a credential)
+            const r = await fetch(g.url);
+            out(json ? { project: pid, space: g.space, status: r.status, expires: g.expires } : `Graph of ${g.space}: HTTP ${r.status} (link valid until ${g.expires})`, json);
+            return r.ok ? 0 : 1;
+          }
+          const { openBrowser } = await import("../connectors/mcpOAuth.js");
+          let opened = false;
+          try { openBrowser(g.url); opened = true; } catch { /* no browser */ }
+          out(opened ? `Opened the team graph of ${g.space} in your browser (the link works until ${g.expires}; do not share it).` : `Open this link (valid until ${g.expires}, do not share it):\n${g.url}`, json);
+          return 0;
+        } catch (e: any) { out(`Graph: ${e?.message ?? e}`, json); return 1; }
+      }
       const id = third;
-      if (!id && sub !== "list") { out("Usage: aiw brain onboard|confirm|show|ask|rebuild <project>", json); return 1; }
+      if (!id && sub !== "list") { out("Usage: aiw brain onboard|confirm|show|ask|rebuild|graph <project>", json); return 1; }
       if (sub === "onboard") {
         const viaService = await api("POST", `/api/brain/${id}/onboard`, { ai: !a["no-ai"], full: !!a.full }, 30 * 60_000).catch(() => undefined);
         const r = viaService ?? await onboardProject(id, { useAi: !a["no-ai"], full: !!a.full }).then((x) => ({ files: x.map.files.length, facts: x.facts, tokens: x.tokens, mode: x.mode }));

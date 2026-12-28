@@ -102,11 +102,21 @@ export async function sharedCommand(verb: string, projectId: string | undefined,
     return st.map((s) => [`${s.project}: ${s.backend}${s.url ? ` ${s.url}` : ""}${s.space && s.space !== s.project ? ` space ${s.space}` : ""}${s.auth ? ` (${s.auth === "github" ? "GitHub sign-in" : "invite key"})` : ""} – ${s.health.ok ? "reachable" : `unreachable (${s.health.error ?? "?"})`}`,
       `  notes cached ${s.cached}, outbox ${s.outbox}, last 24 h: ${s.stats.fresh} new, ${s.stats.updated} updated, ${s.stats.open} open, ${s.stats.wrong} wrong`,
       `  sources: ${s.sources.map((x) => `${x.id} ${x.enabled ? (x.down ? "DOWN" : x.ok === false ? "failed" : "on") : "off"}`).join(", ")}`,
-      `  git share: ${s.gitShare === undefined ? "not asked yet" : s.gitShare ? "yes" : "no"}`].join("\n")).concat(notConnected).join("\n\n");
+      `  git share: ${s.gitShare === undefined ? (s.backend === "server" ? "off (the team server shares the knowledge)" : "not asked yet") : s.gitShare ? "yes" : "no"}`,
+      ...(s.migrated ? [`  local knowledge uploaded: ${s.migrated}`] : []),
+      ...(s.byKind && Object.keys(s.byKind).length ? [`  notes by kind: ${Object.entries(s.byKind).sort().map(([k, v]) => `${k} ${v}`).join(", ")}`] : [])].join("\n")).concat(notConnected).join("\n\n");
+  }
+  // 3.9.3 (G4): upload the existing local knowledge once (backup copy first; idempotent)
+  if (verb === "migrate") {
+    const P = await import("./project.js");
+    const list = projectId ? [await P.migrateProject(projectId, { force: rest.includes("--force") })] : await P.migrateAll();
+    return list.map((m) => m.skipped ? `${m.project}: skipped – ${m.skipped}`
+      : `${m.project}: ${m.sent ? `${m.sent} item(s) uploaded` : `${m.queued} batch(es) waiting in the outbox (${m.error ?? "server unreachable"})`} – ${Object.entries(m.byKind).map(([k, v]) => `${k} ${v}`).join(", ") || "nothing local"}${m.backup ? `; backup ${m.backup}` : ""}`).join("\n")
+      || "Every project with a shared brain is migrated already.";
   }
   if (!projectId) return `Usage: aiw brain shared ${verb} <project>`;
   if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }
   if (verb === "search") { const q = rest.join(" "); if (!q) return "Usage: aiw brain shared search <project> <words>"; const n = await brainSearch(projectId, q, 10); return n.length ? formatNotes(n) : "Nothing found."; }
   if (verb === "read") { const { runReader } = await import("./reader.js"); return (await runReader(projectId)).map((r) => `${r.source}: ${r.status}${r.detail ? ` – ${r.detail}` : ""}`).join("\n") || "No sources are set up."; }
-  return "Usage: aiw brain shared setup|status|sync|search|read <project>";
+  return "Usage: aiw brain shared setup|status|sync|search|read|migrate <project>";
 }

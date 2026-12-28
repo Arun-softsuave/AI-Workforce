@@ -953,6 +953,11 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
       // 2.5 (A8): said once – only when the rules above do not already give the commit format
       if (c && !(rules && rules.includes(tpl))) bits.push(`Commit messages MUST follow "${tpl}" (key = the ticket key). Base branch ${c.baseBranch ?? pr.github?.baseBranch ?? "dev"}. Checks to run before you finish: ${(c.checks ?? []).join(", ") || "the test command"}.`);
     } catch { /* optional */ }
+    // 3.9.3 (G2): at ticket start, pull the shared brain into the local cache and knowledge files first (at most 5 s)
+    try {
+      const P = await import("../../brain/shared/project.js");
+      if (P.sharesProject(pr.id)) { const S = await import("../../brain/shared/index.js"); await Promise.race([S.syncProject(pr.id), new Promise((r) => setTimeout(r, 5_000))]); }
+    } catch { /* the cache stays as it was */ }
     // 3.9 Shared Brain (M9): teammates' shared code knowledge (<repo>/.claude/aiw/) joins the local Handbook first
     try { const GL = await import("../../brain/shared/gitLayer.js"); GL.importGitLayer(pr.id); } catch { /* nothing shared */ }
     try { const { activeFacts } = await import("../../brain/handbook.js"); const h = handbookBlock(pr.local.path, activeFacts as any); if (h) bits.push(h); } catch { /* no Handbook */ }

@@ -69,7 +69,7 @@ const freshLocal = (pid: string, name: string) => new LocalBackend(pid, path.joi
 // ------------------------------------------------------------------ switches
 
 test("brain switches: one v39 key per item M2, M4–M11, all on by default, AIW_V39_OFF turns one off", () => {
-  assert.deepEqual(V39_BRAIN_KEYS, ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect"]);
+  assert.deepEqual(V39_BRAIN_KEYS.slice(0, 10), ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect"]);
   for (const k of V39_BRAIN_KEYS) assert.equal(v39On(k), true, k);
   process.env.AIW_V39_OFF = "brainReader,brainGit";
   try { assert.equal(v39On("brainReader"), false); assert.equal(v39On("brainGit"), false); assert.equal(v39On("brainClient"), true); }
@@ -760,5 +760,304 @@ test("3.9.2 auto-connect: GitHub sign-in to the real memory server (fake GitHub 
     resetBackends();
     await stopServer(srv);
     await new Promise<void>((r) => gh.close(() => r()));
+  }
+});
+
+// ------------------------------------------------------------------ 3.9.3 one shared brain per project (G1–G8)
+
+/** A project "on a team server" whose backend is a local vault with the server's save logic (fast, no network). */
+async function sharedProject(id: string, space: string): Promise<{ repo: string; be: BrainBackend }> {
+  const r = repo(`${id}-repo`);
+  upsertProject(normaliseProject({ id, jira: { site: "x", keys: ["PW"] }, github: { repo: `acme/${id}`, baseBranch: "main" }, local: { path: r }, roles: ["fullstack-developer"],
+    brain: { backend: "server", url: "http://127.0.0.1:9", auth: "github", space, teamsChats: [], slackChannels: [] } }));
+  const be = freshLocal(space, `${id}-vault`);
+  return { repo: r, be };
+}
+const allNotes = async (be: BrainBackend) => (await be.changes()).notes;
+const fakeRunner = (reqs: AgentRequest[] = [], data: any = {}) => setRunner({ run: async (req) => { reqs.push(req); return { ok: true, text: "", tokensIn: 1, tokensOut: 1, costUsd: 0, model: "m", data } as any; } });
+
+test("3.9.3 switches: one v39 key per item, all on by default", async () => {
+  const { V393_BRAIN_KEYS } = await import("../core/config.js");
+  assert.deepEqual(V393_BRAIN_KEYS, ["brainWriteThrough", "brainCacheRead", "brainOnboardReuse", "brainMigrate", "brainGitShareServerOff", "brainLinks", "brainGraph", "brainVaultWatch"]);
+  for (const k of V393_BRAIN_KEYS) { assert.equal(v39On(k), true, k); assert.ok(V39_BRAIN_KEYS.includes(k)); }
+});
+
+test("3.9.3 G1+G6: Handbook, lesson, rule, answer and document writes go to the shared brain with stable subjects and graph links; private docs and noise stay local", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const { flushShared } = await import("../brain/shared/hook.js");
+  const H = await import("../brain/handbook.js");
+  const { recordLesson } = await import("../brain/lessons.js");
+  const R = await import("../brain/projectRules.js");
+  const { recordDecision } = await import("../knowledge/decisions.js");
+  const { addDocument } = await import("../brain/docs.js");
+  const { repo: r, be } = await sharedProject("pw1", "acme__pw1");
+  setBackendFactory(() => be);
+  fakeRunner([], { facts: [] });
+  try {
+    const f = H.addFact(r, "architecture", "The order service stores orders in PostgreSQL", "onboarding scan");
+    H.addFact(r, "glossary", "ok", "chat");                                          // noise: never shared
+    H.setNarrative(r, "overview", "A shop for repair parts with a web front end and an order API.");
+    await flushShared();
+    let notes = await allNotes(be);
+    const fact = notes.find((n) => n.claim === "The order service stores orders in PostgreSQL")!;
+    assert.ok(fact, "fact shared");
+    assert.equal(fact.kind, "fact"); assert.equal(fact.source, "handbook"); assert.ok(fact.tags.includes("handbook:architecture"));
+    assert.match(fact.subject, /^handbook architecture [0-9a-f]{8}$/);
+    assert.match(fact.body, /Links: \[\[topic-architecture\]\]/); assert.match(fact.body, /\[\[person-[a-z0-9-]+\]\]/);
+    assert.ok(!notes.some((n) => n.claim === "ok"), "noise is not shared");
+    assert.ok(notes.some((n) => n.subject === "handbook narrative overview" && n.tags.includes("narrative")));
+    // replace keeps history under the same stable subject; verify travels as a tag
+    const next = H.replaceFact(r, f.id, "The order service stores orders in PostgreSQL 16", "PR #9")!;
+    H.setFactStatus(r, [next.id], "verified");
+    await flushShared();
+    notes = await allNotes(be);
+    assert.equal(notes.find((n) => n.id === fact.id)!.status, "replaced");
+    const now16 = notes.find((n) => n.claim.endsWith("PostgreSQL 16"))!;
+    assert.equal(now16.subject, fact.subject); assert.equal(now16.status, "active"); assert.ok(now16.tags.includes("verified"));
+    // lesson (ticket link), confirmed rule only, the user's answer
+    recordLesson("pw1", { kind: "ci", text: "In this repo, run the linter before pushing a branch", source: "PW-7" });
+    const rule = R.proposeRule("pw1", { rule: "Always add a migration for schema changes", from: "chat" });
+    await flushShared();
+    assert.ok(!(await allNotes(be)).some((n) => n.kind === "rule"), "a proposed rule is not shared");
+    R.decideRule("pw1", rule.id, "confirmed");
+    recordDecision({ scope: "global", question: "Which currency do prices use in the shop?", answer: "EUR everywhere", source: "user" });
+    recordDecision({ scope: "global", question: "Which model tier for summaries in the shop?", answer: "small model", source: "agent" });
+    await flushShared();
+    notes = await allNotes(be);
+    const lesson = notes.find((n) => n.kind === "lesson")!;
+    assert.equal(lesson.subject, "lesson ci in this repo run the linter before pushing a branch"); assert.match(lesson.body, /\[\[PW-7\]\]/); assert.match(lesson.body, /\[\[topic-ci\]\]/);
+    assert.ok(notes.some((n) => n.kind === "rule" && n.claim === "Always add a migration for schema changes"));
+    const ans = notes.find((n) => n.kind === "answer")!;
+    assert.match(ans.claim, /currency.*→ EUR everywhere/); assert.ok(ans.tags.some((t) => t.startsWith("qk:")));
+    assert.ok(!notes.some((n) => n.kind === "answer" && /model tier/.test(n.claim)), "an agent's own decision is not the user's answer");
+    // a product document: full text + requirements per section; a private one never leaves this computer
+    const doc = path.join(TMP, "checkout-prd.md");
+    fs.writeFileSync(doc, "# Checkout\n\nUsers must be able to pay with a saved card.\nThe total shall include tax.\n\n# Refunds\n\nRefunds are never paid in cash.\nWho approves refunds above 500 EUR?\n");
+    await addDocument(["pw1"], doc, { title: "Checkout PRD" });
+    const secret = path.join(TMP, "salary-notes.md");
+    fs.writeFileSync(secret, "# Private\n\nThe budget must stay below the agreed amount for contractors.\n");
+    await addDocument(["pw1"], secret, { title: "Private budget", private: true });
+    await flushShared();
+    notes = await allNotes(be);
+    const full = notes.find((n) => n.kind === "doc")!;
+    assert.equal(full.subject, "doc checkout-prd"); assert.match(full.body, /saved card/);
+    const req = notes.find((n) => n.kind === "requirement" && n.source_ref === "Checkout PRD §Checkout")!;
+    assert.ok(req, "requirement note with a § source"); assert.equal(req.source, "document"); assert.match(req.claim, /saved card/); assert.match(req.body, /\[\[doc-checkout-prd\]\]/);
+    assert.ok(notes.some((n) => n.kind === "rule" && n.source_ref === "Checkout PRD §Refunds" && /never paid in cash/.test(n.claim)));
+    assert.ok(notes.some((n) => n.kind === "open" && /approves refunds/.test(n.claim)));
+    assert.ok(!notes.some((n) => /budget|Private budget/.test(`${n.claim} ${n.body}`)), "private document not shared");
+    // a new version replaces the document and the same section's notes (history kept)
+    fs.writeFileSync(doc, "# Checkout\n\nUsers must be able to pay with a saved card or PayPal.\n");
+    await addDocument(["pw1"], doc, { title: "Checkout PRD" });
+    await flushShared();
+    notes = await allNotes(be);
+    assert.equal(notes.filter((n) => n.kind === "doc" && n.status === "active").length, 1);
+    assert.equal(notes.find((n) => n.id === full.id)!.status, "replaced");
+    assert.equal(notes.find((n) => n.id === req.id)!.status, "replaced");
+  } finally { setBackendFactory(); setRunner(undefined); }
+});
+
+test("3.9.3 G1 usefulness rule and links are generic", async () => {
+  const P = await import("../brain/shared/project.js");
+  assert.equal(P.isUseful({ kind: "fact", claim: "ok" }).ok, false);
+  assert.equal(P.isUseful({ kind: "fact", claim: "thanks you" }).ok, false);
+  assert.equal(P.isUseful({ kind: "fact", claim: "https://example.com/x" }).ok, false);
+  assert.equal(P.isUseful({ kind: "fact", claim: "src/app/main.ts" }).ok, false);
+  assert.equal(P.isUseful({ kind: "decision", claim: "Invoices are sent on the first day of the month" }).ok, true);
+  const t = P.linkTargets({ project: "p", kind: "decision", subject: "invoice schedule", claim: "Invoices go out monthly (ABC-42)", said_by: "Jo Doe", tags: ["doc:billing-prd"] });
+  assert.deepEqual(t.sort(), ["ABC-42", "doc-billing-prd", "person-jo-doe", "topic-invoice-schedule"].sort());
+  assert.equal(P.stripMeta("Text\n\nLinks: [[topic-x]]\n\nReplaces [[a-1]]."), "Text");
+});
+
+test("3.9.3 G2: a teammate's notes reach the local Handbook, lessons, rules, docs and answer lookup (read from the cache)", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const { activeFacts } = await import("../brain/handbook.js");
+  const { lessonsBlock } = await import("../brain/lessons.js");
+  const { projectRulesBlock } = await import("../brain/projectRules.js");
+  const { listDocuments } = await import("../brain/docs.js");
+  const { findDecision, questionKey } = await import("../knowledge/decisions.js");
+  const { repo: r, be } = await sharedProject("pw2", "acme__pw2");
+  setBackendFactory(() => be);
+  try {
+    const qk = questionKey("Should cancelled orders show in the list?");
+    const team = [
+      P.factCandidate("architecture", "Payments go through the billing service queue", "teammate scan", "verified"),
+      P.narrativeCandidate("overview", "Team overview written on another computer."),
+      P.lessonCandidate({ kind: "ci", key: "lint first", text: "In this repo, run lint before the unit tests", source: "PW-3", status: "verified" }),
+      P.ruleCandidate("Never log customer e-mail addresses", "team"),
+      P.answerCandidate({ question_key: qk, question: "Should cancelled orders show in the list?", answer: "No, hide them", scope: "global" }),
+      ...P.docCandidates("Billing PRD", "billing-prd", "# Billing\n\nInvoices must be sent monthly.", [{ heading: "Billing", body: "Invoices must be sent monthly." }]),
+    ].map((c) => ({ ...c, project: "acme__pw2", said_by: "tess" }));
+    await be.save(team);
+    const s = await syncProject("pw2", be);
+    assert.equal(s.ok, true, String(s.error));
+    assert.ok(activeFacts(r).some((f) => f.text === "Payments go through the billing service queue" && f.status === "verified"));
+    assert.match(fs.readFileSync(path.join(r, ".ai-workforce", "knowledge", "overview.md"), "utf8"), /Team overview written on another computer/);
+    assert.match(lessonsBlock("pw2"), /run lint before the unit tests/);
+    assert.match(projectRulesBlock("pw2"), /Never log customer e-mail addresses/);
+    assert.ok(listDocuments("pw2").some((d) => d.title === "Billing PRD" && !d.private));
+    const task = createTask({ projectId: "pw2", source: "jira", sourceId: "PW-11", title: "PW-11 order list", kind: "ticket" });
+    await new Promise((x) => setTimeout(x, 50));                                    // the shared lookup module loads in the background
+    const d = findDecision(task.id, "Should cancelled orders show in the list?");
+    assert.equal(d?.answer, "No, hide them"); assert.equal(d?.evidence[0].source, "shared brain");
+    // materializing never writes back (no loop): the backend still has exactly the teammate's notes
+    const { flushShared } = await import("../brain/shared/hook.js");
+    await flushShared();
+    assert.equal((await allNotes(be)).filter((n) => n.said_by !== "tess").length, 0);
+    // a note replaced in the shared brain retires the local fact
+    await be.save([{ ...P.factCandidate("architecture", "Payments go through the billing service queue v2", "teammate", "unverified", "Payments go through the billing service queue"), project: "acme__pw2", said_by: "tess", said_at: new Date(Date.now() + 3 * 86400_000).toISOString() }]);
+    await syncProject("pw2", be);
+    assert.ok(!activeFacts(r).some((f) => f.text === "Payments go through the billing service queue"));
+    assert.ok(activeFacts(r).some((f) => f.text === "Payments go through the billing service queue v2"));
+  } finally { setBackendFactory(); }
+});
+
+test("3.9.3 G3: onboarding reuses the shared Handbook – incremental from the recorded commit, not a full study", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const { onboardProject } = await import("../brain/brain.js");
+  const { repo: r, be } = await sharedProject("pw3", "acme__pw3");
+  setBackendFactory(() => be);
+  const head = g(r, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(r, "api.ts"), "export const x = 1;\n"); g(r, "add", "-A"); g(r, "commit", "-q", "-m", "api");
+  await be.save([P.narrativeCandidate("overview", "Shared overview of the project."), P.narrativeCandidate("architecture", "Shared architecture: one API."),
+    { project: "", kind: "fact", subject: P.STUDIED_SUBJECT, claim: `The Handbook was studied at commit ${head}`, source: "aiw", tags: [`sha:${head}`] }].map((c) => ({ ...c, project: "acme__pw3", said_by: c.subject === P.STUDIED_SUBJECT ? P.STUDIED_BY : "tess" })));
+  const reqs: AgentRequest[] = [];
+  fakeRunner(reqs, { facts: [] });
+  try {
+    const res = await onboardProject("pw3");
+    const onb = reqs.filter((q) => q.agent === "onboarder");
+    assert.equal(onb.length, 1, `mode ${res.mode}, agents ${reqs.map((q) => q.agent).join(",")}`);
+    assert.equal(res.mode, "incremental");
+    assert.match(String(onb[0].prompt), /You studied this repository before/); assert.match(String(onb[0].prompt), /api\.ts/);
+    assert.match(fs.readFileSync(path.join(r, ".ai-workforce", "knowledge", "overview.md"), "utf8"), /Shared overview/);
+    // the new studied commit replaces the old one in the shared brain
+    const { flushShared } = await import("../brain/shared/hook.js");
+    await flushShared();
+    const st = (await allNotes(be)).filter((n) => n.subject === P.STUDIED_SUBJECT && n.status === "active");
+    assert.equal(st.length, 1); assert.ok(st[0].tags.includes(`sha:${g(r, "rev-parse", "HEAD")}`));
+    // switch off → no reuse (a full study when nothing local says otherwise)
+    assert.equal(await (await import("../brain/brain.js")).reuseSharedHandbook("pw3", r) !== undefined, true);
+    saveSettings({ ...structuredClone(DEFAULT_SETTINGS), workflow: { ...DEFAULT_SETTINGS.workflow, v39: { brainOnboardReuse: false } } as any });
+    assert.equal(await (await import("../brain/brain.js")).reuseSharedHandbook("pw3", r), undefined);
+  } finally { saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT_SETTINGS.notifications, primary: "desktop", fallback: ["inbox"], quietHours: "off" } }); setBackendFactory(); setRunner(undefined); }
+});
+
+test("3.9.3 G4: one-time migration – backup copy first, uploads facts / lessons / rules / answers / docs, idempotent", { timeout: 60_000 }, async () => {
+  const P = await import("../brain/shared/project.js");
+  const H = await import("../brain/handbook.js");
+  const R = await import("../brain/projectRules.js");
+  const { repo: r, be } = await sharedProject("pw4", "acme__pw4");
+  process.env.AIW_SHARE_OFF = "1";                                                  // the knowledge exists from before 3.9.3
+  try {
+    H.addFact(r, "standards", "Every endpoint has an integration test", "team");
+    H.setNarrative(r, "architecture", "Two services and a queue between them.");
+    const rule = R.proposeRule("pw4", { rule: "Never commit generated files", from: "chat" }); R.decideRule("pw4", rule.id, "confirmed");
+    const { recordLesson } = await import("../brain/lessons.js");
+    recordLesson("pw4", { kind: "environment", text: "In this repo, start the database container before the tests", source: "PW-1" });
+    fs.mkdirSync(path.join(r, ".ai-workforce", "knowledge", "docs"), { recursive: true });
+    fs.writeFileSync(path.join(r, ".ai-workforce", "knowledge", "docs", "orders.md"), `<!-- aiw-doc: ${JSON.stringify({ title: "Orders PRD", private: false })} -->\n# Orders PRD\n\n# Orders\n\nOrders must be confirmed by e-mail.\n`);
+  } finally { delete process.env.AIW_SHARE_OFF; }
+  setBackendFactory(() => be);
+  try {
+    const m = await P.migrateProject("pw4");
+    assert.equal(m.error, undefined); assert.ok(m.sent >= 5);
+    assert.ok(m.backup && fs.existsSync(path.join(m.backup, "knowledge", "standards.md")) && fs.existsSync(path.join(m.backup, "rules.json")), "backup copy first");
+    assert.ok(fs.existsSync(path.join(r, ".ai-workforce", "knowledge", "standards.md")), "nothing local deleted");
+    for (const k of ["convention", "fact", "rule", "lesson", "doc", "requirement"]) assert.ok((m.byKind[k] ?? 0) >= 1, k);
+    const n1 = (await allNotes(be)).length;
+    assert.match(String(P.migrationDone("pw4")), /^\d{4}-/);
+    assert.match((await P.migrateProject("pw4")).skipped ?? "", /already migrated/);
+    await P.migrateProject("pw4", { force: true });
+    assert.equal((await allNotes(be)).length, n1, "idempotent: a second upload creates nothing new");
+  } finally { setBackendFactory(); }
+});
+
+test("3.9.3 G5: no git-share question and no .claude/aiw export for a project on a team server (unless chosen)", async () => {
+  await sharedProject("pw5", "acme__pw5");
+  assert.equal(GL.gitLayerOffForServer("pw5"), true);
+  assert.equal(await GL.askGitShareOnce("pw5"), false);
+  assert.equal(GL.exportGitLayer("pw5"), undefined);
+  process.env.AIW_V39_OFF = "brainGitShareServerOff";
+  try { assert.equal(GL.gitLayerOffForServer("pw5"), false); assert.equal(await GL.askGitShareOnce("pw5"), true, "old behaviour: asked once"); }
+  finally { delete process.env.AIW_V39_OFF; }
+  GL.setGitShare("pw5", true);
+  assert.equal(GL.gitLayerOffForServer("pw5"), false, "an explicit yes keeps the git layer");
+});
+
+test("3.9.3 switches off: no write-through, no links, no cache refresh, no migration, no graph", async () => {
+  const P = await import("../brain/shared/project.js");
+  const H = await import("../brain/handbook.js");
+  const { flushShared } = await import("../brain/shared/hook.js");
+  const { repo: r, be } = await sharedProject("pw6", "acme__pw6");
+  setBackendFactory(() => be);
+  process.env.AIW_V39_OFF = "brainWriteThrough,brainLinks,brainCacheRead,brainMigrate,brainGraph";
+  try {
+    H.addFact(r, "architecture", "The worker retries failed jobs three times", "scan");
+    await flushShared();
+    assert.equal((await allNotes(be)).length, 0);
+    assert.equal(P.withLinks({ project: "p", kind: "fact", claim: "Some claim with words" }).body, undefined);
+    await be.save([{ ...P.factCandidate("architecture", "A fact from a teammate here", "t"), project: "acme__pw6" }]);
+    await syncProject("pw6", be);
+    assert.ok(!H.activeFacts(r).some((f) => f.text === "A fact from a teammate here"));
+    assert.match((await P.migrateProject("pw6")).skipped ?? "", /switched off/);
+    await assert.rejects(P.graphUrl("pw6"), /switched off/);
+  } finally { delete process.env.AIW_V39_OFF; setBackendFactory(); }
+});
+
+test("3.9.3 integration: REAL memory server + fake GitHub – write-through, hubs, teammate note reaches the local Handbook, graph link opens", { timeout: 120_000 }, async () => {
+  const http = await import("node:http");
+  const { setGithubTokenProvider } = await import("../brain/shared/backend.js");
+  const { flushShared } = await import("../brain/shared/hook.js");
+  const P = await import("../brain/shared/project.js");
+  const H = await import("../brain/handbook.js");
+  const { removeProject } = await import("../core/config.js");
+  const gh = http.createServer((req, res) => {
+    if (req.headers.authorization !== "Bearer tok-ia") { res.writeHead(401); res.end("{}"); return; }
+    if (req.url === "/user") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ login: "iris" })); return; }
+    if (req.url === "/repos/acme/ia-web") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ private: true, permissions: { pull: true, push: true } })); return; }
+    res.writeHead(404); res.end("{}");
+  });
+  await new Promise<void>((x) => gh.listen(0, "127.0.0.1", () => x()));
+  const vault = path.join(TMP, "ia-vault");
+  const out = execFileSync(process.execPath, [path.join(MEMSRV, "cli.js"), "invite", "admin", "--vault", vault], { encoding: "utf8", windowsHide: true });
+  const key = /(aiwm_\S+)/.exec(out)![1];
+  const port = await freePort();
+  const srv = await startServerEnv(vault, port, { GITHUB_API_URL: `http://127.0.0.1:${(gh.address() as net.AddressInfo).port}` });
+  const url = `http://127.0.0.1:${port}`;
+  const r = repo("ia-repo");
+  try {
+    setGithubTokenProvider(() => "tok-ia");
+    resetBackends(); setBackendFactory();
+    upsertProject(normaliseProject({ id: "ia1", local: { path: r }, github: { repo: "acme/ia-web", baseBranch: "main" }, roles: ["fullstack-developer"],
+      brain: { backend: "server", url, auth: "github", space: "acme__ia-web", teamsChats: [], slackChannels: [] } }));
+    const reg = await fetch(`${url}/spaces/register`, { method: "POST", headers: { authorization: "Bearer gh:tok-ia", "content-type": "application/json" }, body: JSON.stringify({ space: "acme__ia-web", repos: ["acme/ia-web"] }) });
+    assert.equal(reg.status, 200);
+    H.addFact(r, "decisions", "Checkout uses Stripe for card payments (IA-5)", "PR #3");
+    await flushShared();
+    const g1 = await (await fetch(`${url}/graph.json?space=acme__ia-web`, { headers: { authorization: `Bearer ${key}` } })).json() as any;
+    const dec = g1.nodes.find((n: any) => n.kind === "decision");
+    assert.ok(dec, "write-through reached the real server"); assert.equal(dec.said_by, "iris");
+    for (const hub of ["acme__ia-web--topic-decisions", "acme__ia-web--IA-5", "acme__ia-web--person-" + P.linkTargets({ project: "", kind: "x", claim: "" } as any).find((t) => t.startsWith("person-"))!.slice(7)]) {
+      assert.ok(g1.nodes.some((n: any) => n.id === hub && n.kind === "hub"), hub);
+    }
+    assert.ok(g1.edges.some((e: any) => e.from === dec.id && e.to === "acme__ia-web--IA-5"));
+    // a teammate (another computer, invite key) adds a lesson; this computer's next sync puts it in the local lessons
+    const save = await fetch(`${url}/save`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ notes: [{ ...P.lessonCandidate({ kind: "ci", key: "e2e first", text: "In this repo, run the e2e smoke test before review", source: "IA-2", status: "verified" }), project: "acme__ia-web", said_by: "tom" }] }) });
+    assert.equal(save.status, 200);
+    const s = await syncProject("ia1");
+    assert.equal(s.ok, true, String(s.error));
+    const { lessonsBlock } = await import("../brain/lessons.js");
+    assert.match(lessonsBlock("ia1"), /run the e2e smoke test before review/);
+    // web graph: a view token link opens with HTTP 200 (the token itself is never printed)
+    const link = await P.graphUrl("ia1");
+    assert.equal(link.space, "acme__ia-web");
+    const page = await fetch(link.url);
+    assert.equal(page.status, 200); assert.match(await page.text(), /Team brain graph/);
+    assert.equal((await fetch(link.url.replace("/graph?", "/graph.json?"))).status, 200);
+  } finally {
+    setGithubTokenProvider(); removeProject("ia1"); resetBackends();
+    await stopServer(srv);
+    await new Promise<void>((x) => gh.close(() => x()));
   }
 });

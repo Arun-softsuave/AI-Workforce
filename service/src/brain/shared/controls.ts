@@ -86,6 +86,8 @@ export interface BrainProjectStatus {
   open: { id: string; claim: string; said_by: string }[]; wrong: { id: string; claim: string; wrong_by?: string }[];
   sources: { id: string; enabled: boolean; lastRun?: string | null; ok?: boolean; detail?: string | null; down?: string }[];
   gitShare?: boolean;
+  /** 3.9.3: when the local knowledge was uploaded (G4), and the cached notes by kind */
+  migrated?: string; byKind?: Record<string, number>;
 }
 
 /** Everything the dashboard Brain section and `aiw brain shared status` show. */
@@ -106,6 +108,8 @@ export async function brainStatus(projectIds = brainProjects(), o: { health?: bo
       wrong: notes.filter((n) => n.status === "wrong").slice(0, 20).map((n) => ({ id: n.id, claim: n.claim, wrong_by: n.wrong_by })),
       sources: SOURCES.map((s) => { const r = rows.find((x) => x.source === s.id); return { id: s.id, enabled: enabled.has(s.id), lastRun: r?.last_run, ok: r ? r.last_ok === 1 : undefined, detail: r?.detail, down: isDown(project, s.id) }; }),
       gitShare: b.gitShare,
+      migrated: (() => { try { return getMeta(`brain.migrated.${project}`) ?? undefined; } catch { return undefined; } })(),
+      byKind: notes.filter((n) => n.status !== "replaced" && n.status !== "wrong").reduce((a, n) => ((a[n.kind] = (a[n.kind] ?? 0) + 1), a), {} as Record<string, number>),
     });
   }
   return out;

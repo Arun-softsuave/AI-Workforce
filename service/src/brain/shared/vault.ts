@@ -154,11 +154,14 @@ export class VaultStore {
         const claim = norm(cand.claim);
         const ids = new Set([...this.notes.keys(), ...changed.keys()]);
         const live = [...ids].map((id) => changed.get(id) || structuredClone(this.notes.get(id)!))
-          .filter((n) => n.project === cand.project && LIVE.has(n.status));
+          .filter((n) => n.project === cand.project && LIVE.has(n.status) && n.kind !== "hub");
         const same = live.find((n) => norm(n.claim) === claim && (!subj || norm(n.subject) === subj));
         if (same) {
           const ref = cand.source_ref || `${cand.source}:${cand.said_by}:${cand.said_at}`;
           if (!same.seen_in.includes(ref) && ref !== same.source_ref) { same.seen_in = [...same.seen_in, ref]; touch(same); }
+          // 3.9.3 (as the server): a repeat may add tags
+          const newTags = (cand.tags || []).filter((t: string) => !(same.tags || []).includes(t));
+          if (newTags.length) { same.tags = [...(same.tags || []), ...newTags].slice(0, 20); touch(same); }
           results.push({ action: "skipped", id: same.id });
           continue;
         }

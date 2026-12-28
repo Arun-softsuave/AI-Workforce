@@ -335,8 +335,12 @@ export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" 
   // brainUpload M7, brainGit M9, brainControls M10, brainSetup M11
   | "brainClient" | "brainTickets" | "brainSources" | "brainReader" | "brainTimer" | "brainUpload" | "brainGit" | "brainControls" | "brainSetup"
   // 3.9.2: brainAutoConnect – every project joins its repository's space on the team server with the user's GitHub sign-in
-  | "brainAutoConnect";
-export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect"];
+  | "brainAutoConnect"
+  // 3.9.3 one shared brain per project: write-through G1, cache reads G2, onboarding reuse G3, migration G4, git layer off
+  // with a server G5, graph links G6, web graph G7, vault watcher G8 (the server's own switch is --no-watch / AIW_MEMORY_WATCH=0)
+  | "brainWriteThrough" | "brainCacheRead" | "brainOnboardReuse" | "brainMigrate" | "brainGitShareServerOff" | "brainLinks" | "brainGraph" | "brainVaultWatch";
+export const V393_BRAIN_KEYS: V39Key[] = ["brainWriteThrough", "brainCacheRead", "brainOnboardReuse", "brainMigrate", "brainGitShareServerOff", "brainLinks", "brainGraph", "brainVaultWatch"];
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
   "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
