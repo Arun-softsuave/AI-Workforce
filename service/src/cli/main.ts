@@ -537,7 +537,8 @@ export async function main(argv: string[]): Promise<number> {
           if (r.ok) progress("brain", "done", r.message);
           out(json ? r : r.message, json); return r.ok ? 0 : 1;
         }
-        out(await S.sharedCommand(verb, pid, a._.slice(4)), json); return 0;
+        // (flags the verbs read as words: sync --full, migrate --force)
+        out(await S.sharedCommand(verb, pid, [...a._.slice(4), ...(a.full ? ["--full"] : []), ...(a.force ? ["--force"] : [])]), json); return 0;
       }
       // 3.9.4 (O3): aiw brain obsidian [project] [--register] – the project's space as its own Obsidian vault (host only)
       if (sub === "obsidian") {
