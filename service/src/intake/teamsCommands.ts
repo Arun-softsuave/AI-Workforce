@@ -55,12 +55,13 @@ export const TEAMS_HELP = [
   "• aiw new – start a fresh conversation",
   "• aiw rules – the project rules I learned from you · aiw rule confirm <id> · aiw rule reject <id>",
   "• aiw waiting – what is waiting on you, and for how long",
+  "• aiw inputs KAN-42 – the links, files and notes you gave for a ticket, and whether each was read",
   "",
   "Or just ask a question, e.g. \"which KAN tickets are in progress?\" or \"where is buyer input validated?\"",
   "(in your own Notes chat, start questions with \"aiw\"). I can read your code, the project Brain, tasks and Jira – I can't change anything.",
 ].join("\n");
 
-export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new", "rule", "rules", "waiting"]);
+export const KNOWN_COMMANDS = new Set(["help", "status", "inbox", "show", "approve", "reject", "answer", "start", "cancel", "resume", "run", "new", "rule", "rules", "waiting", "inputs"]);
 
 /**
  * What a chat message means:
@@ -160,6 +161,17 @@ export async function executeCommand(c: ParsedCommand, who: string): Promise<str
     case "waiting": {
       const W = await import("../engine/waiting.js");
       return W.waitingBlock() || "Nothing is waiting on you.";
+    }
+    // 3.9 (T9): the links, files, folders and notes you gave for a ticket, with whether the session read each
+    case "inputs": {
+      if (!c.ref) return need("a ticket");
+      const UI = await import("../engine/userInputs.js");
+      const { itemForKey } = await import("../conductor/find.js");
+      const t = getTask(c.ref) ?? itemForKey(c.ref);
+      if (!t) return `No task ${c.ref}.`;
+      const rows = UI.inputsView(t.id);
+      if (!rows.length) return `${t.source_ref ?? c.ref}: you gave no links, files or notes for it.`;
+      return `${t.source_ref ?? c.ref} – your inputs:\n${rows.map((r) => `• ${r.label}${r.kind === "text_note" ? "" : ` – ${r.state === "read" ? "✓ read" : r.state === "skipped" ? `✗ skipped${r.why ? ` (${r.why})` : ""}` : "… not read yet"}`}${r.check && !r.check.ok ? ` ⚠️ ${r.check.detail}` : ""}`).join("\n")}`;
     }
     default: return `Unknown command "${c.cmd}". Type "aiw help".`;
   }

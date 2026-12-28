@@ -39,6 +39,8 @@ export interface ToolArgs {
   /** prefs */ key?: string; name?: string; github?: string;
   /** fix_pr */ mode?: "comments" | "ci" | "issues" | "rebase"; /** rebase: you told it to resolve the conflicts itself */ resolveAll?: boolean;
   /** start */ project?: string; takeOver?: boolean; again?: boolean; /** N1–N3, B14: a test plan, stories, a design review or a bug fix */ role?: "qa_plan" | "stories" | "design_review" | "bug"; /** several keys on v2: one per ticket instead of one batch */ separately?: boolean; /** several keys: ONE ordered batch (no word matching needed) */ together?: boolean;
+  /** 3.9 (T4): start / answer / new_request – links, files, folders and notes the owner gave, stored on the ticket */
+  inputs?: { kind: string; url?: string; path?: string; note?: string; forTicket?: string }[];
 }
 export type ToolCall = ConductorCall & { tool: ToolName | "clone_repo"; args: ToolArgs };
 
@@ -232,6 +234,36 @@ async function jiraTextSearch(text: string): Promise<{ key: string; title: strin
 
 /** Start one or more tickets ("plan for KAN-42", "work on KAN-60, KAN-61 and KAN-62", "do the invite email task"). */
 export async function toolStart(args: ToolArgs, ctx: ToolCtx): Promise<ToolResult> {
+  const r = await toolStartInner(args, ctx);
+  if (!Array.isArray(args.inputs) || !args.inputs.length) return r;
+  // 3.9 (T4): the inputs given with the start are checked (safety, exists) and stored on each started ticket
+  try {
+    const keys = [...new Set([...(args.refs ?? []), ...(args.ref ? [args.ref] : [])].flatMap((x) => keysIn(String(x))))];
+    const line = await storeToolInputs(args.inputs, keys, ctx);
+    if (line) return { ...r, reply: [r.reply, line].filter(Boolean).join("\n\n") };
+  } catch (e: any) { audit("service", "inputs.store_failed", undefined, { error: String(e?.message ?? e).slice(0, 200) }); }
+  return r;
+}
+
+/** 3.9 (T2–T4): inputs a tool call carries – validated by code (kinds, secrets, allowed folders), checked, stored. */
+export async function storeToolInputs(raw: NonNullable<ToolArgs["inputs"]>, keys: string[], ctx: Pick<ToolCtx, "who" | "original">): Promise<string> {
+  const UI = await import("../engine/userInputs.js");
+  const U = await import("../intake/understand.js");
+  const v = U.validateUnderstood({ intent: "start", tickets: keys, note: "", inputs: raw.map((i) => ({ kind: i.kind, url: i.url ?? "", path: i.path ?? "", note: i.note ?? "", forTicket: i.forTicket ?? keys[0] ?? "" })), confidence: "high", clarify: "" }, `${ctx.original}\n${keys.join(" ")}`);
+  const safe = UI.safeInputs(v.inputs);
+  const checked = await UI.checkInputs(safe.ok);
+  const stored: { key: string; count: number }[] = [];
+  for (const key of keys) {
+    const mine = checked.filter((i) => (i.forTicket ?? keys[0]) === key);
+    if (!mine.length) continue;
+    const item = taskFor(key);
+    if (item) stored.push({ key, count: UI.addInputs(item.id, mine, { from: "teams", who: ctx.who }).added.length });
+    else await UI.keepPending(key, mine);
+  }
+  return U.inputsReplyLine({ inputs: checked, refused: safe.refused, note: "" }, stored);
+}
+
+async function toolStartInner(args: ToolArgs, ctx: ToolCtx): Promise<ToolResult> {
   let keys = [...new Set([...(args.refs ?? []), ...(args.ref ? [args.ref] : [])].flatMap((r) => keysIn(String(r))))];
   const text = (args.text ?? args.query ?? "").trim();
   // N1–N3: a test plan, user stories or a design review (for a ticket, or from a linked PRD / Figma frame)

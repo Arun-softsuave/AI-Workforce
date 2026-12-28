@@ -547,6 +547,8 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const gaps = cleanList(args?.gaps);
       if (o.requireHandoff) { const h = handoffGate(itemId, "build"); if (h) return reply(h); }
       { const sg = o.phase ? await skillGate(taskId, o.phase()) : undefined; if (sg) return reply(sg); }
+      // 3.9 (T6): every link, file and folder the owner sent in Teams was opened (or skipped with a reason)
+      { const ig = (await import("../../engine/userInputs.js")).inputGate(itemId, "finish"); if (ig) return reply(ig); }
       { const busy = o.ciRunning?.() ?? []; if (busy.length) return reply(`Not yet: ci_checks is still running on ${busy.join(", ")} – wait for its result, then finish.`); }
       const proof = o.ciProof?.();
       if (proof?.refuse) return reply(proof.refuse);

@@ -234,6 +234,8 @@ const ARGS = {
   key: z.string().optional(), name: z.string().optional(), github: z.string().optional(),
   mode: z.enum(["comments", "ci", "issues", "rebase"]).optional(), resolveAll: z.boolean().optional(), project: z.string().optional(),
   takeOver: z.boolean().optional(), again: z.boolean().optional(), role: z.enum(["qa_plan", "stories", "design_review", "bug"]).optional(),
+  // 3.9 (T4): links, files, folders and notes given with a start – stored on the ticket (code checks them)
+  inputs: z.array(z.object({ kind: z.string(), url: z.string().optional(), path: z.string().optional(), note: z.string().optional(), forTicket: z.string().optional() })).optional(),
 };
 const CONDUCTOR_TOOL_DOC: Record<string, string> = {
   find: "Look up tickets by key, Jira link, name or description, PRs, branches and old work. [query]",

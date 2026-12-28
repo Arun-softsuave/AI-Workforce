@@ -369,3 +369,44 @@ test("3.8 data stays out of secrets: the profile records env key NAMES only (no 
   const raw = fs.readFileSync(path.join(paths.projectDir("pn1"), "profile.json"), "utf8");
   assert.doesNotMatch(raw, /postgres:\/\//);
 });
+
+// ------------------------------------------------------------------ C4 (checker tests) / D1 consumers
+
+test("C4: a checker's prompt holds the CI results (counts, passed ids) and run_tests is in its tool list", async () => {
+  const { checkerRequest } = await import("../engine/steps/ticketVerify.js");
+  const { compactToolNames } = await import("../agents/tools/compact.js");
+  const parts = [{ project_id: "p38", worktree: repoDir, data: { leadCi: { ok: true, head: "abcdef1234", counts: { passed: 41, failed: 0 }, passedIds: ["t_limit_ok", "t_limit_over"] } } }];
+  const compact = { testCommand: "npm test", testFiles: [], lintCommands: [], taskId: "x" } as any;
+  const req = checkerRequest("reviewer", { shared: "## ticket", d: {}, parts, checkerTests: true, compact });
+  assert.match(req.prompt, /What the quick CI ran/);
+  assert.match(req.prompt, /"passed":41/);
+  assert.match(req.prompt, /t_limit_over/);
+  assert.match(req.prompt, /run_tests/);
+  assert.match(req.prompt, /Could not check/);
+  assert.deepEqual(req.opts.tools, ["Read", "Grep", "Glob"], "read-only built-in tools");
+  assert.ok(req.opts.compact, "the compact (run_tests) server is given");
+  assert.ok(compactToolNames().some((n) => n.endsWith("run_tests")), "run_tests is one of the compact tools");
+  const off = checkerRequest("reviewer", { shared: "## ticket", d: {}, parts, checkerTests: false });
+  assert.doesNotMatch(off.prompt, /What the quick CI ran/, "switch off: the reviewer gets no CI block");
+  assert.equal(off.opts.compact, undefined);
+});
+
+test("D1: live_verify and preview start the app the way the proven profile says (frontend and backend)", async () => {
+  const { webApp, provenApp } = await import("../engine/screenshots.js");
+  const { withProvenApp } = await import("../engine/localStack.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aiw38-app-"));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "fe", devDependencies: { "@playwright/test": "1", vite: "5" } }));
+  const pr = normaliseProject({ id: "pfe1", jira: { site: "x", keys: ["ZF"] }, github: { repo: "acme/fe", baseBranch: "main" }, local: { path: dir }, roles: ["frontend-developer"] } as any);
+  assert.match(webApp(pr)!.start, /vite preview/, "detected without a profile");
+  PP.recordEntry("pfe1", dir, "appStart", "npm run serve -- --port {port}", { command: "npm run serve", exit: 0 });
+  PP.recordEntry("pfe1", dir, "health", "/healthz", { command: "curl /healthz", exit: 0 });
+  assert.equal(provenApp(pr)!.start, "npm run serve -- --port {port}");
+  assert.equal(webApp(pr)!.start, "npm run serve -- --port {port}", "preview / live_verify use the proven start");
+  const prof = withProvenApp({ role: "backend", language: "node", start: "node old.js", build: "", health: "/", migrate: "", testCommand: "" } as any, pr);
+  assert.equal(prof.start, "npm run serve -- --port {port}");
+  assert.equal(prof.health, "/healthz");
+  process.env.AIW_V38_OFF = "profile";
+  try { assert.match(webApp(pr)!.start, /vite preview/, "switch off: detection again"); } finally { delete process.env.AIW_V38_OFF; }
+  const src = fs.readFileSync(path.join(serviceRoot(), "src", "engine", "localStack.ts"), "utf8");
+  assert.match(src, /withProvenApp\(profileOf\(project\), project\)/, "startBackend reads the profile");
+});

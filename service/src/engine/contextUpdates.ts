@@ -12,7 +12,8 @@ import { getTask, mergeData, type Task } from "./tasks.js";
  * what it means with the skill aiw-context-update. Code never restarts the ticket for such a change.
  */
 
-export type ContextUpdateKind = "ticket_edited" | "criteria_edited" | "jira_comments" | "design_changed" | "new_links" | "connector_back";
+/** 3.9 (T6): user_input – a link, file, folder or note the owner sent in Teams for this ticket while it runs. */
+export type ContextUpdateKind = "ticket_edited" | "criteria_edited" | "jira_comments" | "design_changed" | "new_links" | "connector_back" | "user_input";
 export interface ContextUpdate { kind: ContextUpdateKind; summary: string; file?: string; at: string; deliveredAt?: string }
 
 /** The playbooks whose lead is one Claude session (updates go into it instead of restarting steps). */

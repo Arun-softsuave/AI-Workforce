@@ -1,0 +1,329 @@
+/**
+ * AIW 3.9.0 – Claude understands every Teams message, and what you send reaches the working session. One guard test
+ * (or more) per item T1–T9 of AIW-3.9-Teams-Understanding-Plan.md. Generic fixtures only (no project names).
+ */
+import "./helpers.js";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { v39On, v39Num, V39_KEYS, saveSettings, upsertProject, normaliseProject, DEFAULT_SETTINGS } from "../core/config.js";
+import { createTask, getTask, updateTask } from "../engine/tasks.js";
+import { serviceRoot } from "../core/paths.js";
+import * as UI from "../engine/userInputs.js";
+import * as U from "../intake/understand.js";
+import { recordEvent } from "../engine/sessionEvents.js";
+import { recordLookup } from "../knowledge/research.js";
+import { requiredSources, sourceGate } from "../engine/sourceLedger.js";
+import { fitBudget } from "../engine/briefBudget.js";
+import { briefOf, helperAgents, UI_resumeBlock } from "../engine/steps/claudeLead.js";
+import { survivalBlock } from "../engine/compactState.js";
+import { leadToolHandlers, type LeadHolder } from "../agents/tools/leadTools.js";
+import { framePointersFor } from "../engine/steps/design_check.js";
+import { executeCommand } from "../intake/teamsCommands.js";
+import { itemContext } from "../api/dashboardData.js";
+import { handleChatMessage } from "../intake/teamsIntent.js";
+import { storeToolInputs } from "../conductor/tools.js";
+
+const text = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join("");
+const tick = () => new Promise((r) => setTimeout(r, 30));
+saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT_SETTINGS.notifications, primary: "desktop", fallback: ["inbox"], quietHours: "off" } });
+
+const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "aiw39-repo-"));
+fs.writeFileSync(path.join(repoDir, "package.json"), JSON.stringify({ name: "x" }));
+fs.mkdirSync(path.join(repoDir, "docs", "specs"), { recursive: true });
+const pdf = path.join(repoDir, "docs", "orders-api.pdf");
+fs.writeFileSync(pdf, "%PDF-1.4 fake");
+fs.writeFileSync(path.join(repoDir, "docs", "specs", "a.md"), "# a");
+const folder = path.join(repoDir, "docs", "specs");
+upsertProject(normaliseProject({ id: "p39", jira: { site: "x", keys: ["ZT"] }, github: { repo: "acme/widgets", baseBranch: "main" }, local: { path: repoDir }, roles: ["fullstack-developer"] } as any));
+
+const FIG = "https://www.figma.com/design/FiLeKey123/App?node-id=12-34";
+const FIG2 = "https://www.figma.com/design/OtherKey99/B?node-id=56-78";
+const okDeps: UI.CheckDeps = { figma: async (_f, n) => n !== "99:99", jira: async () => true, githubPr: async () => true, head: async (u) => (/missing/.test(u) ? 404 : 200) };
+UI.setInputCheckDeps(okDeps);
+
+function item(ref: string, data: Record<string, any> = {}, state?: string) {
+  const t = createTask({ projectId: "p39", source: "jira", sourceId: ref, sourceRef: ref, title: "Widget limit", kind: "assigned", data });
+  updateTask(t.id, { playbook: "dev-claude", size: "M", ...(state ? { state } : {}) } as any);
+  return getTask(t.id)!;
+}
+
+// ------------------------------------------------------------------ switches
+
+test("3.9 switches: every item is on by default and AIW_V39_OFF turns one off; numbers have defaults", () => {
+  for (const k of V39_KEYS) assert.equal(v39On(k), true, k);
+  assert.equal(V39_KEYS.length, 9, "one key per item T1–T9");
+  process.env.AIW_V39_OFF = "live,keep";
+  try { assert.equal(v39On("live"), false); assert.equal(v39On("keep"), false); assert.equal(v39On("brief"), true); }
+  finally { delete process.env.AIW_V39_OFF; }
+  assert.equal(v39On("store", { workflow: { v39: { store: false } } }), false);
+  assert.equal(v39Num("x", 7, { workflow: { v39: {} } }), 7);
+});
+
+// ------------------------------------------------------------------ T1 understand
+
+test("T1: Claude's reading keeps every input (Figma, web PDF, local folder, two tickets with their own links); a bare command takes the fast path", async () => {
+  const msg = `start ZT-1, design is ${FIG}, spec at https://example.org/docs/orders-api.pdf and ${folder} – keep the old colours`;
+  U.setUnderstandRunner(async () => ({ intent: "start", tickets: ["ZT-1"], note: "keep the old colours", confidence: "high", clarify: "",
+    inputs: [
+      { kind: "figma", url: FIG, path: "", note: "design", forTicket: "ZT-1" },
+      { kind: "web_pdf", url: "https://example.org/docs/orders-api.pdf", path: "", note: "spec", forTicket: "ZT-1" },
+      { kind: "local_folder", url: "", path: folder, note: "", forTicket: "ZT-1" },
+      { kind: "web_page", url: "https://invented.example.com/x", path: "", note: "", forTicket: "ZT-1" },   // not in the message – dropped
+    ] }));
+  try {
+    const u = await U.understandMessage(msg, {}, { roots: [repoDir] });
+    assert.equal(u.via, "claude");
+    assert.deepEqual(u.tickets, ["ZT-1"]);
+    const kinds = u.inputs.map((i) => i.kind).sort();
+    assert.deepEqual(kinds, ["figma", "local_folder", "text_note", "web_pdf"]);
+    const f = u.inputs.find((i) => i.kind === "figma")!;
+    assert.equal(f.fileKey, "FiLeKey123");
+    assert.equal(f.nodeId, "12:34", "ids come from the link (code), not from the model");
+    assert.ok(!u.inputs.some((i) => /invented/.test(i.url ?? "")), "an invented link is dropped");
+    // two tickets, each with its own link
+    const two = `ZT-2 uses ${FIG} and ZT-3 uses ${FIG2}, start both`;
+    U.setUnderstandRunner(async () => ({ intent: "start", tickets: ["ZT-2", "ZT-3"], note: "", confidence: "high", clarify: "",
+      inputs: [{ kind: "figma", url: FIG, path: "", note: "", forTicket: "ZT-2" }, { kind: "figma", url: FIG2, path: "", note: "", forTicket: "ZT-3" }] }));
+    const u2 = await U.understandMessage(two);
+    assert.deepEqual(u2.inputs.map((i) => [i.forTicket, i.fileKey]), [["ZT-2", "FiLeKey123"], ["ZT-3", "OtherKey99"]]);
+  } finally { U.setUnderstandRunner(undefined); }
+  // fast path: exact one-line commands never go to the model
+  for (const c of ["approve ZT-42", "status", "help", "inbox", "start all", "inputs ZT-1"]) {
+    assert.equal(U.isExactCommand(c), true, c);
+    assert.equal(U.needsUnderstanding(c), false, c);
+  }
+  assert.equal(U.needsUnderstanding(`start ZT-1 ${FIG}`), true);
+});
+
+test("T1: with no model the code reading still keeps the links per ticket; nothing is invented", async () => {
+  const x = UI.extractInputs(`ZT-5 uses ${FIG} and ZT-6 uses ${FIG2}; spec ${pdf}`);
+  assert.deepEqual(x.tickets, ["ZT-5", "ZT-6"]);
+  assert.deepEqual(x.inputs.map((i) => [i.kind, i.forTicket]), [["figma", "ZT-5"], ["figma", "ZT-6"], ["local_file", "ZT-6"]]);
+  const u = await U.understandMessage(`start ZT-5 ${FIG}`);
+  assert.equal(u.via, "code");
+  assert.equal(u.inputs[0].kind, "figma");
+});
+
+// ------------------------------------------------------------------ T2 safety
+
+test("T2: a vague 'ok fine' with two approvals waiting approves nothing; a pasted token and a path outside the allowed folders are refused", () => {
+  const vague = U.riskyActionCheck({ intent: "approve", confidence: "low", tickets: [] }, "ok fine", ["ZT-7", "ZT-9"]);
+  assert.equal(vague.act, false);
+  assert.match((vague as any).ask, /ZT-7/);
+  const unclear = U.riskyActionCheck({ intent: "approve", confidence: "high", tickets: ["ZT-7"] }, "hmm maybe ZT-7", ["ZT-7", "ZT-9"]);
+  assert.equal(unclear.act, false, "no clear yes");
+  assert.match((unclear as any).ask, /Approve ZT-7\? Reply "yes ZT-7"/);
+  assert.equal(U.riskyActionCheck({ intent: "approve", confidence: "high", tickets: ["ZT-7"] }, "yes approve ZT-7", ["ZT-7", "ZT-9"]).act, true);
+  const outside = path.join(os.tmpdir(), "aiw39-outside", "secret-plan.pdf");
+  const s = UI.safeInputs([
+    { kind: "web_page", url: "https://example.org/x?access_token=abcdef1234567890" },
+    { kind: "text_note", note: "use ghp_abcdefghijklmnopqrstuvwxyz0123" },
+    { kind: "local_file", path: outside },
+    { kind: "local_file", path: pdf },
+  ], { roots: [repoDir] });
+  assert.equal(s.ok.length, 1);
+  assert.equal(s.ok[0].path, pdf);
+  assert.equal(s.refused.length, 3);
+  assert.ok(s.refused.some((r) => /outside the folders/.test(r.why)));
+  assert.ok(s.refused.filter((r) => /secret/.test(r.why)).length === 2);
+  assert.ok(!JSON.stringify(s.refused).includes("ghp_abcdefghijklmnop"), "the secret is not repeated");
+});
+
+// ------------------------------------------------------------------ T3 check at once
+
+test("T3: a missing file and a Figma frame that does not exist are reported in the reply; valid ones are confirmed", async () => {
+  const checked = await UI.checkInputs([
+    { kind: "local_file", path: path.join(repoDir, "docs", "nope.pdf") },
+    { ...UI.classifyUrl("https://www.figma.com/design/FiLeKey123/App?node-id=99-99") },
+    { kind: "local_file", path: pdf },
+    { ...UI.classifyUrl(FIG) },
+    { kind: "local_folder", path: folder },
+  ], okDeps);
+  assert.equal(checked[0].check!.ok, false);
+  assert.match(checked[0].check!.detail, /can't open nope\.pdf/);
+  assert.equal(checked[1].check!.ok, false);
+  assert.match(checked[1].check!.detail, /frame 99-99 was not found/);
+  assert.equal(checked[2].check!.ok, true);
+  assert.ok(checked[2].fingerprint, "a local file gets a fingerprint");
+  assert.equal(checked[3].check!.ok, true);
+  assert.match(checked[4].check!.detail, /folder, 1 file/);
+  const line = U.inputsReplyLine({ inputs: checked, refused: [], note: "" }, [{ key: "ZT-1", count: 3 }]);
+  assert.match(line, /With your orders-api\.pdf, Figma frame 12-34/);
+  assert.match(line, /can't open nope\.pdf/);
+  assert.match(line, /frame 99-99 was not found/);
+});
+
+// ------------------------------------------------------------------ T4 store
+
+test("T4: the ticket data and your-instructions.md hold the inputs; the same link again adds nothing; a ticket not created yet keeps them", async () => {
+  const t = item("ZT-10", {}, "AWAITING_START");
+  const first = UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG) }, { kind: "local_file", path: pdf }, { kind: "text_note", note: "Keep the old colours on the header." }], { from: "teams", messageId: "m1" });
+  assert.equal(first.added.length, 3);
+  const data = getTask(t.id)!.data.userInputs as UI.UserInput[];
+  assert.equal(data.length, 3);
+  assert.equal(data[0].from, "teams");
+  assert.equal(data[0].messageId, "m1");
+  assert.ok(data.find((i) => i.kind === "local_file")!.fingerprint, "fingerprint stored");
+  const file = fs.readFileSync(UI.instructionsFile(t.id), "utf8");
+  assert.match(file, /Keep the old colours on the header\./);
+  assert.match(file, /FiLeKey123/);
+  assert.match(file, /orders-api\.pdf/);
+  assert.equal(UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG.replace("www.", "")) }]).added.length, 0, "the same link twice is stored once");
+  // a ticket whose item does not exist yet
+  await UI.keepPending("ZT-11", [{ ...UI.classifyUrl(FIG2), forTicket: "ZT-11" }]);
+  const later = item("ZT-11");
+  const moved = await UI.flushPending("ZT-11", later);
+  assert.equal(moved.length, 1);
+  assert.equal(UI.inputsOf(later.id)[0].fileKey, "OtherKey99");
+  assert.equal((await UI.flushPending("ZT-11", later)).length, 0, "moved once");
+});
+
+test("T4: the Teams message path stores the links, files and note of 'ZT-12 …' on the ticket (the start pattern no longer drops them)", async () => {
+  const t = item("ZT-12", {}, "AWAITING_START");
+  const reply = await handleChatMessage(`ZT-12 please use the compact layout for the list, spec in ${pdf}`, "me");
+  const ins = UI.inputsOf(t.id);
+  assert.ok(ins.some((i) => i.kind === "local_file" && i.path === pdf), JSON.stringify(ins));
+  assert.ok(ins.some((i) => i.kind === "text_note" && /compact layout/.test(i.note ?? "")));
+  assert.match(reply, /orders-api\.pdf/);
+});
+
+test("T4: inputs a start tool call carries are validated (only links the message has) and stored", async () => {
+  const t = item("ZT-13");
+  const line = await storeToolInputs([{ kind: "figma", url: FIG }, { kind: "web_page", url: "https://not-in-the-message.example.com" }], ["ZT-13"], { who: "me", original: `start ZT-13 with ${FIG}` });
+  assert.equal(UI.inputsOf(t.id).length, 1);
+  assert.match(line, /Figma frame 12-34/);
+});
+
+// ------------------------------------------------------------------ T5 brief + required sources
+
+test("T5: the first brief starts with the section; plan approval is refused until the Figma frame and the PDF are read; an oversized brief keeps the section", async () => {
+  const t = item("ZT-20");
+  UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG) }, { kind: "local_file", path: pdf }, { kind: "text_note", note: "Show the limit in the header, not the footer." }]);
+  const lead = getTask(t.id)!;
+  const brief = briefOf(lead, [], "## The ticket\nAdd a widget limit.");
+  const blocks = brief.split("\n\n");
+  assert.match(blocks[0], /^# Ticket/);
+  assert.match(blocks[1], /^## Your instructions from Teams/, "right under the title, before the ticket");
+  assert.ok(brief.indexOf("## Your instructions from Teams") < brief.indexOf("## The ticket"));
+  assert.match(brief, /Your instruction overrides the ticket on this point/);
+  assert.match(brief, /figma_get_design/);
+  assert.match(brief, /Read .*orders-api\.pdf/);
+  const src = await requiredSources(lead);
+  assert.equal(src.filter((s) => s.kind === "user_input").length, 2, "the note is not a source; the frame and the PDF are");
+  const gate1 = await sourceGate(t.id);
+  assert.match(gate1 ?? "", /Figma frame 12-34/);
+  assert.match(gate1 ?? "", /orders-api\.pdf/);
+  recordLookup(t.id, "figma", { frame: "12:34" });
+  recordEvent(t.id, "source_read", { ref: `file:${pdf.replace(/\\/g, "/").toLowerCase()}` });
+  const gate2 = await sourceGate(t.id);
+  assert.doesNotMatch(gate2 ?? "", /your /, "both read");
+  // the size limit never cuts the section
+  const big = `${brief}\n\n## Project knowledge\n${"lorem ipsum ".repeat(20_000)}`;
+  assert.match(fitBudget(big, 2_000).text, /## Your instructions from Teams/);
+});
+
+// ------------------------------------------------------------------ T6 live
+
+test("T6: an input sent while the session runs reaches it as a user_input context update and blocks finish until read", async () => {
+  const t = item("ZT-30", { lead: { sessionId: "s-1", phase: "build" } });
+  updateTask(t.id, { state: "RUNNING" } as any);
+  const pushed: string[] = [];
+  const CU = await import("../engine/contextUpdates.js");
+  CU.setContextPusher((id, txt) => { if (id === t.id) pushed.push(txt); return true; });
+  try {
+    UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG2) }]);
+    await tick();
+    const ups = getTask(t.id)!.data.contextUpdates as { kind: string; summary: string; file?: string }[];
+    assert.ok(ups.some((u) => u.kind === "user_input" && /Figma frame 56-78/.test(u.summary)), JSON.stringify(ups));
+    assert.match(pushed.join("\n"), /Context update \(user input\)/);
+    assert.match(pushed.join("\n"), /your-instructions\.md/);
+  } finally { CU.setContextPusher(undefined); }
+  const holder: LeadHolder = {};
+  const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder });
+  assert.match(text(await h.finish({ summary: "done", criteria: [] })), /Not finished: the user gave 1 input/);
+  assert.equal(holder.outcome, undefined);
+  recordLookup(t.id, "figma_get_design", { frame: "56:78" });
+  assert.match(text(await h.finish({ summary: "done", criteria: [] })), /Recorded/);
+  // a folder counts as read when any file inside it was read (the hook records it)
+  const f = item("ZT-31");
+  UI.addInputs(f.id, [{ kind: "local_folder", path: folder }]);
+  assert.equal(UI.inputReadRef(f.id, "Read", { file_path: path.join(repoDir, "docs", "other.md") }), undefined);
+  const ref = UI.inputReadRef(f.id, "Read", { file_path: path.join(folder, "a.md") });
+  assert.ok(ref);
+  recordEvent(f.id, "source_read", { ref });
+  assert.equal(UI.inputGate(f.id, "finish"), undefined);
+});
+
+// ------------------------------------------------------------------ T7 keep
+
+test("T7: the kept-state block after a compaction and a resume both hold the inputs with their read state", () => {
+  const t = item("ZT-40");
+  UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG) }, { kind: "text_note", note: "Only the backend this time." }]);
+  const kept = survivalBlock(t.id, []);
+  assert.match(kept, /## Your instructions \(from Teams/);
+  assert.match(kept, /Only the backend this time\./);
+  assert.match(kept, /Figma frame 12-34 .*not read yet/);
+  const resumed = UI_resumeBlock(t.id);
+  assert.match(resumed, /Figma frame 12-34/);
+  assert.match(resumed, /Still not opened: Figma frame 12-34/);
+  // a local file that changed since it was given is named
+  const tmp = path.join(repoDir, "docs", "changing.md");
+  fs.writeFileSync(tmp, "v1");
+  const c = item("ZT-41");
+  UI.addInputs(c.id, [{ kind: "local_file", path: tmp }]);
+  fs.writeFileSync(tmp, "version two, longer");
+  assert.match(UI_resumeBlock(c.id), /Changed since the user gave them \(read again\): changing\.md/);
+});
+
+// ------------------------------------------------------------------ T8 helpers + checks
+
+test("T8: the design check picks the user's frame over the searched one; helpers get the inputs for their work; checkers see the note", () => {
+  const t = item("ZT-50", { framePointers: ["- Searched frame → 1:1 (https://www.figma.com/design/SearchKey/?node-id=1-1)"] });
+  UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG) }, { kind: "local_file", path: pdf }, { kind: "text_note", note: "Keep the old colours." }]);
+  const ptrs = framePointersFor(getTask(t.id)!);
+  assert.equal(ptrs[0].nodeId, "12:34", "the user's frame first");
+  assert.equal(ptrs[0].fileKey, "FiLeKey123");
+  assert.ok(ptrs.some((p) => p.nodeId === "1:1"), "the searched frame stays after it");
+  const agents = helperAgents({
+    "frontend-dev": { description: "fe", prompt: "FE" }, "backend-dev": { description: "be", prompt: "BE" }, "design-checker": { description: "dc", prompt: "DC", tools: ["Read"] },
+  }, "work" as any, true, { userInputs: UI.inputsOf(t.id) });
+  assert.match(agents["frontend-dev"].prompt, /Inputs from the user come first/);
+  assert.match(agents["frontend-dev"].prompt, /FiLeKey123/);
+  assert.match(agents["design-checker"].prompt, /FiLeKey123/);
+  assert.match(agents["backend-dev"].prompt, /orders-api\.pdf/);
+  assert.doesNotMatch(agents["backend-dev"].prompt, /FiLeKey123/, "frames go to the UI helpers");
+  assert.match(UI.checkerNoteBlock(getTask(t.id)!), /Keep the old colours\./);
+});
+
+// ------------------------------------------------------------------ T9 visible
+
+test("T9: the context view, the report line and the Teams 'inputs' command list each input with its read state", async () => {
+  const t = item("ZT-60");
+  const ins = UI.addInputs(t.id, [{ ...UI.classifyUrl(FIG) }, { kind: "local_file", path: pdf }, { kind: "local_folder", path: folder }]).added;
+  recordLookup(t.id, "figma", { frame: "12:34" });
+  recordEvent(t.id, "source_skip", { ref: UI.sourceId(ins[2]), detail: "old drafts, not this ticket" });
+  const c = await itemContext(t.id);
+  const states = Object.fromEntries((c as any).userInputs.map((r: any) => [r.label, r.state]));
+  assert.equal(states["Figma frame 12-34"], "read");
+  assert.equal(states["orders-api.pdf"], "unread");
+  assert.equal(states[folder], "skipped");
+  const line = UI.inputsLine(t.id);
+  assert.match(line, /Figma frame 12-34 ✓ read/);
+  assert.match(line, /✗ skipped \(old drafts, not this ticket\)/);
+  const r = await executeCommand({ cmd: "inputs", ref: "ZT-60" }, "me");
+  assert.match(r, /Figma frame 12-34 – ✓ read/);
+  assert.match(r, /orders-api\.pdf – … not read yet/);
+  process.env.AIW_V39_OFF = "visible";
+  try { assert.equal(UI.inputsLine(t.id), ""); } finally { delete process.env.AIW_V39_OFF; }
+});
+
+test("3.9 skill: the understanding instructions live in a lead-kit skill with examples", () => {
+  const f = path.join(serviceRoot(), "..", "lead-kit", "skills", "aiw-understand", "SKILL.md");
+  const s = fs.readFileSync(f, "utf8");
+  assert.match(s, /^---\nname: aiw-understand/);
+  assert.match(s, /## Examples/);
+  assert.match(s, /forTicket/);
+});

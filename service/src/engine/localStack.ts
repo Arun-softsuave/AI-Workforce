@@ -12,6 +12,7 @@ import { logger } from "../core/log.js";
 import * as G from "../git/git.js";
 import { detectCiPipeline, durationSeconds } from "../brain/ciPipeline.js";
 import { profileOf, type TestProfile } from "./testProfile.js";
+import * as PP from "../brain/projectProfile.js";
 import type { SignInCause, KeyCheck } from "./cloudKeys.js";
 import { requireFreeDisk } from "./machine.js";
 import { withSsoKeys } from "./ssoKeys.js";
@@ -715,8 +716,20 @@ export interface Stack { api: string; origin: string; port: number; db: string; 
  * Start a backend (at a commit) on a free port, the way its profile says. Database: the .env one first (shared or
  * local) when its login works, otherwise a temporary one with the schema applied. stop() removes everything it created.
  */
+/**
+ * 3.8 (D1): the proven project profile's app start command and health URL win over the detected test profile – the
+ * backend that live_verify / preview run against starts the way the Mechanic proved it starts here.
+ */
+export function withProvenApp(prof: TestProfile, project: ProjectConfig): TestProfile {
+  try {
+    const start = PP.provenValue(project.id, project.local?.path, "appStart");
+    const health = PP.provenValue(project.id, project.local?.path, "health");
+    return { ...prof, ...(start ? { start } : {}), ...(health ? { health } : {}) };
+  } catch { return prof; }
+}
+
 export async function startBackend(project: ProjectConfig, sha: string, tag: string, log: (s: string) => void = () => {}): Promise<Stack | { error: string }> {
-  const prof = profileOf(project);
+  const prof = withProvenApp(profileOf(project), project);
   const repo = project.local.path;
   const port = await freePort();
   if (!prof.start) return { error: `don't know how to start ${project.id} (set qa.profile.start in projects.yaml)` };

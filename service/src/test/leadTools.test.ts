@@ -1,6 +1,5 @@
 import "./helpers.js";
-// 3.7 behaviour of these tools (the 3.8 ask ladder, skill / source gates and tool clean-up have their own tests in release380.test.ts)
-process.env.AIW_V38_OFF = "askLadder,questionKey,phaseSkills,sourceGate,tools";
+// Runs with every 3.8 item on (the ask ladder, skill / source gates and tool clean-up have their own tests in release380.test.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { leadToolHandlers, leadToolNames, queueLeadMessage, leadTeamsSent, LEAD_SERVER, LEAD_TOOLS_RULE, PLAN_SECTION, type LeadHolder } from "../agents/tools/leadTools.js";
@@ -21,8 +20,9 @@ test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
   assert.equal(names.length, 20);   // 2.6.7: + ci_checks; 3.1: + request_info, flag_situation; 3.3.3: + ci_checks_result; 3.5.1: + accept_failures; 3.7: + requirements_map
-  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "finish", "send_teams", "queue_change"])
+  for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_update", "handoff_note", "finish", "send_teams", "queue_change", "source_skip"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
+  assert.ok(!names.includes("mcp__aiw_lead__design_doc_read"), "3.8 (B3): folded into design_doc_section");
   assert.match(LEAD_TOOLS_RULE, /END YOUR TURN/);
   assert.match(LEAD_TOOLS_RULE, /send_teams/);
   assert.match(LEAD_TOOLS_RULE, /queue_change/);
@@ -35,12 +35,17 @@ test("ask_user records the questions; an empty list is rejected", async () => {
   assert.equal(holder.outcome, undefined);
   await h.ask_user({ questions: ["  ", ""] });
   assert.equal(holder.outcome, undefined);
-  const r = await h.ask_user({ questions: ["Partial refunds?", "Who may refund?"] });
+  // 3.8 (C1): a bare question is refused until the ladder is climbed
+  assert.match(text(await h.ask_user({ questions: ["Partial refunds?", "Who may refund?"] })), /climb the ladder/);
+  assert.equal(holder.outcome, undefined);
+  const lad = { checked: ["ticket", "code"], why_it_matters: "a wrong guess changes the data model" };
+  const r = await h.ask_user({ questions: [{ question: "Partial refunds?", ...lad, options: ["yes", "no"] }, { question: "Who may refund?", ...lad, options: ["admins", "everyone"] }] });
   assert.equal(text(r), "Questions recorded. End your turn now; you will be resumed with the answers.");
-  assert.deepEqual(holder.outcome, { kind: "ask", questions: [{ question: "Partial refunds?", options: [] }, { question: "Who may refund?", options: [] }] });
+  assert.equal((holder as any).outcome?.kind, "ask");
+  assert.deepEqual((holder as any).outcome?.questions?.map((q: any) => q.question), ["Partial refunds?", "Who may refund?"]);
   // 23 Nov (§8): questions keep their options (recommended first) so Teams and the dashboard can offer them
-  await h.ask_user({ questions: [{ question: "Refund limit?", options: ["1000", "500", "none"] }] });
-  assert.deepEqual((holder as LeadHolder).outcome?.questions, [{ question: "Refund limit?", options: ["1000", "500", "none"] }]);
+  await h.ask_user({ questions: [{ question: "Refund limit?", ...lad, options: ["1000", "500", "none"] }] });
+  assert.deepEqual((holder as LeadHolder).outcome?.questions?.map((q: any) => q.options), [["1000", "500", "none"]]);
   assert.match(text(await h.ask_user({ questions: Array.from({ length: 9 }, (_, i) => `q${i}`) })), /at most 8/);
 });
 
@@ -83,7 +88,7 @@ test("finish records summary, criteria and gaps", async () => {
 test("an existing outcome is replaced only by ask or plan", async () => {
   const { holder, h } = mk("LEAD-6");
   await h.finish({ summary: "done", criteria: [] });
-  const r = await h.ask_user({ questions: ["Really?"] });
+  const r = await h.ask_user({ questions: [{ question: "Really?", checked: ["ticket", "code"], why_it_matters: "scope", options: ["yes", "no"] }] });
   assert.match(text(r), /replaces the earlier finish/);
   assert.equal(holder.outcome!.kind, "ask");
   const f = await h.finish({ summary: "done again", criteria: [] });

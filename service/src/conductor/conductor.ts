@@ -37,6 +37,8 @@ const ARGS_SCHEMA = {
     key: { type: "string" }, name: { type: "string" }, github: { type: "string" },
     mode: { type: "string", enum: ["comments", "ci", "issues", "rebase"] }, resolveAll: { type: "boolean" }, project: { type: "string" }, takeOver: { type: "boolean" }, again: { type: "boolean" },
     role: { type: "string", enum: ["qa_plan", "stories", "design_review", "bug"] },
+    // 3.9 (T4): the links, files, folders and notes the owner gave with a start – stored on the ticket (code checks them)
+    inputs: { type: "array", items: { type: "object", properties: { kind: { type: "string" }, url: { type: "string" }, path: { type: "string" }, note: { type: "string" }, forTicket: { type: "string" } }, required: ["kind"], additionalProperties: false } },
   },
   additionalProperties: false,
 };

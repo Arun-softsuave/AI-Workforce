@@ -13,6 +13,8 @@ export function survivalBlock(leadId: string, parts: Task[]): string {
   if (!lead) return "";
   const d = lead.data;
   const out: string[] = ["# Kept across the compaction (from the plugin's records – trust these over your memory)"];
+  // 3.9 (T7): the owner's Teams instructions and links, with whether each was read
+  { const kept = inputsKeptBlock(leadId); if (kept) out.push(kept); }
   try { const R = require_rtm(); if (d.rtm?.rows?.length) out.push(`## Ticket map\n${truncate(R(d.rtm, d), 3000)}`); } catch { /* none */ }
   try {
     const decisions = decisionsOf(leadId);
@@ -37,5 +39,6 @@ export function survivalBlock(leadId: string, parts: Task[]): string {
 // small sync accessors (the modules are already loaded by the lead)
 import { rtmBlock } from "./rtm.js";
 import { decisionsFor } from "../knowledge/decisions.js";
+import { inputsKeptBlock } from "./userInputs.js";
 function require_rtm() { return rtmBlock; }
 function decisionsOf(id: string) { return decisionsFor(id); }

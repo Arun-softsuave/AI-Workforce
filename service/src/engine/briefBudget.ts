@@ -9,7 +9,7 @@ import { estTokens, savePrompt } from "./sessionEvents.js";
 
 /** Lower number = kept longer. Blocks are matched by their heading. */
 const PRIORITY: { re: RegExp; p: number; how?: string }[] = [
-  { re: /^# Ticket|^## (The )?ticket|^## Acceptance|^## The user's answers|^## Feedback|^## Your plan is APPROVED|^## Messages from the user|^<phase_instructions>/i, p: 0 },
+  { re: /^# Ticket|^## Your instructions from Teams|^## (The )?ticket|^## Acceptance|^## The user's answers|^## Feedback|^## Your plan is APPROVED|^## Messages from the user|^<phase_instructions>/i, p: 0 },
   { re: /^## Required sources|^## Repositories|^## Your first job|^## Failures the user accepted|^## Area rules|^## Project rules you gave|^## Changes/i, p: 1 },
   { re: /^## Design document|^## Handoff|^## Figma frames|^## Links|^## Documents linked/i, p: 2, how: "design_doc_section / figma / doc_section" },
   { re: /^## This computer|^## Instruction files|^## CI |^## What .*CI|^## Context manifest|^## How this project runs/i, p: 3, how: "ci_checks_result / Read" },

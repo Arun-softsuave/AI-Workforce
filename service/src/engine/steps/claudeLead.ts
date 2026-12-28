@@ -347,6 +347,7 @@ export function perPhaseSessions(settings: any = loadSettings()): boolean {
 
 /** Does the ticket have Figma frames (the design-checker is offered only then)? */
 async function hasFigmaFrames(lead: Task): Promise<boolean> {
+  if (UI_inputsOf(lead).some((i) => i.kind === "figma")) return true;   // 3.9 (T8): a Figma link the owner sent counts
   try { const { itemFramePointers } = await import("../../knowledge/figma.js"); return itemFramePointers(lead).length > 0; } catch { return false; }
 }
 
@@ -356,7 +357,8 @@ async function hasFigmaFrames(lead: Task): Promise<boolean> {
  */
 export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean,
   opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number; /** 3.3 (B1): each repository's rules card */ rulesCards?: { repo: string; card: string }[];
-    /** 3.4.6 (B5): the repositories' run_tests tools – a helper that must cite a test it ran (criteria, review) can run one */ testTools?: string[] } = {}): Record<string, any> {
+    /** 3.4.6 (B5): the repositories' run_tests tools – a helper that must cite a test it ran (criteria, review) can run one */ testTools?: string[];
+    /** 3.9 (T8): the owner's Teams inputs – each helper gets the ones that matter for its work */ userInputs?: import("../userInputs.js").UserInput[] } = {}): Record<string, any> {
   const readOnly = ["Read", "Grep", "Glob", "Skill"];
   const agents: Record<string, any> = {};
   // 3.2 (Step 4): routine building on sonnet for S/M tickets (one or more repositories – the user's choice, 1 Dec); L keeps
@@ -379,7 +381,8 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     // 3.8 (B4): a short final report (the lead's context pays for every word); (B1) helpers compact earlier
     const reportCap = v38On("helperReports") ? `\n\n${HELPER_REPORT_RULE}` : "";
     const compactAt = mode !== "chat" && v38On("clearTools") ? { autoCompactWindow: HELPER_COMPACT_WINDOW } : {};
-    agents[name] = { description: a.description, prompt: `${a.prompt}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}${reportCap}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}), ...compactAt };
+    const userIn = opts.userInputs?.length ? helperInputsBlock(name, opts.userInputs) : "";
+    agents[name] = { description: a.description, prompt: `${a.prompt}${userIn}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}${reportCap}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}), ...compactAt };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
@@ -768,9 +771,11 @@ async function manifestFor(lead: Task, frames: number): Promise<string> {
   } catch { return ""; }
 }
 
-function briefOf(lead: Task, parts: Task[], context: string): string {
+export function briefOf(lead: Task, parts: Task[], context: string): string {
   return [
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
+    // 3.9 (T5): what the owner sent in Teams – the top section, required sources, never cut by the size limit
+    UI_inputsBlock(lead),
     context,
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     codeStartBlock(lead.data),
@@ -1006,6 +1011,8 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
   return [
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
     "You start a FRESH session for the BUILD phase. The plan conversation is not here on purpose: the whole ticket is below, the approved plan is in the design document, and what the document does not say is in the handoff note. Do not re-read what they already tell you (R8).",
+    // 3.9 (T7): rebuilt from data.userInputs – nothing depends on the earlier session's memory
+    UI_inputsBlock(lead),
     await ticketContext(lead),
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     sizeRule(lead.size),
@@ -1033,6 +1040,18 @@ export function machineRule(freeBytes = os.freemem(), cores = os.cpus().length):
 }
 
 import { takeContextUpdates as CU_take, contextUpdatesBlock as CU_block } from "../contextUpdates.js";
+import { inputsBlock as UI_inputsBlock, inputsKeptBlock, changedInputs, labelOf as UI_label, unreadInputs, helperInputsBlock, inputsOf as UI_inputsOf } from "../userInputs.js";
+/** 3.9 (T7): the inputs part of a resume prompt – the kept list, plus local files that changed since they were given. */
+export function UI_resumeBlock(leadId: string): string {
+  const kept = inputsKeptBlock(leadId);
+  if (!kept) return "";
+  const changed = changedInputs(leadId);
+  const unread = unreadInputs(leadId);
+  return [kept,
+    changed.length ? `Changed since the user gave them (read again): ${changed.map((i) => UI_label(i)).join(", ")}.` : "",
+    unread.length ? `Still not opened: ${unread.map((i) => UI_label(i)).join(", ")} – open them before you continue (finish is refused until each is read or skipped).` : "",
+  ].filter(Boolean).join("\n");
+}
 /** What happened while the session slept – the prompt that resumes it. */
 function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }, parts: Task[] = []): { text: string; seen: typeof seen } {
   const lines: string[] = [`${RESUMED_LINE} Start from what you know (the design document: design_doc_outline then the sections you need; the code notes below; \`git status\` in each folder) – do not re-read code that has not changed – then continue.`];
@@ -1046,6 +1065,8 @@ function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?:
   }
   // 3.6.0-A: Jira edits / comments, Figma changes and new links that arrived while the session was not running
   if (CU_take) { const ups = CU_take(lead.id); if (ups.length && CU_block) lines.push(CU_block(ups)); }
+  // 3.9 (T7, T4): the owner's inputs again on every resume (with what is still unread), and local files that changed
+  { const kept = UI_resumeBlock(lead.id); if (kept) lines.push(kept); }
   const fb = (lead.data.feedback ?? []).slice(seen.feedback);
   if (fb.length) lines.push(`## Feedback / requested changes from the user\n${fb.map((f: string) => `- ${f}`).join("\n")}\nApply this, then continue (ask for plan approval again only if the plan itself changes substantially).`);
   const a = latestApproval(lead.id, "implement_plan");
@@ -1220,7 +1241,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   });
   const { readRulesCard } = await import("../../brain/rulesCard.js");
   const rulesCards = parts.map((p) => ({ repo: p.project_id, card: readRulesCard(p.project_id) ?? "" }));
-  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards, testTools: allowed.filter((n) => /__run_tests$/.test(n)) });
+  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards, testTools: allowed.filter((n) => /__run_tests$/.test(n)), userInputs: UI_inputsOf(lead) });
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
   // Skill: the lead-kit checklists load only when used (without it in the list, dontAsk mode refuses them)
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];

@@ -27,6 +27,7 @@ import { v37On, getProject } from "../../core/config.js";
 import { webApp, captureScreenshots, shotFiles, type Screenshots, type ShotFile } from "../screenshots.js";
 import { itemFramePointers, designCheckInput, figmaReady, type FigmaDeps, type Frame, type FramePointer } from "../../knowledge/figma.js";
 import type { StepCtx, StepResult } from "../steps.js";
+import { userFrames } from "../userInputs.js";
 import { viewportsFor, missingControls, type ProbeResult, type ViewName, type Viewport } from "../viewports.js";
 
 // ------------------------------------------------------------------ the agent (§12c C6)
@@ -92,11 +93,13 @@ export const MAX_DESIGN_ROUNDS = 2;
 
 /** The item's frame pointers; a part also uses the frames in its lead's design document. */
 export function framePointersFor(task: { id: string; data: Record<string, any> }): FramePointer[] {
-  const own = itemFramePointers(task);
   const lead = task.data?.leadId ? getTask(task.data.leadId) : undefined;
-  if (!lead) return own;
-  const out = [...own];
-  for (const p of itemFramePointers(lead)) if (!out.some((x) => x.fileKey === p.fileKey && x.nodeId === p.nodeId)) out.push(p);
+  // 3.9 (T8): the frames the owner sent in Teams come FIRST – ahead of the ticket's and the design-file search
+  const out: FramePointer[] = [];
+  const add = (p: FramePointer) => { if (!out.some((x) => x.fileKey === p.fileKey && x.nodeId === p.nodeId)) out.push(p); };
+  for (const p of userFrames((lead ?? getTask(task.id)) ?? undefined)) add(p);
+  for (const p of itemFramePointers(task)) add(p);
+  if (lead) for (const p of itemFramePointers(lead)) add(p);
   return out;
 }
 

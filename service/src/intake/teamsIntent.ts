@@ -498,6 +498,12 @@ export type MessageContext = TurnContext;
 
 /** Understand and act on one message from the owner in the Teams chat. Returns the reply to post. */
 export async function handleChatMessage(text: string, who: string, ctx: MessageContext = {}): Promise<string> {
+  const T = await import("./understandTurn.js");     // 3.9 (T1–T4): what the message's understanding kept
+  const turn = T.newTurn();
+  return T.finishTurn(await handleChatMessageInner(text, who, ctx, turn), who, turn);
+}
+
+async function handleChatMessageInner(text: string, who: string, ctx: MessageContext, turn: import("./understandTurn.js").TurnInputs): Promise<string> {
   text = plainNumbers(text);                       // "1️⃣" copied back from our message means "1"
   // a test login for the live local app / PR screenshots (SET NAME=value lines, a demo account, qa token): saved in the
   // credential vault and used – before anything else reads the message, so it never reaches a model or a rule
@@ -610,6 +616,9 @@ export async function handleChatMessage(text: string, who: string, ctx: MessageC
     const done = alreadyDecided(text, ctx.quotedItem ?? getFocus());
     if (done) return done;
   } catch { /* the normal path decides */ }
+  // 3.9 (T1–T4): Claude reads the message; every link, file, folder and note is checked and kept on its ticket
+  try { const r = await (await import("./understandTurn.js")).understandFirst(text, who, ctx, turn); if (r) return r; }
+  catch (e: any) { logger.warn("understanding the message failed – the usual path reads it", { error: e.message }); }
   // 3.5.1 (L27/L29): design and document links given for a ticket are attached FIRST, whatever answers the message (the
   // Operator, the link reader, the Conductor) – the facts go with the message, and a reply may only claim those
   let linkFacts: import("../conductor/linkStart.js").MessageLinkFacts | undefined;

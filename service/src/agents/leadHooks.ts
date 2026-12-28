@@ -481,6 +481,8 @@ function recordAudit(ctx: LeadGuardCtx, tool: string, input: any, agent?: string
     if (tool === "Skill") { const name = String(input?.skill ?? input?.command ?? input?.name ?? ""); if (name) E.recordEvent(ctx.taskId!, "skill_loaded", { ref: E.normSkill(name), phase, detail: agent }); return; }
     const src = sourceOfCall(tool, input);
     if (src) E.recordEvent(ctx.taskId!, "source_read", { ref: src, phase, detail: agent });
+    // 3.9 (T5/T6): opening one of the owner's Teams inputs (a file, a file in a given folder, a link) counts as read
+    else void import("../engine/userInputs.js").then((UI) => { const r = UI.inputReadRef(ctx.taskId, tool, input); if (r) E.recordEvent(ctx.taskId!, "source_read", { ref: r, phase, detail: agent }); }).catch(() => undefined);
   }).catch(() => undefined);
 }
 

@@ -4,8 +4,8 @@
  * with a handoff note, fewer continuations, only the helpers a ticket needs, small models for small jobs.
  */
 import "./helpers.js";
-// 3.7 session behaviour (3.8 skill / source gates and the standing PR-care session are tested in release380.test.ts)
-process.env.AIW_V38_OFF = "phaseSkills,sourceGate,prCare,askLadder";
+// Runs with every 3.8 item on (skill / source gates and the standing PR-care session also have tests in release380.test.ts);
+// only the switched-off PR-care rule is pinned, inside its own test.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -198,6 +198,10 @@ test("handoff gate: with one session per phase the plan and the finish wait for 
     // 3.7: the plan also needs a complete ticket map
     assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /ticket map is not complete/);
     await h.requirements_map({ rows: [{ id: "R1", text: "Orders keep a note", kind: "data", criteria: ["A note is saved with the order"] }] });
+    // 3.8 (A1): the phase's required skills are loaded before the plan / finish
+    const { recordEvent } = await import("../engine/sessionEvents.js");
+    const { PHASES } = await import("../agents/phaseSkills.js");
+    for (const s of [...PHASES.plan.required, ...PHASES.build.required]) recordEvent(t.id, "skill_loaded", { ref: s });
     assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /Plan sent for approval/);
     // build phase: finish waits for the build note
     mergeData(t.id, { lead: { phase: "build" } });
@@ -248,7 +252,12 @@ test("fix session: a new fix job starts fresh from the handoff and the fix secti
   assert.match(p, /NOTE/);
   const now = Date.parse("2026-11-25T12:00:00Z");
   assert.equal(reusableFixSession({ data: { lead: { fixSessionId: "fx-1", fixAt: "2026-11-25T11:30:00Z" } } } as any, now), "fx-1", "same job: resumed");
-  assert.equal(reusableFixSession({ data: { lead: { fixSessionId: "fx-1", fixAt: new Date(now - FIX_SESSION_REUSE_MS - 1000).toISOString() } } } as any, now), undefined, "a later job: fresh");
+  const later = { data: { lead: { fixSessionId: "fx-1", fixAt: new Date(now - FIX_SESSION_REUSE_MS - 1000).toISOString() } } } as any;
+  // 3.8 (F1): by default the PR-care session is a standing one – reused for a later job too
+  assert.equal(reusableFixSession(later, now), "fx-1", "a later job: standing session (3.8 prCare)");
+  // pinned on purpose: with prCare switched off the 3.7 rule (a later job starts fresh) must still hold
+  process.env.AIW_V38_OFF = "prCare";
+  try { assert.equal(reusableFixSession(later, now), undefined, "a later job: fresh (prCare off)"); } finally { delete process.env.AIW_V38_OFF; }
   assert.equal(reusableFixSession({ data: { lead: {} } } as any, now), undefined);
 });
 

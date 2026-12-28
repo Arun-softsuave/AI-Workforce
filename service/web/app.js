@@ -448,7 +448,10 @@
     var ph = (c.phases || []).map(function (p) { return '<li>' + esc(p.phase) + ': ' + (p.required.length ? p.required.map(function (r) { return (p.loaded.indexOf(r) >= 0 ? '✓ ' : '✗ ') + esc(r); }).join(', ') : 'none') + '</li>'; }).join('');
     var pr = (c.prompts || []).map(function (p) { return '<li class="mono">' + esc(p.file) + ' <span class="muted">' + esc(p.phase || '') + ' · ~' + Number(p.tokens || 0) + ' tokens · ' + esc(hhmm(p.at)) + '</span></li>'; }).join('');
     var led = (c.ledger || []).slice(0, 15).map(function (l) { return '<li>' + esc(l.target) + ' ' + esc(l.action) + ' <span class="mono">' + esc(l.ref || '') + '</span> – ' + esc(l.result) + '</li>'; }).join('');
+    // 3.9 (T9): what you sent in Teams for this ticket, and whether the session read it
+    var ins = (c.userInputs || []).map(function (x) { return '<li>' + (x.kind === 'text_note' ? '• ' : x.state === 'read' ? '✓ ' : x.state === 'skipped' ? '↷ ' : '✗ ') + esc(x.label) + (x.kind !== 'text_note' && x.target ? ' <span class="mono">' + esc(x.target) + '</span>' : '') + (x.why ? ' <span class="muted">– skipped: ' + esc(x.why) + '</span>' : '') + (x.check && !x.check.ok ? ' <span class="muted">– ⚠️ ' + esc(x.check.detail) + '</span>' : '') + '</li>'; }).join('');
     return '<div><div class="lbl">Context given to Claude</div>' +
+      (ins ? '<div class="muted">Your inputs (from Teams)</div><ul>' + ins + '</ul>' : '') +
       (src ? '<div class="muted">Required sources</div><ul>' + src + '</ul>' : '<div class="muted">No required sources recorded.</div>') +
       '<div class="muted">Skills per phase</div><ul>' + ph + '</ul>' +
       (pr ? '<div class="muted">Prompts sent (saved under the ticket folder: context/prompts)</div><ul>' + pr + '</ul>' : '') +

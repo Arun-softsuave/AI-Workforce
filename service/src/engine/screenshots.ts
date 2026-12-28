@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { getProject, type ProjectConfig } from "../core/config.js";
+import * as PP from "../brain/projectProfile.js";
 import { paths, ensureDir } from "../core/paths.js";
 import { truncate } from "../core/util.js";
 import { audit, db } from "../core/db.js";
@@ -54,6 +55,14 @@ const CONFIG = ".aiw-shots/playwright.config.ts";
 const OUT = ".aiw-shots/out";
 export const CAPTURE_COMMAND = `npx playwright test -c ${CONFIG}`;
 
+/** 3.8 (D1): the app start / build commands the proven profile holds for this project (undefined when none is proven). */
+export function provenApp(project: ProjectConfig): { build?: string; start: string } | undefined {
+  try {
+    const start = PP.provenValue(project.id, project.local?.path, "appStart");
+    return start ? { start } : undefined;
+  } catch { return undefined; }
+}
+
 function readJson(file: string): any { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return undefined; } }
 
 /**
@@ -67,6 +76,10 @@ export function webApp(project: ProjectConfig): { build?: string; start: string 
   const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
   if (!deps["@playwright/test"] && !project.screenshots?.startCommand) return undefined;
   if (project.screenshots?.startCommand) return { build: project.screenshots.buildCommand, start: project.screenshots.startCommand };
+  // 3.8 (D1): the proven project profile (learned and proven by the Mechanic) comes before any detection – used by
+  // preview (screenshots) and live_verify, the same way ci_checks / run_tests use its test command
+  const proven = provenApp(project);
+  if (proven) return proven;
   // the repository's test profile (detected from its own files) knows how this frontend builds and starts
   const prof = profileOf(project);
   if (prof.start && ["frontend", "fullstack"].includes(prof.role) && prof.source === "detected") return { build: prof.build || undefined, start: prof.start };

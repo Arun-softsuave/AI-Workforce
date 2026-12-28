@@ -88,6 +88,8 @@ export interface Settings {
     v37?: Partial<Record<V37Key, boolean>>;
     /** 3.8: "works like a human" items (all default on) plus numbers: briefTokens, remindAfterH, maxCheckerRounds. */
     v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
+    /** 3.9: Teams understanding switches (all on by default), plus inputRoots (extra folders a local path may be in). */
+    v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[] };
     /**
      * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
@@ -291,6 +293,30 @@ export function v38Num(key: string, dflt: number, s?: { workflow?: { v38?: Recor
   if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
   const v = Number(w?.v38?.[key]);
   return Number.isFinite(v) && v > 0 ? v : dflt;
+}
+
+/** 3.9: is one "Claude understands every Teams message" item on (workflow.v39.<key>, default true; AIW_V39_OFF=key1,key2 turns some off)? */
+export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" | "live" | "keep" | "helpers" | "visible";
+export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible"];
+export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
+  if ((process.env.AIW_V39_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  return w?.v39?.[key] !== false;
+}
+/** 3.9: a number setting under workflow.v39 with its default. */
+export function v39Num(key: string, dflt: number, s?: { workflow?: { v39?: Record<string, unknown> } }): number {
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  const v = Number(w?.v39?.[key]);
+  return Number.isFinite(v) && v > 0 ? v : dflt;
+}
+/** 3.9 (T2): extra folders a local path from Teams may be in (workflow.v39.inputRoots), besides the clones and ~/.ai-workforce. */
+export function v39List(key: string, s?: { workflow?: { v39?: Record<string, unknown> } }): string[] {
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  const v = w?.v39?.[key];
+  return Array.isArray(v) ? v.map(String).filter(Boolean) : [];
 }
 
 /** 3.5: "quick" (default) or "full" – see workflow.localCi. */

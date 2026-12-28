@@ -138,6 +138,8 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
   const shared = [
     "## The original ticket",
     S.ticketBlock(ctx.task),
+    // 3.9 (T8): the owner's own instructions – a check does not fail work they asked for
+    (await import("../userInputs.js")).checkerNoteBlock(ctx.task),
     `## The ticket map (every line of the ticket → the criteria that prove it)\n${R.rtmBlock(d.rtm, d)}`,
     S.designDocFor(ctx.task, "integration_check"),
     figma ? `## Figma frames of this ticket (read them with the figma lookup when you need values)\n${figma}` : "",
@@ -154,12 +156,8 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
   const checkerTests = v38On("checkerTests", ctx.settings);
   const compact = checkerTests ? await checkerCompact(parts[0]) : undefined;
   const runOne = async (c: Checker): Promise<Review> => {
-    const extra = c === "criteria" || checkerTests ? `\n\n${evidenceBlock(d, parts)}` : "";
-    const testNote = compact ? "\n\nYou may run targeted tests yourself (run_tests with the test files) to confirm a doubt. \"Could not check\" is allowed only with the exact reason (what you tried and what stopped it)." : "";
-    const r = await ctx.agent("ticket-checker", `${shared}${extra}${fixedNote ? `\n\n${fixedNote}` : ""}\n\n${checkerInstructions(c)}${testNote}`, {
-      cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 40,
-      softMaxTurns: true, ...(compact ? { compact } : {}),
-    });
+    const req = checkerRequest(c, { shared, d, parts, checkerTests, compact, fixedNote });
+    const r = await ctx.agent("ticket-checker", req.prompt, req.opts);
     if (!r.ok) return cleanReview(c, { verdict: "fail", findings: [{ severity: "major", description: `the ${c} checker could not finish (${String((r as any).error ?? "out of turns")}) – not verified` }] }, heads, rounds + 1);
     return cleanReview(c, r.data, heads, rounds + 1);
   };
@@ -186,7 +184,7 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
       }] };
     }
     if (rounds + 1 >= 2 || reopened.length) {
-      const jr = await ctx.agent("verify-judge", J.judgePrompt({ ticket: S.ticketBlock(ctx.task), rounds: history, reopened, ci: evidenceBlock(d, parts) }), {
+      const jr = await ctx.agent("verify-judge", J.judgePrompt({ ticket: [S.ticketBlock(ctx.task), (await import("../userInputs.js")).checkerNoteBlock(ctx.task)].filter(Boolean).join("\n\n"), rounds: history, reopened, ci: evidenceBlock(d, parts) }), {
         cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 30, softMaxTurns: true,
       });
       const judge = jr.ok ? J.cleanJudge(jr.data) : { verdict: "fix" as const, why: "the judge could not run – one more fix round", dismissed: [] as string[] };
@@ -242,6 +240,20 @@ async function sendVerifyFix(ctx: StepCtx, parts: import("../tasks.js").Task[], 
     if (moved) S.reworkPart(p, "Re-check after the session fixed the independent checkers' findings", "prepublish");
   }
   return { status: "wait", state: "WAITING_PARTS", note: `the ticket's session fixed ${blocking.length} verify finding(s) – final checks, then the checkers again (round ${rounds + 1})` };
+}
+
+/** 3.8 (C4): one checker's prompt and session options – read-only tools, the CI facts and (when possible) targeted run_tests. */
+export function checkerRequest(c: Checker, i: {
+  shared: string; d: any; parts: { project_id: string; worktree?: string | null; data: any }[]; checkerTests: boolean;
+  compact?: import("../../agents/tools/compact.js").CompactProfile; fixedNote?: string;
+}): { prompt: string; opts: { cwd: string; dirs: string[]; tools: string[]; maxTurns: number; softMaxTurns: boolean; compact?: import("../../agents/tools/compact.js").CompactProfile } } {
+  const extra = c === "criteria" || i.checkerTests ? `\n\n${evidenceBlock(i.d, i.parts)}` : "";
+  const testNote = i.compact ? "\n\nYou may run targeted tests yourself (run_tests with the test files) to confirm a doubt. \"Could not check\" is allowed only with the exact reason (what you tried and what stopped it)." : "";
+  return {
+    prompt: `${i.shared}${extra}${i.fixedNote ? `\n\n${i.fixedNote}` : ""}\n\n${checkerInstructions(c)}${testNote}`,
+    opts: { cwd: i.parts[0].worktree!, dirs: i.parts.slice(1).map((p) => p.worktree!), tools: ["Read", "Grep", "Glob"], maxTurns: 40,
+      softMaxTurns: true, ...(i.compact ? { compact: i.compact } : {}) },
+  };
 }
 
 /** 3.8 (C4): targeted test tools for a checker – only when the tests need no database (the CI facts cover the rest). */

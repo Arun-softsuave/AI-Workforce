@@ -893,6 +893,8 @@ export async function itemContext(id: string) {
     phases: (["plan", "build", "fix"] as const).map((ph) => ({ phase: ph, required: P.PHASES[ph].required, loaded: P.PHASES[ph].required.filter((x) => loaded.has(x)) })),
     skills: a.skills, prompts: a.prompts, compactions: a.compactions, cleared: a.cleared, helperReports: a.helperReports, reopened: a.reopened,
     ledger: ledgerRows(t.id),
+    // 3.9 (T9): the links, files, folders and notes the owner sent in Teams, each with its read state
+    userInputs: (await import("../engine/userInputs.js")).inputsView(t.id),
   };
 }
 

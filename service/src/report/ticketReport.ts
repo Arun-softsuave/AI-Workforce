@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { contextAudit } from "../engine/sessionEvents.js";
+import { inputsLine } from "../engine/userInputs.js";
 import { ledgerOf } from "../engine/ledger.js";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -387,6 +388,8 @@ export function contextSection(lead: Task): string {
     const bits: string[] = [];
     bits.push(`<p>Skills used: ${skills.length ? esc(skills.join(", ")) : "none recorded"} · sources skipped: ${a.sourcesSkipped.length} · prompts sent: ${a.prompts.length}</p>`);
     if (a.sourcesSkipped.length) bits.push(`<ul>${a.sourcesSkipped.map((x) => `<li class="warn">Not read: ${esc(x.ref)} – ${esc(x.why)}</li>`).join("")}</ul>`);
+    // 3.9 (T9): what you sent in Teams and whether it was read
+    { const line = inputsLine(lead.id); if (line) bits.push(`<p>${esc(line)}</p>`); }
     if (dismissed.length) bits.push(`<p class="warn">Checker findings the independent judge found mistaken:</p><ul>${dismissed.map((f) => `<li>[${esc(f.checker ?? "")}] ${esc(f.description ?? "")} – ${esc(f.why ?? "")}</li>`).join("")}</ul>`);
     if (led.length) bits.push(`<h4>Actions outside this computer</h4><ul>${led.slice(0, 30).map((l) => `<li>${esc(l.at.slice(0, 16).replace("T", " "))} ${esc(l.target)} ${esc(l.action)} <code>${esc(l.ref ?? "")}</code> – ${esc(l.result)}</li>`).join("")}</ul>`);
     return `<h2>How the work was informed</h2>${bits.join("")}`;

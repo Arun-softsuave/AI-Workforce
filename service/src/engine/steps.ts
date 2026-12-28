@@ -3587,6 +3587,8 @@ export const STEPS: Record<string, StepFn> = {
       const dis = (d.verifyDismissed ?? []) as { checker?: string; description?: string; why?: string }[];
       if (dis.length) facts.push(["Dismissed by the judge", dis.slice(0, 5).map((f) => `${f.checker}: ${String(f.description ?? "").slice(0, 100)} (${String(f.why ?? "").slice(0, 100)})`).join("; ")]);
       try { const SL = await import("./sourceLedger.js"); const sk = SL.skippedSources(ctx.task.id); if (sk.length) facts.push(["Sources not read", sk.map((x) => `${x.id} – ${x.why}`).join("; ")]); } catch { /* none */ }
+      // 3.9 (T9): the links and files you sent in Teams, each with whether it was read
+      try { const UI = await import("./userInputs.js"); const line = UI.inputsLine(ctx.task.id); if (line) facts.push(["Your inputs", line.replace(/^Your links: /, "")]); } catch { /* none */ }
     }
     // 3.7 (G-34): other open tickets in the same area – migration clashes, merge conflicts and the merge order
     if (action === "create_pr" && v37On("siblings", ctx.settings)) {
