@@ -3,3 +3,5 @@ service/dist/
 *.log
 .ai-workforce-test/
 .build-*/
+memory-server/dist/
+memory-server/node_modules/
