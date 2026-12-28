@@ -1,0 +1,46 @@
+/**
+ * 3.9 Shared Brain (M4): Slack channels chosen for the project (brain.slackChannels), read by CODE through the Slack
+ * connector's bot token. Only read methods can be called (READ_METHODS); posting is impossible from here.
+ */
+import { getSecret } from "../../../core/secrets.js";
+import { brainOf } from "../backend.js";
+import type { SourceAdapter, SourceItem } from "./types.js";
+
+export const READ_METHODS = new Set(["conversations.history", "conversations.replies", "conversations.info", "users.info"]);
+
+export async function slackRead(method: string, params: Record<string, string>, f: typeof fetch = fetch, token = getSecret("slack.botToken")): Promise<any> {
+  if (!READ_METHODS.has(method)) throw new Error(`refused: ${method} is not a read method`);
+  if (!token) throw new Error("Slack is not connected");
+  const r = await f(`https://slack.com/api/${method}?${new URLSearchParams(params)}`, { headers: { authorization: `Bearer ${token}` } });
+  const j: any = await r.json();
+  if (!j.ok) throw new Error(`Slack ${method}: ${j.error}`);
+  return j;
+}
+
+let fetcher: typeof fetch | undefined;
+/** For tests: replace fetch. */
+export function setSlackFetch(f?: typeof fetch): void { fetcher = f; }
+
+export const slackSource: SourceAdapter = {
+  id: "slack", kind: "slack",
+  enabled: (projectId) => (brainOf(projectId).slackChannels ?? []).length > 0,
+  async listNew(projectId, since) {
+    const chans = brainOf(projectId).slackChannels ?? [];
+    const cur: Record<string, string> = since ? JSON.parse(since) : {};
+    const items: SourceItem[] = [];
+    const names = new Map<string, string>();
+    for (const ch of chans) {
+      const oldest = cur[ch] ?? String(Date.now() / 1000 - 3 * 86400);       // first run: the last 3 days
+      const r = await slackRead("conversations.history", { channel: ch, oldest, limit: "200" }, fetcher ?? fetch);
+      const msgs = (r.messages ?? []).filter((m: any) => m.type === "message" && !m.subtype && m.text).sort((a: any, b: any) => Number(a.ts) - Number(b.ts));
+      for (const m of msgs) {
+        let who = m.user ?? "";
+        if (who && !names.has(who)) { try { const u = await slackRead("users.info", { user: who }, fetcher ?? fetch); names.set(who, u.user?.real_name ?? u.user?.name ?? who); } catch { names.set(who, who); } }
+        who = names.get(who) ?? who;
+        items.push({ id: `${ch}:${m.ts}`, text: String(m.text).slice(0, 4000), said_by: who, said_at: new Date(Number(m.ts) * 1000).toISOString(), source_ref: `slack:${ch}:${m.ts}`, where: `Slack channel ${ch}` });
+        cur[ch] = m.ts;
+      }
+    }
+    return { items, cursor: JSON.stringify(cur) };
+  },
+};

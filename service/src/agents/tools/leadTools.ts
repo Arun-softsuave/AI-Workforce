@@ -5,7 +5,7 @@ import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData, type Task } from "../../engine/tasks.js";
 import { truncate } from "../../core/util.js";
-import { loadSettings, judgmentOn, getProject, v37On, v38On, type Settings } from "../../core/config.js";
+import { loadSettings, judgmentOn, getProject, v37On, v38On, v39On, type Settings } from "../../core/config.js";
 import { diskWatch } from "../../engine/preflight.js";
 import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engine/rtm.js";
 
@@ -55,7 +55,7 @@ export interface LeadToolsOpts {
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["source_skip", "ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation"] as const;
+const TOOL_NAMES = ["source_skip", "ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation", "brain_search"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
@@ -64,6 +64,7 @@ function toolOn(name: string, s: Settings = loadSettings()): boolean {
   if (name === "source_skip" && !v38On("sourceGate", s)) return false;
   if (name === "request_info") return judgmentOn("missingInfo", s);
   if (name === "flag_situation") return judgmentOn("situations", s);
+  if (name === "brain_search") return v39On("brainTickets", s);
   return true;
 }
 
@@ -79,8 +80,7 @@ export const LEAD_TOOLS_RULE = [
   "- report_progress at each milestone: one line, the phase (understand, plan, build, review, verify), rough progress.",
   "- design_doc_outline, then design_doc_section (design_doc_read only for all of it); design_doc_update keeps it current.",
   "- handoff_note before request_plan_approval and finish: the next phase starts FRESH from the design document and this note – only what neither the document nor the code says.",
-  "- brain_note saves a durable project fact or lesson.",
-  "- ci_checks: quick checks on committed code; the full CI runs on GitHub after the PR. Never the whole suite via Bash.",
+  "- brain_note saves a durable project fact or lesson.",  "- ci_checks: quick checks on committed code; the full CI runs on GitHub after the PR. Never the whole suite via Bash.",
   "- save_code_note keeps what you or the explorer found in a repository (files, lines, how it works) for later turns and fixes.",
   "- send_teams writes to the user in Teams: a bold first line, then short bullets, as long as the content needs. When a tool reply contains \"New message from the user\", answer it with send_teams, record any requested change with queue_change, then carry on.",
 ].join("\n");
@@ -399,6 +399,24 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
      * §4 – write back to the Brain: a durable fact about the project (architecture, standards, decisions, glossary,
      * overview) or a lesson. Saved as UNVERIFIED for the team to confirm; never ticket-only details, never secrets.
      */
+    /** 3.9 Shared Brain (M8): the team's notes (decisions, requirements, answers, owners, dates) for this ticket's repositories. */
+    async brain_search(args: any) {
+      const q = String(args?.q ?? args?.query ?? "").trim();
+      if (!q) return reply("brain_search needs the words to search for.");
+      const t = getTask(taskId);
+      if (!t) return reply("No ticket.");
+      const { partsOf } = await import("../../engine/tasks.js");
+      const projects = [...new Set([t.project_id, ...partsOf(t.id).map((p) => p.project_id)])];
+      const { brainSearch } = await import("../../brain/shared/index.js");
+      const { formatNotes } = await import("../../brain/shared/reader.js");
+      const out: string[] = [];
+      for (const pid of projects) {
+        const notes = await brainSearch(pid, q, 8).catch(() => []);
+        if (notes.length) out.push(`${projects.length > 1 ? `${pid}:\n` : ""}${formatNotes(notes)}`);
+      }
+      return reply(out.length ? `${out.join("\n\n")}\n("(not agreed)" = still open in the team; ask before relying on it.)` : `Nothing in the team's notes about "${q}".`);
+    },
+
     async brain_note(args: any) {
       const kind = String(args?.kind ?? "").trim();
       const text = String(args?.text ?? "").trim().replace(/\s+/g, " ");
@@ -695,6 +713,8 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         {}, h.goldfish_review),
       tool("brain_note", "Save one durable project fact or lesson to the repository's Brain (unverified until the team confirms). Not for ticket-only details.",
         { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lesson"]), text: z.string().describe("One or two sentences"), repository: z.string().optional().describe("The repository it is about (needed when the ticket has several)") }, h.brain_note),
+      ...(toolOn("brain_search") ? [tool("brain_search", "Search what the team decided (shared brain: Teams, Slack, call transcripts, earlier tickets) - decisions, requirements, answers, owners, dates. Check it before ask_user.",
+        { q: z.string().describe("Words to search for, e.g. 'refund limit'") }, h.brain_search, { annotations: { readOnlyHint: true } })] : []),
       tool("save_code_note", "Save what is known about the relevant code of one repository (files, lines, how it works). Later turns and fixes start from it; files that change are flagged.",
         { repository: z.string().describe("The repository id"), text: z.string().describe("The findings, with file:line"), files: z.array(z.string()).describe("The relevant files (repository-relative)") }, h.save_code_note),
       tool("design_doc_outline", "The design document's filled sections with what each costs to read. Read this first, then design_doc_section.", {}, h.design_doc_outline, { annotations: { readOnlyHint: true } }),

@@ -1,0 +1,120 @@
+/**
+ * 3.9 Shared Brain (M2): the client the rest of AIW uses. Saves go to the project's backend and fall back to the
+ * outbox when it is down (one alert per outage, M10); reads come from the local cache. Never blocks a ticket.
+ */
+import { v39On, loadProjects } from "../../core/config.js";
+import { getMeta, setMeta, delMeta } from "../../core/db.js";
+import { logger } from "../../core/log.js";
+import { backendFor, brainOf, type BrainBackend } from "./backend.js";
+import { queueSave, replayOutbox, outboxSize } from "./outbox.js";
+import { syncCache, searchCache, mergeIntoCache, cacheNotes, dropPending } from "./cache.js";
+import { hasSecret, validateCandidate, type Candidate, type Note, type SaveResult } from "./notes.js";
+
+export * from "./notes.js";
+export { backendFor, brainOf } from "./backend.js";
+
+/** Projects that have a shared brain set up (projects.<id>.brain). */
+export function brainProjects(): string[] {
+  try { return loadProjects().filter((p) => !!p.brain).map((p) => p.id); } catch { return []; }
+}
+
+export interface SaveOutcome { saved: boolean; queued: number; result?: SaveResult; droppedSecrets: number; error?: string; off?: boolean }
+
+/**
+ * Save candidate notes for a project (automatic – no confirmation). Secrets are dropped here first (and again on the
+ * server); invalid candidates are dropped; the rest go to the backend, or to the outbox when it can't be reached.
+ */
+export async function saveTeamNotes(projectId: string, candidates: Candidate[], be: BrainBackend = backendFor(projectId)): Promise<SaveOutcome> {
+  if (!v39On("brainClient")) return { saved: false, queued: 0, droppedSecrets: 0, off: true };
+  let droppedSecrets = 0;
+  const clean: Candidate[] = [];
+  for (const c of candidates) {
+    const withProject = { ...c, project: projectId };
+    const v = validateCandidate(withProject, "x");
+    if (v.error) continue;
+    if (hasSecret(v.note!)) { droppedSecrets++; continue; }
+    clean.push(withProject);
+  }
+  if (droppedSecrets) logger.warn("shared brain: dropped notes that looked like they contain a secret", { project: projectId, count: droppedSecrets });
+  if (!clean.length) return { saved: false, queued: 0, droppedSecrets };
+  try {
+    await replayOutbox(projectId, (c) => be.save(c)).then((r) => { if (r.error) throw new Error(r.error); });
+    const result = await be.save(clean);
+    upAgain(projectId, "server");
+    if (result.commit) { try { setMeta(`brain.lastCommit.${projectId}`, result.commit); } catch { /* no db */ } }
+    await syncCache(projectId, be).catch(() => {});
+    return { saved: true, queued: 0, result, droppedSecrets: droppedSecrets + (result.droppedSecrets ?? 0) };
+  } catch (e: any) {
+    const queued = queueSave(projectId, clean);
+    await alertDown(projectId, "server", String(e?.message ?? e));
+    // the notes are still visible to this computer's tickets until the sync
+    mergeIntoCache(projectId, clean.map((c, i) => pendingNote(projectId, c, i)));
+    return { saved: false, queued, droppedSecrets, error: String(e?.message ?? e) };
+  }
+}
+
+function pendingNote(projectId: string, c: Candidate, i: number): Note {
+  const at = new Date().toISOString();
+  return { id: `pending-${Date.now()}-${i}`, project: projectId, kind: c.kind as any, status: "active", source: (c.source ?? "ticket") as any, source_ref: c.source_ref ?? "",
+    said_by: c.said_by ?? "", said_at: c.said_at ?? at, subject: c.subject ?? "", claim: c.claim, body: c.body ?? c.claim, seen_in: [], conflicts_with: [], tags: ["pending"], created_at: at, updated_at: at };
+}
+
+/** Replay the outbox and refresh the cache. */
+export async function syncProject(projectId: string, be: BrainBackend = backendFor(projectId)): Promise<{ ok: boolean; sent: number; left: number; changed: number; total: number; error?: string }> {
+  try {
+    const r = await replayOutbox(projectId, (c) => be.save(c));
+    if (r.error) throw new Error(r.error);
+    // drop the pending placeholders: the real notes arrive through the changes feed
+    if (!r.left) dropPending(projectId);
+    const s = await syncCache(projectId, be);
+    upAgain(projectId, "server");
+    return { ok: true, sent: r.sent, left: r.left, changed: s.changed, total: s.total };
+  } catch (e: any) {
+    await alertDown(projectId, "server", String(e?.message ?? e));
+    return { ok: false, sent: 0, left: outboxSize(projectId), changed: 0, total: cacheNotes(projectId).length, error: String(e?.message ?? e) };
+  }
+}
+
+/** Search the team notes: the local cache first; the backend when the cache has nothing yet. */
+export async function brainSearch(projectId: string, q: string, limit = 8): Promise<Note[]> {
+  const hit = searchCache(projectId, q, { limit });
+  if (hit.length || !brainOf(projectId).url) return hit;
+  try { return await backendFor(projectId).search({ q, limit }); } catch { return []; }
+}
+
+// ---------------------------------------------------------------------------- M10: one alert per outage
+
+const downKey = (projectId: string, what: string) => `brain.down.${projectId}.${what}`;
+
+export function isDown(projectId: string, what: string): string | undefined { try { return getMeta(downKey(projectId, what)) ?? undefined; } catch { return undefined; } }
+
+/** Tell the user once that the server (or a source) is down; the outbox keeps the data. */
+export async function alertDown(projectId: string, what: string, error: string): Promise<boolean> {
+  if (isDown(projectId, what)) return false;
+  try { setMeta(downKey(projectId, what), new Date().toISOString()); } catch { return false; }
+  if (!v39On("brainControls")) return false;
+  try {
+    const { notify } = await import("../../notify/router.js");
+    await notify({ kind: "connector_problem", title: `Shared brain: ${what} unreachable (${projectId})`,
+      body: `${error.slice(0, 200)}\nNotes are kept on this computer and sent when it is back. You get no more messages about this until it recovers.`, dedupeKey: `${projectId}.${what}` });
+  } catch { /* best effort */ }
+  return true;
+}
+
+export function upAgain(projectId: string, what: string): void { try { if (getMeta(downKey(projectId, what))) delMeta(downKey(projectId, what)); } catch { /* no db */ } }
+
+// ---------------------------------------------------------------------------- M10: numbers for the check-up and dashboard
+
+export function brainStats(projectId: string, sinceMs = 24 * 3600_000): { fresh: number; updated: number; open: number; wrong: number; total: number } {
+  const since = Date.now() - sinceMs;
+  let fresh = 0, updated = 0, open = 0, wrong = 0;
+  const notes = cacheNotes(projectId).filter((n) => !n.id.startsWith("pending-"));
+  for (const n of notes) {
+    if (n.status === "open") open++;
+    if (n.status === "wrong") wrong++;
+    const c = Date.parse(n.created_at ?? ""), u = Date.parse(n.updated_at ?? "");
+    if (c >= since) fresh++;
+    else if (u >= since) updated++;
+  }
+  return { fresh, updated, open, wrong, total: notes.length };
+}

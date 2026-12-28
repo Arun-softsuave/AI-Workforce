@@ -8,6 +8,7 @@ import { taskNow } from "../api/ops.js";
 import { notify } from "./router.js";
 import { buildDigest } from "../messenger/digest.js";
 import { messengerOn } from "../messenger/messenger.js";
+import { checkupLine as brainCheckupLine } from "../brain/shared/controls.js";
 
 /**
  * Daily check-up (settings.workflow.checkupTime, default 10:00 local time): one message with everything that is
@@ -57,6 +58,8 @@ export function buildCheckup(now = new Date()): { title: string; body: string } 
     ? `🔌 Connections: ${broken.map((c) => `${c.provider} ${c.status}`).join(", ")} – reconnect with \`aiw connect <name>\`.`
     : `🔌 Connections: ${conns.map((c) => c.provider).join(", ") || "none"} – all OK.`);
   if (failedMsgs) sections.push(`📭 ${failedMsgs} message(s) could not be delivered in the last 24 h.`);
+  // 3.9 Shared Brain (M10): one line – what the team brain learned in the last 24 h
+  try { const line = brainCheckupLine(); if (line) sections.push(line); } catch { /* no shared brain */ }
   sections.push(waiting.length ? "Reply here to approve or answer – start with the ticket when several are waiting (e.g. \"KAN-42 1\")." : "Say \"plan for KAN-42\" or describe new work to start something.");
   return { title: `☀️ Daily check-up – ${localDate(now, loadSettings().profile.timezone)}`, body: sections.join("\n\n") };
 }

@@ -589,6 +589,20 @@ export function implementerAllow(testCmd?: string, extra: string[] = []): string
   return allow;
 }
 
+/**
+ * 3.9 Shared Brain (M9): right before the push, commit .claude/aiw/ on the ticket's PR branch (never a separate branch
+ * or push); not set up yet → the one-time question is sent instead. Recorded like the other plugin commits after the
+ * approval. Never fails the publish.
+ */
+export async function gitLayerOnPrBranch(ctx: StepCtx, projectId: string, wt: string): Promise<void> {
+  try {
+    const GL = await import("../brain/shared/gitLayer.js");
+    if (GL.gitShareOf(projectId) === undefined) { if (getProject(projectId)?.brain) await GL.askGitShareOnce(projectId); return; }
+    const c = await GL.commitGitLayer(projectId, wt, jiraKey(ctx.task) || "");
+    if (c) ctx.save({ gitLayerAfterApproval: c });
+  } catch (e: any) { logger.warn("shared code knowledge not committed", { project: projectId, error: e?.message }); }
+}
+
 /** Commit with the team's message convention (e.g. "feat(buyer): validate input length KAN-42"). */
 export function commitWithConvention(ctx: StepCtx, wt: string, summary: string, typeOverride?: string, opts: { trackedOnly?: boolean } = {}): void {
   const files = G.changedFiles(wt, ctx.task.data.baseSha ?? "HEAD~1");
@@ -3653,6 +3667,8 @@ export const STEPS: Record<string, StepFn> = {
     { const { screenshotsForPr } = await import("./screenshots.js"); const wait = await screenshotsForPr(ctx); if (wait) return wait; }
     // approved → the planned recorded results are re-recorded now, last thing before the push
     { const wait = await P.acceptWithPrNow(ctx, wt, a.approver ?? "you"); if (wait) return wait; }
+    // 3.9 Shared Brain (M9): the shared code knowledge (.claude/aiw/) rides on this PR branch – only after the one-time yes
+    await gitLayerOnPrBranch(ctx, ctx.project.id, wt);
     try { G.pushBranch(wt, repo, ctx.task.branch!, gh.gitAuthHeader()); }
     catch (e: any) {
       // I2: someone (you) pushed to this branch meanwhile – my unpushed commits go ON TOP of yours, then a normal push;
@@ -4018,6 +4034,12 @@ export const STEPS: Record<string, StepFn> = {
       const wait = await acceptWithPrNow(partCtx, it.part.worktree!, a.approver ?? "you");
       if (wait) return wait;
       it.part = getTask(it.part.id) ?? it.part;                  // its PR text now says the results were re-recorded
+    }
+    // 3.9 Shared Brain (M9): each part's shared code knowledge rides on its own PR branch (after the one-time yes)
+    for (const it of items) {
+      const partCtx: StepCtx = { ...ctx, task: getTask(it.part.id) ?? it.part, project: it.project } as StepCtx;
+      partCtx.save = (patch) => { partCtx.task = mergeData(it.part.id, patch); return partCtx.task; };
+      await gitLayerOnPrBranch(partCtx, it.project.id, it.part.worktree!);
     }
     // F9: every repository is pushed BEFORE any PR is opened – a refused push stops with one clear message and no half-done pair
     const pushed: string[] = [];

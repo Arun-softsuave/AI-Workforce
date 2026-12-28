@@ -157,7 +157,7 @@ export function onlyAcceptedSinceApproval(t: Pick<Task, "data">, approvedHead: s
  */
 export function onlyOursSinceApproval(t: Pick<Task, "data">, approvedHead: string | null | undefined, wt: string): boolean {
   if (!approvedHead) return false;
-  const links = [t.data?.baseAfterApproval, t.data?.acceptWithPrDone].filter((x): x is { from: string; to: string } => !!x?.from && !!x?.to);
+  const links = [t.data?.baseAfterApproval, t.data?.acceptWithPrDone, t.data?.gitLayerAfterApproval].filter((x): x is { from: string; to: string } => !!x?.from && !!x?.to);
   let at = approvedHead;
   for (let pass = 0; pass < 2; pass++) for (const l of links) if (l.from === at) at = l.to;
   return at !== approvedHead && G.headSha(wt) === at;

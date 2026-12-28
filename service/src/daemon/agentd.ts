@@ -2,7 +2,7 @@ import { pruneChat } from "../notify/chatLog.js";
 import fs from "node:fs";
 import { paths, ensureBaseDirs } from "../core/paths.js";
 import { db, audit } from "../core/db.js";
-import { loadSettings } from "../core/config.js";
+import { loadSettings, v39On, v39Num } from "../core/config.js";
 import { logger, logToConsole } from "../core/log.js";
 import { randomToken, nowIso } from "../core/util.js";
 import { writeRuntime, clearRuntime, readRuntime, pidAlive, serviceAlive, VERSION } from "../core/runtime.js";
@@ -50,7 +50,7 @@ async function main(): Promise<void> {
   });
   slack.start().catch(() => {});
 
-  let lastPoll = 0, lastLoop = Date.now(), lastHousekeeping = 0, lastGraph = 0, lastBatch = 0, lastEnvCheck = 0, lastFigma = 0, lastTeam = 0, lastKnowledge = 0;
+  let lastPoll = 0, lastLoop = Date.now(), lastHousekeeping = 0, lastGraph = 0, lastBatch = 0, lastEnvCheck = 0, lastFigma = 0, lastTeam = 0, lastKnowledge = 0, lastBrain = 0;
   let scopeDigestDay = "";
   // Code graphs (Graphify): installed once in the background, then refreshed when a repository moves – no AI tokens.
   void (async () => {
@@ -93,6 +93,12 @@ async function main(): Promise<void> {
     } catch (e: any) { logger.warn("daily check-up failed", { error: e.message }); }
     if (now - lastHousekeeping > 3_600_000) { lastHousekeeping = now; try { await runTimed("Housekeeping", () => { housekeeping(); pruneChat(); }); } catch { /* ignore */ } }
     if (now - lastGraph > 15 * 60_000) { lastGraph = now; void import("../brain/graph.js").then((G) => runTimed("Graph refresh", () => G.refreshGraphs())).catch(() => {}); }
+    // 3.9 Shared Brain (M6): the team-talk reader – every workflow.v39.brainReadMin minutes (default 20); it skips while
+    // work is paused for the usage limit and for projects with no sources (inside readAllProjects)
+    if (v39On("brainTimer") && now - lastBrain > v39Num("brainReadMin", 20) * 60_000) {
+      lastBrain = now;
+      void import("../brain/shared/reader.js").then((R) => runTimed("Brain reader", () => R.readAllProjects())).catch((e) => logger.warn("brain reader failed", { error: e?.message }));
+    }
     if (now - lastBatch > 5 * 60_000) {
       lastBatch = now;
       void import("../agents/batch.js").then(async (B) => {
@@ -176,6 +182,7 @@ function registerTimers(s: ReturnType<typeof loadSettings>): void {
     registerTimer("Digest", s.workflow?.checkupTime ? `daily ${s.workflow.checkupTime}` : "daily", "One summary message in Teams");
     registerTimer("Housekeeping", 3_600_000, "Tidies old data");
     registerTimer("Graph refresh", 15 * 60_000, "Re-reads repositories that changed");
+    if (v39On("brainTimer", s as any)) registerTimer("Brain reader", v39Num("brainReadMin", 20, s as any) * 60_000, "Shared brain: new team decisions from the chosen Teams chats, Slack channels and transcripts");
     registerTimer("Environment re-check", 5 * 60_000, "Restarts work that waited for the local setup to be fixed");
     registerTimer("Figma watch", s.limits.pollMinutes * 60_000, "Design changes in the Figma frames of active work");
     registerTimer("Team check", "weekly", "Who joined or went quiet on your repositories");

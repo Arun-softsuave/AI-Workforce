@@ -257,6 +257,21 @@ export async function pollTeamsCommands(force = false): Promise<number> {
         handled++;
         continue;
       }
+      // 3.9 Shared Brain (M10): "brain wrong <id|text>", "brain undo last", "brain show <topic>", "brain share yes|no <p>";
+      // (M7) "transcript for <project>" with the transcript file(s) attached
+      {
+        const C = await import("../brain/shared/controls.js");
+        const T = /^\s*(?:aiw\s+)?transcripts?\s+for\s+(\S+)/i.exec(m.text);
+        const r = C.BRAIN_COMMAND.test(m.text) ? await C.brainCommand(m.text, who)
+          : T ? await transcriptFromTeams(client, chat, nm, T[1], who) : undefined;
+        if (r) {
+          try { recordReceived(nm, {}); } catch { /* history is best effort */ }
+          try { await send(r); } catch { /* best effort */ }
+          audit(`user:${who}`, "brain.command", undefined, { text: m.text.slice(0, 80) });
+          handled++;
+          continue;
+        }
+      }
       // test credentials (SET AWS_…=… lines, a test account): saved and used BEFORE any quote / question routing –
       // 19 Nov: a reply that quoted the "please send fresh AWS keys" message was taken as an answer to an already
       // answered question ("was already answered. Change it?") and the keys never reached the vault
@@ -418,6 +433,36 @@ async function saveMessageInputs(client: TeamsPersonalClient, chat: string, msg:
   });
   audit("service", "input.saved", itemId, { saved: r.saved.length, refused: r.refused.length });
   return [r.confirmation, ...new Set(notes)].join("\n");
+}
+
+/**
+ * 3.9 Shared Brain (M7): "transcript for <project>" with .txt/.vtt/.srt/.md files attached – each file is kept in the
+ * inputs table (kind "transcript") and queued for the brain reader as a transcript source.
+ */
+export async function transcriptFromTeams(client: Pick<TeamsPersonalClient, "readAttachment">, chat: string, msg: InboundMessage, project: string, who: string): Promise<string> {
+  const { v39On, getProject } = await import("../core/config.js");
+  if (!v39On("brainUpload")) return "Transcript upload is switched off (workflow.v39.brainUpload).";
+  const p = getProject(project);
+  if (!p) return `No project called ${project}.`;
+  const atts = ((msg as any).attachments ?? []) as { index: number; kind: string; name: string }[];
+  const files = atts.filter((a) => a.kind === "file");
+  if (!files.length) return `Attach the transcript (.txt, .vtt, .srt or .md) to the same message: "transcript for ${project}".`;
+  if (!client.readAttachment) return "I can't read files with this Teams connection yet.";
+  const { addTranscript, TRANSCRIPT_EXTS } = await import("../brain/shared/sources/transcript.js");
+  const { saveTranscriptInput } = await import("../brain/shared/upload.js");
+  const done: string[] = [];
+  for (const f of files) {
+    const ext = path.extname(f.name).toLowerCase();
+    if (!TRANSCRIPT_EXTS.includes(ext)) { done.push(`${f.name}: skipped (use ${TRANSCRIPT_EXTS.join(", ")})`); continue; }
+    try {
+      const a = await client.readAttachment(chat, msg.id, f.index);
+      const text = Buffer.from(a.bytes).toString("utf8");
+      const r = addTranscript(p.id, f.name, text, who);
+      saveTranscriptInput(p.id, f.name, text, msg.id);
+      done.push(`${f.name}: ${r.chunks} part(s) queued`);
+    } catch (e: any) { done.push(`${f.name}: ${String(e?.message ?? e).slice(0, 120)}`); }
+  }
+  return `**Transcript for ${p.id}**\n${done.map((d) => `- ${d}`).join("\n")}\nThe brain reader turns it into team notes on its next run.`;
 }
 
 /** The small "image-describer" agent: what the picture shows and any error text (data, not instructions). */

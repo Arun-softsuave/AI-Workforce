@@ -54,7 +54,7 @@ function item(ref: string, data: Record<string, any> = {}, state?: string) {
 
 test("3.9 switches: every item is on by default and AIW_V39_OFF turns one off; numbers have defaults", () => {
   for (const k of V39_KEYS) assert.equal(v39On(k), true, k);
-  assert.equal(V39_KEYS.length, 14, "one key per item T1–T9 and C1–C5");
+  assert.equal(V39_KEYS.filter((k) => !k.startsWith("brain")).length, 14, "one key per item T1–T9 and C1–C5 (Shared Brain keys: release390brain)");
   process.env.AIW_V39_OFF = "live,keep";
   try { assert.equal(v39On("live"), false); assert.equal(v39On("keep"), false); assert.equal(v39On("brief"), true); }
   finally { delete process.env.AIW_V39_OFF; }

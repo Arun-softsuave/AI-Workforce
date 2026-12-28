@@ -109,6 +109,19 @@ r("POST", /^\/api\/rules\/([^/]+)\/remove$/, async (m) => (await import("./ops.j
 r("GET", /^\/api\/explain\/([^/]+)$/, async (m) => (await import("./ops.js")).explainItem(decodeURIComponent(m[1])));
 r("GET", /^\/api\/items$/, async (_m, _b, u) => (await import("./ops.js")).itemsTree({ all: u.searchParams.get("all") === "1", root: u.searchParams.get("ref") ?? undefined }));
 r("GET", /^\/api\/cost$/, (_m, _b, u) => cost(Number(u.searchParams.get("days") ?? 7)));
+// 3.9 Shared Brain: transcript upload (M7, the page reads the file in the browser), status / sync / controls (M10)
+r("POST", /^\/api\/brain\/transcript$/, async (_m, b) => (await import("../brain/shared/upload.js")).uploadTranscript(b, "dashboard"));
+r("GET", /^\/api\/brain\/shared\/status$/, async (_m, _b, u) => ({ projects: await (await import("../brain/shared/controls.js")).brainStatus(undefined, { health: u.searchParams.get("health") !== "0" }) }));
+r("POST", /^\/api\/brain\/shared\/sync$/, async (_m, b) => {
+  const S = await import("../brain/shared/index.js");
+  const ids = b.project ? [String(b.project)] : S.brainProjects();
+  return { results: await Promise.all(ids.map(async (id) => ({ project: id, ...(await S.syncProject(id)) }))) };
+});
+r("POST", /^\/api\/brain\/shared\/read$/, async (_m, b) => {
+  const R = await import("../brain/shared/reader.js");
+  return { runs: b.project ? await R.runReader(String(b.project)) : await R.readAllProjects() };
+});
+r("POST", /^\/api\/brain\/shared\/command$/, async (_m, b) => ({ reply: (await (await import("../brain/shared/controls.js")).brainCommand(String(b.text ?? ""), "dashboard")) ?? "Not a brain command." }));
 r("GET", /^\/api\/brain\/([^/]+)$/, (m) => ({ summary: brainSummary(m[1]) }));
 r("POST", /^\/api\/brain\/([^/]+)\/ask$/, (m, b) => ({ answer: askBrain(m[1], String(b.q ?? "")) }));
 r("POST", /^\/api\/brain\/([^/]+)\/rebuild$/, (m) => { refreshProject(m[1]); return { ok: true }; });

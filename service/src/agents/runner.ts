@@ -31,6 +31,21 @@ export interface AgentRequest {
   effort?: Effort;
   /** Give the agent the compact run_tests / run_lint / git_diff_stat tools for its worktree (needs cwd). */
   compact?: import("./tools/compact.js").CompactProfile;
+  /**
+   * 3.9 Shared Brain (M5): extra MCP servers for this run – `allow` are the only tool names auto-approved, `deny` are
+   * passed as disallowed tools, and `guard` runs before every tool call (a returned reason refuses the call).
+   */
+  mcp?: { servers: Record<string, unknown>; allow: string[]; deny?: string[]; guard?: (tool: string, input: Record<string, unknown>) => string | undefined };
+}
+
+/** The SDK hooks option that runs a guard before every tool call (refusals are code, not advice). */
+export function mcpGuardHooks(guard: (tool: string, input: Record<string, unknown>) => string | undefined): Record<string, unknown> {
+  const pre = async (input: any) => {
+    const reason = guard(String(input?.tool_name ?? ""), (input?.tool_input ?? {}) as Record<string, unknown>);
+    if (!reason) return {};
+    return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: reason } };
+  };
+  return { PreToolUse: [{ hooks: [pre] }] };
 }
 
 export interface AgentResult {
@@ -147,8 +162,11 @@ export class ClaudeSdkRunner implements Runner {
         compactNames = C.compactToolNames();
         compactRule = `\n\n${C.COMPACT_RULE}`;
       }
+      // 3.9 Shared Brain (M5): extra MCP servers with ONLY the tool names code allowed (read/search), the denied ones
+      // listed as disallowed, and a guard on every call
+      if (req.mcp) mcpServers = { ...(mcpServers ?? {}), ...req.mcp.servers };
       // a stable prompt prefix keeps the cache warm (§9.1.7): no times or ids in the system prompt, tools always in the same order
-      const allowed = [...sorted(req.allow ?? req.tools ?? []), ...sorted(lookupNames), ...sorted(compactNames)];
+      const allowed = [...sorted(req.allow ?? req.tools ?? []), ...sorted(lookupNames), ...sorted(compactNames), ...sorted(req.mcp?.allow ?? [])];
       const turns = opts.maxTurns ?? (req.tools?.length ? 40 : lookupNames.length ? 12 : 3);
       // An agent that works with tools keeps its session, so running out of turns CONTINUES the same conversation
       // (everything it read and changed is kept) instead of starting again from nothing on the next retry.
@@ -178,6 +196,8 @@ export class ClaudeSdkRunner implements Runner {
             env,
             // stopping the agent (pause, cancel, timeout) stops everything it started too – no orphaned test runs
             spawnClaudeCodeProcess: spawnAgentProcess,
+            ...(req.mcp?.deny?.length ? { disallowedTools: sorted(req.mcp.deny) } : {}),
+            ...(req.mcp?.guard ? { hooks: mcpGuardHooks(req.mcp.guard) } : {}),
           } as any,
         });
         let result: any; let sessionId: string | undefined;

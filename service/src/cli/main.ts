@@ -524,6 +524,21 @@ export async function main(argv: string[]): Promise<number> {
     }
 
     case "brain": {
+      // 3.9 Shared Brain (M11): aiw brain shared setup|status|sync|search|read <project>
+      if (sub === "shared") {
+        const S = await import("../brain/shared/setup.js");
+        const verb = third ?? "status";
+        const pid = a._[3];
+        if (verb === "setup") {
+          if (!pid) { out("Usage: aiw brain shared setup <project> [--backend server|git|local] [--url U] [--teams-mcp-url U] [--teams-chats a,b] [--slack-channels c1,c2] [--git-share yes|no] [--yes]", json); return 1; }
+          const rl = await import("node:readline/promises");
+          const ask = async (q: string) => { const i = rl.createInterface({ input: process.stdin, output: process.stdout }); try { return await i.question(q); } finally { i.close(); } };
+          const r = await S.sharedSetup(pid, a, { ask, askHidden: (q) => readStdin(q), say: (t) => console.log(t) });
+          if (r.ok) progress("brain", "done", r.message);
+          out(json ? r : r.message, json); return r.ok ? 0 : 1;
+        }
+        out(await S.sharedCommand(verb, pid, a._.slice(4)), json); return 0;
+      }
       const id = third;
       if (!id && sub !== "list") { out("Usage: aiw brain onboard|confirm|show|ask|rebuild <project>", json); return 1; }
       if (sub === "onboard") {

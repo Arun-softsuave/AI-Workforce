@@ -14,7 +14,7 @@ import path from "node:path";
 import type { AgentDef } from "../agents/catalog.js";
 import type { StepCtx, StepResult } from "./steps.js";
 import { serviceRoot, paths } from "../core/paths.js";
-import { v38On } from "../core/config.js";
+import { v38On, v39On } from "../core/config.js";
 import { contextAudit, eventsOf } from "./sessionEvents.js";
 import { saveProjectAnswer } from "./askLadder.js";
 import { proposeRule } from "../brain/projectRules.js";
@@ -32,8 +32,10 @@ export const RETRO_AGENT: AgentDef = {
       rules: arr({ repo: str, rule: str, from: str }),
       projectAnswers: arr({ question: str, answer: str }),
       skillFeedback: arr({ skill: str, missing: str, example: str }),
+      // 3.9 Shared Brain (M8): what the TEAM decided or stated during the ticket (shared with every teammate's AIW)
+      teamFacts: arr({ claim: str, subject: str, kind: { type: "string", enum: ["decision", "requirement", "answer", "owner", "date", "fact"] } }),
     },
-    required: ["summary", "lessons", "rules", "projectAnswers", "skillFeedback"],
+    required: ["summary", "lessons", "rules", "projectAnswers", "skillFeedback", "teamFacts"],
   },
   tools: ["Read", "Grep", "Glob"],
   maxTurns: 30,
@@ -75,7 +77,7 @@ function addSkillFeedback(items: SkillFeedback[]): void {
 }
 
 /** Store the retro's answer. Returns counts. Exported for tests. */
-export async function applyRetro(task: { id: string; project_id: string; source_ref?: string | null }, data: any, repos: string[]): Promise<{ lessons: number; rules: number; answers: number; feedback: number }> {
+export async function applyRetro(task: { id: string; project_id: string; source_ref?: string | null }, data: any, repos: string[]): Promise<{ lessons: number; rules: number; answers: number; feedback: number; teamFacts?: number }> {
   const ref = task.source_ref ?? task.id;
   const pick = (r: string) => (repos.includes(r) ? r : repos[0]);
   let lessons = 0, rules = 0, answers = 0;
@@ -95,7 +97,28 @@ export async function applyRetro(task: { id: string; project_id: string; source_
   const fb = (Array.isArray(data?.skillFeedback) ? data.skillFeedback.slice(0, 5) : []).filter((f: any) => String(f?.skill ?? "").trim() && String(f?.missing ?? "").trim())
     .map((f: any): SkillFeedback => ({ at: new Date().toISOString(), ticket: ref, skill: String(f.skill), missing: String(f.missing), example: String(f.example ?? ""), state: "proposed" }));
   addSkillFeedback(fb);
-  return { lessons, rules, answers, feedback: fb.length };
+  const team = await shareRetro(task, data, repos, ref);
+  return { lessons, rules, answers, feedback: fb.length, ...(team ? { teamFacts: team } : {}) };
+}
+
+/**
+ * 3.9 Shared Brain (M8): team facts → the shared brain (source "ticket", saved automatically; the outbox keeps them
+ * when the server is down); code facts (the lessons and rules just stored in the Handbook) → the git layer of each
+ * repository that agreed to share (M9) – written now, committed with the next ticket's PR branch.
+ */
+async function shareRetro(task: { id: string; project_id: string }, data: any, repos: string[], ref: string): Promise<number> {
+  if (!v39On("brainTickets")) return 0;
+  let n = 0;
+  const facts = (Array.isArray(data?.teamFacts) ? data.teamFacts.slice(0, 10) : []).filter((f: any) => String(f?.claim ?? "").trim());
+  if (facts.length) {
+    try {
+      const { saveTeamNotes } = await import("../brain/shared/index.js");
+      const r = await saveTeamNotes(task.project_id, facts.map((f: any) => ({ project: task.project_id, kind: String(f.kind || "fact"), claim: String(f.claim), subject: String(f.subject ?? ""), source: "ticket", source_ref: `ticket:${ref}`, said_by: "retrospective" })));
+      n = r.saved ? (r.result?.results ?? []).filter((x) => x.action === "created" || x.action === "replaced" || x.action === "open").length : r.queued ? facts.length : 0;
+    } catch { /* never blocks the ticket */ }
+  }
+  try { const GL = await import("../brain/shared/gitLayer.js"); for (const r of repos) GL.exportGitLayer(r); } catch { /* not shared */ }
+  return n;
 }
 
 export async function retrospective(ctx: StepCtx): Promise<StepResult> {

@@ -15,7 +15,10 @@ your pick first). An answer already given - in this ticket or project-wide - com
 3. The product document (`prd`, `doc_section`) - the requirement ids the ticket names first.
 4. Figma (`figma`) - the frames listed for this ticket.
 5. The code and its history (`code_query`, Grep, `git log -S`) - what the system does today often answers "how should it behave".
-6. The Brain (`handbook_section`, `ask`, `history`) - earlier decisions and lessons.
+6. The Brain (`handbook_section`, `ask`, `history`) - earlier decisions and lessons - and **always `brain_search`**
+   (when you have it) with the question's subject: what the team decided in Teams, Slack, calls and earlier tickets.
+   An active note answers the question - use it and cite it under Decisions. A note marked "(not agreed)" is still
+   open: mention it in the question ("the team discussed X vs Y on <date>, not settled").
 7. Sibling tickets in the brief - what the team is doing next to you.
 
 ## Decide or ask?

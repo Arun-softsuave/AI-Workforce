@@ -1,0 +1,516 @@
+/**
+ * AIW 3.9 Shared Brain (M2–M11 of AIW-Shared-Brain-Plan.md): one guard test (or more) per item, each item's switch,
+ * and an end-to-end test against the REAL memory server (memory-server/src/cli.js on a temp vault and a free port).
+ * Generic fixtures only (no project names). Temp folders only.
+ */
+import "./helpers.js";
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import net from "node:net";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { v39On, v39Num, V39_BRAIN_KEYS, saveSettings, upsertProject, normaliseProject, getProject, DEFAULT_SETTINGS } from "../core/config.js";
+import { getSecret } from "../core/secrets.js";
+import { db } from "../core/db.js";
+import { paths } from "../core/paths.js";
+import * as N from "../brain/shared/notes.js";
+import { VaultStore } from "../brain/shared/vault.js";
+import { LocalBackend, GitBackend, ServerBackend, setBackendFactory, resetBackends, keyRefFor, type BrainBackend } from "../brain/shared/backend.js";
+import { saveTeamNotes, syncProject, brainSearch, brainStats, alertDown, upAgain } from "../brain/shared/index.js";
+import { readOutbox, queueSave, replayOutbox } from "../brain/shared/outbox.js";
+import { readCache, searchCache, mergeIntoCache } from "../brain/shared/cache.js";
+import { teamBlock, TEAM_HEADING } from "../brain/shared/brief.js";
+import { isReadTool, splitTools, readGuard, chatArgs, parseChatList } from "../brain/shared/sources/toolPolicy.js";
+import { getCursor, setCursor, cursorRows } from "../brain/shared/sources/types.js";
+import { teamsSource, setTeamsDiscovery, TEAMS_SERVER } from "../brain/shared/sources/teamsMcp.js";
+import { slackSource, slackRead, setSlackFetch } from "../brain/shared/sources/slack.js";
+import { cleanTranscript, chunkText, addTranscript, transcriptSource } from "../brain/shared/sources/transcript.js";
+import { runReader, readerCandidates, routeProject, readAllProjects, BRAIN_SEARCH_TOOL, READER_SCHEMA } from "../brain/shared/reader.js";
+import { uploadTranscript } from "../brain/shared/upload.js";
+import * as GL from "../brain/shared/gitLayer.js";
+import { brainCommand, checkupLine, brainStatus } from "../brain/shared/controls.js";
+import { sharedSetup, sharedCommand } from "../brain/shared/setup.js";
+import { setRunner, mcpGuardHooks, type AgentRequest } from "../agents/runner.js";
+import { leadToolNames, leadToolHandlers, type LeadHolder } from "../agents/tools/leadTools.js";
+import { applyRetro, RETRO_AGENT } from "../engine/retro.js";
+import { createTask, updateTask } from "../engine/tasks.js";
+import { buildCheckup } from "../notify/checkup.js";
+import { pauseAll, resumeAll } from "../engine/engine.js";
+import { dashboardHtml } from "../api/dashboard.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.resolve(HERE, "..", "..", "src");
+const ROOT = path.resolve(HERE, "..", "..", "..");
+const MEMSRV = path.join(ROOT, "memory-server", "src");
+
+saveSettings({ ...structuredClone(DEFAULT_SETTINGS), notifications: { ...DEFAULT_SETTINGS.notifications, primary: "desktop", fallback: ["inbox"], quietHours: "off" } });
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "aiw39brain-"));   // every folder this file makes is under here
+after(() => { resetBackends(); setBackendFactory(); setRunner(undefined); });
+
+const g = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", windowsHide: true }).trim();
+function repo(name: string): string {
+  const d = path.join(TMP, name); fs.mkdirSync(d, { recursive: true });
+  g(d, "init", "-q"); fs.writeFileSync(path.join(d, "README.md"), "# x\n"); g(d, "add", "-A"); g(d, "commit", "-q", "-m", "init");
+  return d;
+}
+const repoA = repo("repoA");
+const repoB = repo("repoB");
+upsertProject(normaliseProject({ id: "pb1", jira: { site: "x", keys: ["PB"] }, github: { repo: "acme/one", baseBranch: "main" }, local: { path: repoA }, roles: ["fullstack-developer"], brain: { backend: "local" } }));
+upsertProject(normaliseProject({ id: "pb2", jira: { site: "x", keys: ["QX"] }, github: { repo: "acme/two", baseBranch: "main" }, local: { path: repoB }, roles: ["fullstack-developer"], brain: { backend: "local" } }));
+
+const cand = (o: Partial<N.Candidate>): N.Candidate => ({ project: "pb1", kind: "decision", source: "teams", said_by: "bob", said_at: "2026-01-01T10:00:00Z", claim: "x", ...o });
+const text = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join("");
+const freshLocal = (pid: string, name: string) => new LocalBackend(pid, path.join(TMP, name), true);
+
+// ------------------------------------------------------------------ switches
+
+test("brain switches: one v39 key per item M2, M4–M11, all on by default, AIW_V39_OFF turns one off", () => {
+  assert.deepEqual(V39_BRAIN_KEYS, ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup"]);
+  for (const k of V39_BRAIN_KEYS) assert.equal(v39On(k), true, k);
+  process.env.AIW_V39_OFF = "brainReader,brainGit";
+  try { assert.equal(v39On("brainReader"), false); assert.equal(v39On("brainGit"), false); assert.equal(v39On("brainClient"), true); }
+  finally { delete process.env.AIW_V39_OFF; }
+  assert.equal(v39Num("brainReadMin", 20), 20);
+});
+
+// ------------------------------------------------------------------ M2 / M3
+
+test("M2 notes: serialize/parse round trip, dedupe key, secret scan, validation", () => {
+  const n = { id: "a-1", project: "pb1", kind: "decision", status: "active", source: "teams", source_ref: "m1", said_by: "bob", said_at: "2026-01-01T10:00:00.000Z", subject: "login", claim: "Use OTP", body: "Use OTP [[b-2]]", seen_in: [], conflicts_with: [], tags: ["auth"] } as any;
+  const back = N.parse(N.serialize(n))!;
+  assert.equal(back.claim, "Use OTP"); assert.deepEqual(back.tags, ["auth"]); assert.deepEqual(N.links(back.body), ["b-2"]);
+  assert.equal(N.dedupeKey({ subject: "Login Method", claim: "use OTP!" }), N.dedupeKey({ subject: "login method", claim: "Use otp" }));
+  assert.equal(N.hasSecret({ claim: "the key is ghp_abcdefghijklmnopqrstuvwxyz123456" }), true);
+  assert.equal(N.hasSecret({ claim: "we ship on friday" }), false);
+  assert.equal(N.validateCandidate({ project: "pb1", kind: "nope", claim: "x" }).error, "bad kind");
+  assert.equal(N.validateCandidate({ project: "../x", kind: "fact", claim: "x" }).error, "bad project");
+});
+
+test("M2/M3 local backend: the server's save logic – skip + seen_in, replace with links, open conflict, secret dropped", async () => {
+  const be = freshLocal("pb1", "m3-vault");
+  const a = await be.save([cand({ subject: "login method", claim: "Use email OTP for login" })]);
+  assert.equal(a.results[0].action, "created"); assert.match(String(a.commit), /^[0-9a-f]{40}$/);
+  const id = a.results[0].id!;
+  const dup = await be.save([cand({ subject: "Login method", claim: "use email OTP for login!", source_ref: "msg-2" })]);
+  assert.deepEqual([dup.results[0].action, dup.results[0].id], ["skipped", id]);
+  assert.deepEqual((await be.get(id))!.seen_in, ["msg-2"]);
+  const rep = await be.save([cand({ subject: "login method", claim: "Use SMS OTP for login", said_at: "2026-01-05T10:00:00Z" })]);
+  assert.equal(rep.results[0].action, "replaced");
+  const old = (await be.get(id))!;
+  assert.equal(old.status, "replaced"); assert.equal(old.replaced_by, rep.results[0].id); assert.match(old.body, /Replaced by \[\[/);
+  const op = await be.save([cand({ subject: "login method", claim: "Use passkeys", said_by: "carol", said_at: "2026-01-05T15:00:00Z" })]);
+  assert.equal(op.results[0].action, "open");
+  assert.equal((await be.get(rep.results[0].id!))!.status, "open");
+  const sec = await be.save([cand({ subject: "db", claim: "password: hunter2hunter2" }), cand({ kind: "bogus" as any })]);
+  assert.deepEqual(sec.results.map((r) => r.action), ["dropped", "rejected"]); assert.equal(sec.droppedSecrets, 1);
+  assert.equal((await be.search({ q: "passkeys" }))[0].status, "open");
+});
+
+test("M3 parity: the ported save logic gives the same actions as the memory server's Store on the same input", async () => {
+  const { Store } = await import(pathToFileURL(path.join(MEMSRV, "store.js")).href);
+  const srv = new Store({ vault: path.join(TMP, "parity-srv") }); await srv.init();
+  const mine = new VaultStore({ vault: path.join(TMP, "parity-mine") }); await mine.init();
+  const seq = [
+    [cand({ subject: "deploy day", claim: "Deploy on Fridays" })],
+    [cand({ subject: "deploy day", claim: "deploy on fridays", source_ref: "x2" })],
+    [cand({ subject: "deploy day", claim: "Deploy on Thursdays", said_at: "2026-02-01T10:00:00Z" })],
+    [cand({ subject: "deploy day", claim: "Deploy on Mondays", said_by: "dana", said_at: "2026-02-01T12:00:00Z" })],
+    [cand({ claim: "token: abcdefghijkl" }), cand({ kind: "open", subject: "", claim: "Who owns billing?" })],
+  ];
+  for (const s of seq) {
+    const a = await srv.save(structuredClone(s), "u"); const b = await mine.save(structuredClone(s), "u");
+    assert.deepEqual(b.results.map((r: any) => r.action), a.results.map((r: any) => r.action));
+  }
+  const st = (x: any) => [...x.notes.values()].map((n: any) => `${n.claim}|${n.status}`).sort();
+  assert.deepEqual(st(mine), st(srv));
+});
+
+test("M2 git backend: two computers share one private repo (pull before, push after) and the lock stops the second", async () => {
+  const remote = path.join(TMP, "shared.git"); fs.mkdirSync(remote); g(remote, "init", "-q", "--bare");
+  const A = new GitBackend("pb1", remote, path.join(TMP, "git-A"));
+  const B = new GitBackend("pb1", remote, path.join(TMP, "git-B"));
+  const r = await A.save([cand({ subject: "api style", claim: "REST, not GraphQL" })]);
+  assert.equal(r.results[0].action, "created");
+  const seen = await B.search({ q: "graphql" });
+  assert.equal(seen[0]?.claim, "REST, not GraphQL");
+  assert.equal((await A.lock.acquire("teams", "host-a")).ok, true);
+  const second = await B.lock.acquire("teams", "host-b");
+  assert.equal(second.ok, false); assert.equal(second.holder, "host-a");
+  await A.lock.release("teams", "host-a");
+  assert.equal((await B.lock.acquire("teams", "host-b")).ok, true);
+});
+
+test("M2 client: off switch, secrets dropped before sending, outbox when the backend fails, replay when it is back, cache search", async () => {
+  process.env.AIW_V39_OFF = "brainClient";
+  try { assert.equal((await saveTeamNotes("pb1", [cand({ claim: "x" })])).off, true); } finally { delete process.env.AIW_V39_OFF; }
+  let up = false;
+  const inner = freshLocal("pb2", "client-vault");
+  const flaky: BrainBackend = { ...inner, kind: "local", health: () => inner.health(), search: (o) => inner.search(o), get: (i) => inner.get(i), markWrong: (...a) => inner.markWrong(...a), lock: inner.lock, undo: (c) => inner.undo(c),
+    save: async (c) => { if (!up) throw new Error("ECONNREFUSED"); return inner.save(c); }, changes: async (s) => { if (!up) throw new Error("ECONNREFUSED"); return inner.changes(s); } };
+  const r = await saveTeamNotes("pb2", [cand({ project: "pb2", subject: "pager", claim: "Ops pager rota is weekly" }), cand({ project: "pb2", claim: "api_key=sk-abcdefghijklmnopqrstu" })], flaky);
+  assert.equal(r.saved, false); assert.equal(r.droppedSecrets, 1); assert.equal(readOutbox("pb2").length, 1);
+  assert.equal(searchCache("pb2", "pager rota")[0]?.claim, "Ops pager rota is weekly", "pending note visible locally");
+  up = true;
+  const s = await syncProject("pb2", flaky);
+  assert.equal(s.ok, true); assert.equal(s.sent, 1); assert.equal(readOutbox("pb2").length, 0);
+  const c = readCache("pb2");
+  assert.ok(Object.values(c.notes).some((n) => n.claim === "Ops pager rota is weekly" && !n.id.startsWith("pending-")));
+  assert.ok(!Object.keys(c.notes).some((id) => id.startsWith("pending-")));
+  assert.equal(brainStats("pb2").fresh >= 1, true);
+});
+
+// ------------------------------------------------------------------ M8
+
+test("M8 brief: 'What the team decided' from the cache, open notes labelled, held to the budget; off switch → nothing", () => {
+  const now = new Date().toISOString();
+  const mk = (id: string, claim: string, status: any, subject = "refund") => ({ id, project: "pb1", kind: "decision", status, source: "teams", source_ref: "m", said_by: "eve", said_at: now, subject, claim, body: claim, seen_in: [], conflicts_with: [], tags: [], created_at: now, updated_at: now } as any);
+  mergeIntoCache("pb1", [mk("r1", "Refund window is 30 days", "active"), mk("r2", "Refund needs manager approval above 500", "open"), mk("r3", "Unrelated lunch plan", "active", "lunch")]);
+  const b = teamBlock("pb1", "Add refund window validation to the refund form");
+  assert.ok(b.startsWith(TEAM_HEADING));
+  assert.match(b, /Refund window is 30 days/); assert.match(b, /manager approval above 500 \(not agreed\)/); assert.doesNotMatch(b, /lunch/);
+  const tiny = teamBlock("pb1", "refund window", 40);
+  assert.ok(tiny.length < b.length && tiny.split("\n").filter((l) => l.startsWith("- ") && !l.includes("more:")).length <= 1);
+  process.env.AIW_V39_OFF = "brainTickets";
+  try { assert.equal(teamBlock("pb1", "refund"), ""); assert.ok(!leadToolNames().some((n) => n.endsWith("__brain_search"))); }
+  finally { delete process.env.AIW_V39_OFF; }
+  assert.ok(leadToolNames().some((n) => n.endsWith("__brain_search")));
+  const lead = fs.readFileSync(path.join(SRC, "engine", "steps", "claudeLead.ts"), "utf8");
+  assert.ok(lead.indexOf("teamBlock(pr.id") > lead.indexOf("handbookBlock(pr.local.path"), "teamBlock comes after handbookBlock");
+});
+
+test("M8 brain_search lead tool, the ask ladder checks it, the retro saves team facts (source ticket)", async () => {
+  const t = createTask({ projectId: "pb1", source: "jira", sourceId: "PB-7", sourceRef: "PB-7", title: "Refund form", kind: "assigned", data: {} });
+  updateTask(t.id, { playbook: "dev-claude" } as any);
+  const holder: LeadHolder = { outcome: undefined } as any;
+  const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder });
+  assert.match(text(await h.brain_search({ q: "refund window" })), /Refund window is 30 days/);
+  assert.match(text(await h.brain_search({ q: "zzz-nothing" })), /Nothing in the team's notes/);
+  const ask = fs.readFileSync(path.join(ROOT, "lead-kit", "skills", "aiw-ask", "SKILL.md"), "utf8");
+  assert.match(ask, /brain_search/);
+  assert.ok((RETRO_AGENT.schema as any).properties.teamFacts);
+  const be = freshLocal("pb1", "retro-vault");
+  setBackendFactory(() => be);
+  try {
+    const r = await applyRetro({ id: t.id, project_id: "pb1", source_ref: "PB-7" }, { lessons: [], rules: [], projectAnswers: [], skillFeedback: [], teamFacts: [{ claim: "Refunds over 500 need a manager", subject: "refund approval", kind: "decision" }] }, ["pb1"]);
+    assert.equal(r.teamFacts, 1);
+    const n = (await be.search({ q: "manager" }))[0];
+    assert.equal(n.source, "ticket"); assert.equal(n.source_ref, "ticket:PB-7");
+  } finally { setBackendFactory(); }
+});
+
+// ------------------------------------------------------------------ M4
+
+test("M4 sources: cursors in brain_cursors; read tools allowed by name, send/post/reply/delete/update denied", () => {
+  setCursor("pb1", "slack", "c1", true, "ok");
+  assert.equal(getCursor("pb1", "slack"), "c1");
+  setCursor("pb1", "slack", undefined, false, "down");
+  assert.equal(getCursor("pb1", "slack"), "c1", "a failed run keeps the cursor");
+  assert.equal(cursorRows("pb1").find((r) => r.source === "slack")?.last_ok, 0);
+  for (const n of ["list_chats", "get_messages", "search_messages", "readMessages", "chat_history", "getChatMembers"]) assert.equal(isReadTool(`mcp__x__${n}`), true, n);
+  for (const n of ["send_message", "post_message", "reply_to_message", "delete_message", "update_message", "mark_as_read", "react", "listAndSend"]) assert.equal(isReadTool(`mcp__x__${n}`), false, n);
+  assert.deepEqual(splitTools(["a__b__send_message", "list_chats"]).allow, ["list_chats"]);
+  assert.deepEqual(chatArgs({ chatId: "19:a", limit: 5, channels: ["C1"] }), ["19:a", "C1"]);
+  assert.deepEqual(parseChatList(JSON.stringify([{ id: "19:aa", title: "Team" }])), [{ id: "19:aa", title: "Team" }]);
+});
+
+test("M4 Teams MCP source: discovered tools split by name, only chosen chats pass the guard, fallback guards every call", async () => {
+  const p = getProject("pb1")!;
+  upsertProject({ ...p, brain: { ...p.brain!, teamsChats: ["19:chosen"], teamsMcpUrl: "https://mcp.example.test/mcp" } });
+  setTeamsDiscovery(async () => ["list_chats", "get_messages", "send_message", "delete_message", "search_messages"]);
+  try {
+    assert.equal(teamsSource.enabled("pb1"), true);
+    const b = await teamsSource.listNew("pb1", undefined);
+    assert.deepEqual(b.mcp!.allow.sort(), [`mcp__${TEAMS_SERVER}__get_messages`, `mcp__${TEAMS_SERVER}__list_chats`, `mcp__${TEAMS_SERVER}__search_messages`]);
+    assert.ok(b.mcp!.deny.includes(`mcp__${TEAMS_SERVER}__send_message`));
+    assert.equal(b.mcp!.guard(`mcp__${TEAMS_SERVER}__get_messages`, { chatId: "19:chosen" }), undefined);
+    assert.match(b.mcp!.guard(`mcp__${TEAMS_SERVER}__get_messages`, { chatId: "19:other" })!, /not one of the chosen chats/);
+    assert.match(b.mcp!.guard(`mcp__${TEAMS_SERVER}__send_message`, { chatId: "19:chosen" })!, /not a read-only tool/);
+    setTeamsDiscovery(async () => undefined);
+    const fb = await teamsSource.listNew("pb1", undefined);
+    assert.deepEqual(fb.mcp!.allow, [`mcp__${TEAMS_SERVER}`]);
+    assert.match(fb.mcp!.guard(`mcp__${TEAMS_SERVER}__send_message`, {})!, /not a read-only tool/);
+    const hooks: any = mcpGuardHooks(fb.mcp!.guard);
+    const out = await hooks.PreToolUse[0].hooks[0]({ tool_name: `mcp__${TEAMS_SERVER}__post_message`, tool_input: {} });
+    assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+    assert.doesNotMatch(fs.readFileSync(path.join(SRC, "brain", "shared", "sources", "teamsMcp.ts"), "utf8"), /https:\/\/teams-mcp\./, "the endpoint is a setting, not hard-coded");
+  } finally { setTeamsDiscovery(); upsertProject(p); }
+});
+
+test("M4 Slack source: only read methods can be called, only the chosen channels are read", async () => {
+  await assert.rejects(slackRead("chat.postMessage", {}, fetch, "xoxb-test"), /not a read method/);
+  const p = getProject("pb2")!;
+  upsertProject({ ...p, brain: { ...p.brain!, slackChannels: ["C1"] } });
+  const calls: string[] = [];
+  setSlackFetch((async (u: any) => { calls.push(String(u)); const url = new URL(String(u));
+    const body = url.pathname.endsWith("conversations.history") ? { ok: true, messages: [{ type: "message", user: "U1", text: "We agreed: weekly releases", ts: "1767000000.0001" }] } : { ok: true, user: { real_name: "Ann" } };
+    return { json: async () => body } as any; }) as any);
+  process.env.AIW_SECRETS = "memory";
+  const { setSecret } = await import("../core/secrets.js"); setSecret("slack.botToken", "xoxb-test-token");
+  try {
+    const b = await slackSource.listNew("pb2", undefined);
+    assert.equal(b.items.length, 1); assert.equal(b.items[0].said_by, "Ann");
+    assert.ok(calls.every((c) => /conversations\.history|users\.info/.test(c)) && calls.some((c) => c.includes("channel=C1")));
+    assert.equal(JSON.parse(b.cursor).C1, "1767000000.0001");
+  } finally { setSlackFetch(); upsertProject(p); }
+});
+
+test("M4 transcript source: VTT/SRT timings cleaned, split into chunks, read once in order", async () => {
+  const vtt = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.000\n<v Ann>We ship the export on Friday</v>\n\n2\n00:00:04,000 --> 00:00:05,000\nBob: agreed";
+  assert.equal(cleanTranscript(vtt), "Ann: We ship the export on Friday\n\nBob: agreed");
+  assert.equal(chunkText("a\nb\nc", 3).length, 2);
+  const r = addTranscript("pb1", "call.vtt", vtt);
+  assert.equal(r.chunks, 1);
+  assert.throws(() => addTranscript("pb1", "x.pdf", "x"), /unsupported/);
+  const b = await transcriptSource.listNew("pb1", undefined);
+  assert.ok(b.items.some((i) => /export on Friday/.test(i.text)));
+  assert.equal((await transcriptSource.listNew("pb1", b.cursor)).items.length, 0);
+});
+
+// ------------------------------------------------------------------ M5
+
+test("M5 reader: lock first (held → skip), only brain_search + read tools, JSON validated, secrets dropped, other project's key routed there, saved without confirmation", async () => {
+  const p = getProject("pb1")!;
+  upsertProject({ ...p, brain: { ...p.brain!, teamsChats: ["19:chosen"], teamsMcpUrl: "https://mcp.example.test/mcp" } });
+  setTeamsDiscovery(async () => ["list_chats", "get_messages", "send_message"]);
+  const bes = new Map<string, BrainBackend>([["pb1", freshLocal("pb1", "reader-pb1")], ["pb2", freshLocal("pb2", "reader-pb2")]]);
+  setBackendFactory((pid) => bes.get(pid)!);
+  const reqs: AgentRequest[] = [];
+  setRunner({ run: async (req) => { reqs.push(req); return { ok: true, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model: "m", data: { notes: [
+    { claim: "Checkout uses Stripe elements", subject: "checkout payments", kind: "decision", said_by: "Ann", said_at: "2026-03-01T10:00:00Z", source_ref: "msg-1" },
+    { claim: "QX-12 must ship before the audit", subject: "audit deadline", kind: "date", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "msg-2" },
+    { claim: "the token: abcdefghijkl1234", subject: "creds", kind: "fact", said_by: "Bob", said_at: "2026-03-01T11:00:00Z", source_ref: "msg-3" },
+    { claim: "", subject: "x", kind: "decision", said_by: "", said_at: "", source_ref: "" },
+  ] } }; } });
+  try {
+    const runs = await runReader("pb1", { holder: "me" });
+    const teams = runs.find((r) => r.source === "teams")!;
+    assert.equal(teams.status, "ok");
+    const tReq = reqs.find((r) => r.prompt.includes("source teams"))!;
+    assert.ok(tReq.mcp!.allow.includes(BRAIN_SEARCH_TOOL));
+    assert.ok(!tReq.mcp!.allow.some((n) => /send/.test(n)), "the reader's allowed tools exclude send");
+    assert.ok(tReq.mcp!.deny!.some((n) => /send_message/.test(n)));
+    assert.deepEqual(tReq.schema, READER_SCHEMA);
+    assert.equal((await bes.get("pb1")!.search({ q: "stripe" }))[0]?.source, "teams");
+    assert.equal((await bes.get("pb2")!.search({ q: "audit" }))[0]?.claim, "QX-12 must ship before the audit", "routed to the project that owns QX");
+    assert.equal((await bes.get("pb1")!.search({ q: "creds" })).length, 0, "secret dropped");
+    // a teammate's AIW holds the lock → this one skips and never starts a session
+    reqs.length = 0;
+    await bes.get("pb1")!.lock.acquire("teams", "teammate");
+    const again = await runReader("pb1", { holder: "me" });
+    assert.equal(again.find((r) => r.source === "teams")!.status, "locked");
+    assert.ok(!reqs.some((r) => r.prompt.includes("source teams")));
+    await bes.get("pb1")!.lock.release("teams", "teammate");
+    process.env.AIW_V39_OFF = "brainReader";
+    try { assert.equal((await runReader("pb1"))[0].status, "skipped"); } finally { delete process.env.AIW_V39_OFF; }
+    assert.equal(routeProject("pb1", "PB-3 and nothing else"), "pb1");
+    assert.equal(readerCandidates("pb1", "teams", { notes: [{ claim: "a", subject: "s", kind: "weird" }] }).dropped, 1);
+    const skill = fs.readFileSync(path.join(ROOT, "lead-kit", "skills", "aiw-brain-reader", "SKILL.md"), "utf8");
+    for (const w of ["decision", "chit-chat", "brain_search", "notes", "said_by", "source_ref"]) assert.match(skill, new RegExp(w));
+  } finally { setRunner(undefined); setBackendFactory(); setTeamsDiscovery(); upsertProject(p); }
+});
+
+// ------------------------------------------------------------------ M6
+
+test("M6 timer: registered in the service loop at workflow.v39.brainReadMin (default 20); skipped while paused / switched off", async () => {
+  const d = fs.readFileSync(path.join(SRC, "daemon", "agentd.ts"), "utf8");
+  assert.match(d, /registerTimer\("Brain reader", v39Num\("brainReadMin", 20/);
+  assert.match(d, /readAllProjects\(\)/);
+  let ran = 0;
+  setRunner({ run: async () => { ran++; return { ok: true, text: "", tokensIn: 0, tokensOut: 0, costUsd: 0, model: "m", data: { notes: [] } }; } });
+  try {
+    pauseAll();
+    assert.deepEqual(await readAllProjects(), []);
+    resumeAll();
+    process.env.AIW_V39_OFF = "brainTimer";
+    try { assert.deepEqual(await readAllProjects(), []); } finally { delete process.env.AIW_V39_OFF; }
+    assert.equal(ran, 0);
+  } finally { resumeAll(); setRunner(undefined); }
+});
+
+// ------------------------------------------------------------------ M7
+
+test("M7 transcript upload: API route, inputs row, chunks queued; bad type / off switch refused; dashboard box; Teams 'transcript for <project>'", async () => {
+  const r = uploadTranscript({ project: "pb2", name: "standup.srt", text: "1\n00:00:01,000 --> 00:00:02,000\nAnn: QX-9 is blocked by the vendor" });
+  assert.equal(r.ok, true); assert.equal(r.chunks, 1);
+  const row = db().prepare("SELECT * FROM inputs WHERE kind='transcript' AND name='standup.srt'").get() as any;
+  assert.ok(row && fs.existsSync(row.path));
+  assert.throws(() => uploadTranscript({ project: "pb2", name: "x.pdf", text: "x" }), /use \.txt/);
+  assert.throws(() => uploadTranscript({ project: "nope", name: "x.txt", text: "x" }), /unknown project/);
+  process.env.AIW_V39_OFF = "brainUpload";
+  try { assert.throws(() => uploadTranscript({ project: "pb2", name: "x.txt", text: "x" }), /switched off/); } finally { delete process.env.AIW_V39_OFF; }
+  assert.match(fs.readFileSync(path.join(SRC, "api", "server.ts"), "utf8"), /"POST", \/\^\\\/api\\\/brain\\\/transcript\$\//);
+  const html = dashboardHtml("tok");
+  assert.match(html, /Upload transcript/); assert.match(html, /\/api\/brain\/transcript/);
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)![1];
+  assert.doesNotThrow(() => new Function(script), "the dashboard script parses");
+  const { transcriptFromTeams } = await import("../intake/teamsCommands.js");
+  const reply = await transcriptFromTeams({ readAttachment: async () => ({ bytes: new TextEncoder().encode("Ann: we freeze on the 20th") }) }, "chat", { id: "m9", text: "transcript for pb2", attachments: [{ index: 0, kind: "file", name: "call.txt" }] } as any, "pb2", "me");
+  assert.match(reply, /call\.txt: 1 part\(s\) queued/);
+});
+
+// ------------------------------------------------------------------ M9
+
+test("M9 git layer: nothing without the yes; asked once; .gitignore changed only after yes; export, import, commit on the PR branch", async () => {
+  const pid = "pb1";
+  const { addFact, setFactStatus, activeFacts } = await import("../brain/handbook.js");
+  addFact(repoA, "architecture", "Orders service owns the order state machine", "PB-1", "verified");
+  addFact(repoA, "standards", "Unverified idea", "PB-1", "unverified");
+  fs.writeFileSync(path.join(repoA, ".gitignore"), ".claude/\n");
+  assert.equal(GL.exportGitLayer(pid, repoA, { structure: ["x"], rules: [], facts: [] }), undefined, "no answer yet → nothing written");
+  assert.equal(await GL.askGitShareOnce(pid), true);
+  assert.equal(await GL.askGitShareOnce(pid), false, "never asked again");
+  assert.equal(fs.readFileSync(path.join(repoA, ".gitignore"), "utf8"), ".claude/\n", ".gitignore untouched before yes");
+  assert.match((await brainCommand(`brain share yes ${pid}`))!, /won't ask again/);
+  assert.equal(GL.gitShareOf(pid), true);
+  assert.match(fs.readFileSync(path.join(repoA, ".gitignore"), "utf8"), /!\.claude\/aiw\//);
+  const content = await GL.layerContent(pid);
+  assert.ok(content.structure.includes("Orders service owns the order state machine"));
+  assert.ok(!Object.values(content).flat().includes("Unverified idea"), "only confirmed facts are shared");
+  // the ticket worktree: a branch; the layer is committed there (only those files)
+  g(repoA, "add", "-A"); g(repoA, "commit", "-q", "-m", "gitignore");
+  g(repoA, "checkout", "-q", "-b", "feature/PB-9");
+  fs.writeFileSync(path.join(repoA, "untouched.txt"), "not mine");
+  const c = await GL.commitGitLayer(pid, repoA, "PB-9");
+  assert.ok(c && c.from !== c.to);
+  const files = g(repoA, "show", "--name-only", "--format=", "HEAD").split("\n");
+  assert.ok(files.every((f) => f.startsWith(".claude/aiw/")), files.join(","));
+  assert.match(g(repoA, "log", "-1", "--format=%s"), /PB-9/);
+  assert.equal(g(repoA, "status", "--porcelain"), "?? untouched.txt");
+  // a teammate's layer is imported into the local Handbook
+  fs.mkdirSync(path.join(repoB, ".claude", "aiw"), { recursive: true });
+  fs.writeFileSync(path.join(repoB, ".claude", "aiw", "rules.md"), "---\naiw: shared-code-knowledge\n---\n\n# Rules\n\n- Money is stored in integer cents\n");
+  assert.equal(GL.importGitLayer("pb2"), 1);
+  assert.ok(activeFacts(repoB).some((f) => f.text === "Money is stored in integer cents" && f.status === "verified"));
+  assert.equal(GL.importGitLayer("pb2"), 0, "unchanged files are not re-imported");
+  const steps = fs.readFileSync(path.join(SRC, "engine", "steps.ts"), "utf8");
+  assert.ok(steps.indexOf("gitLayerOnPrBranch(ctx, ctx.project.id, wt)") < steps.indexOf("G.pushBranch(wt, repo, ctx.task.branch!"), "committed before the push of the PR branch");
+  process.env.AIW_V39_OFF = "brainGit";
+  try { assert.equal(GL.exportGitLayer(pid, repoA, content), undefined); } finally { delete process.env.AIW_V39_OFF; }
+  void setFactStatus;
+});
+
+// ------------------------------------------------------------------ M10
+
+test("M10 controls: brain wrong / show / undo last in Teams, one alert per outage, check-up line, dashboard status", async () => {
+  const be = freshLocal("pb2", "controls-vault");
+  setBackendFactory(() => be);
+  try {
+    const s = await saveTeamNotes("pb2", [cand({ project: "pb2", subject: "staging url", claim: "Staging lives on the blue cluster" })], be);
+    assert.equal(s.saved, true);
+    assert.match((await brainCommand("brain show staging for pb2"))!, /blue cluster/);
+    assert.match((await brainCommand("brain wrong blue cluster for pb2"))!, /Marked wrong/);
+    assert.equal((await be.search({ q: "blue", status: "wrong" })).length, 1);
+    await saveTeamNotes("pb2", [cand({ project: "pb2", subject: "freeze", claim: "Code freeze starts Monday" })], be);
+    assert.match((await brainCommand("brain undo last for pb2"))!, /Undone/);
+    assert.equal((await be.search({ q: "freeze" })).length, 0);
+    assert.equal(await brainCommand("hello"), undefined);
+    upAgain("pb2", "server");
+    assert.equal(await alertDown("pb2", "server", "ECONNREFUSED"), true);
+    assert.equal(await alertDown("pb2", "server", "ECONNREFUSED"), false, "one alert per outage");
+    upAgain("pb2", "server");
+    const line = checkupLine();
+    assert.match(line, /^🧠 Brain: \d+ new, \d+ updated, \d+ open/);
+    assert.ok(buildCheckup().body.includes(line));
+    const st = await brainStatus(["pb2"]);
+    assert.equal(st[0].wrong.length >= 1, true); assert.ok(st[0].sources.some((x) => x.id === "teams"));
+    process.env.AIW_V39_OFF = "brainControls";
+    try { assert.equal(checkupLine(), ""); assert.match((await brainCommand("brain show x"))!, /switched off/); } finally { delete process.env.AIW_V39_OFF; }
+  } finally { setBackendFactory(); }
+});
+
+// ------------------------------------------------------------------ M11
+
+test("M11 setup: URL + hidden key into the OS vault (never YAML), chats chosen, status; onboarding skill has the optional step", async () => {
+  const asked: string[] = [];
+  const io = { ask: async (q: string) => { asked.push(q); return ""; }, askHidden: async () => "aiwm_test_key_123", say: () => {} };
+  const r = await sharedSetup("pb2", { backend: "server", url: "http://127.0.0.1:9", "teams-mcp-url": "", "teams-chats": "19:a,19:b", "slack-channels": "C9", "git-share": "no" }, io);
+  assert.equal(r.ok, true, r.message);
+  const b = getProject("pb2")!.brain!;
+  assert.deepEqual([b.backend, b.url, b.keyRef, b.teamsChats, b.slackChannels, b.gitShare], ["server", "http://127.0.0.1:9", keyRefFor("pb2"), ["19:a", "19:b"], ["C9"], false]);
+  assert.equal(getSecret(keyRefFor("pb2")), "aiwm_test_key_123");
+  assert.doesNotMatch(fs.readFileSync(paths.projects(), "utf8"), /aiwm_test_key_123/);
+  assert.match(r.message, /NOT reachable/);
+  assert.match(await sharedCommand("status", "pb2", []), /pb2: server/);
+  process.env.AIW_V39_OFF = "brainSetup";
+  try { assert.equal((await sharedSetup("pb2", {}, io)).ok, false); } finally { delete process.env.AIW_V39_OFF; }
+  const onb = fs.readFileSync(path.join(ROOT, "skills", "aiw-onboarding", "SKILL.md"), "utf8");
+  assert.match(onb, /Shared brain \(optional\)/); assert.match(onb, /aiw brain shared setup/);
+  assert.match(fs.readFileSync(path.join(SRC, "cli", "main.ts"), "utf8"), /sub === "shared"/);
+  upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
+});
+
+// ------------------------------------------------------------------ end to end with the real memory server
+
+async function freePort(): Promise<number> {
+  return new Promise((res, rej) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as net.AddressInfo).port; s.close(() => res(p)); }); s.on("error", rej); });
+}
+async function startServer(vault: string, port: number): Promise<ChildProcess> {
+  const ch = spawn(process.execPath, [path.join(MEMSRV, "cli.js"), "serve", "--vault", vault, "--port", String(port)], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  await new Promise<void>((res, rej) => {
+    const t = setTimeout(() => rej(new Error("memory server did not start")), 20_000);
+    ch.stdout!.on("data", (d) => { if (/listening/.test(String(d))) { clearTimeout(t); res(); } });
+    ch.on("exit", (c) => { clearTimeout(t); rej(new Error(`memory server exited ${c}`)); });
+  });
+  return ch;
+}
+const stopServer = (ch: ChildProcess) => new Promise<void>((res) => { if (ch.exitCode !== null || ch.signalCode !== null) return res(); ch.once("exit", () => res()); ch.kill(); });
+
+test("end to end: real memory server – save, search, cache sync, outbox replay after stop/start, lock contention", { timeout: 120_000 }, async () => {
+  const vault = path.join(TMP, "e2e-vault");
+  const out = execFileSync(process.execPath, [path.join(MEMSRV, "cli.js"), "invite", "tester", "--vault", vault], { encoding: "utf8", windowsHide: true });
+  const key = /(aiwm_\S+)/.exec(out)?.[1] ?? out.trim().split(/\r?\n/).pop()!.trim();
+  const port = await freePort();
+  let srv = await startServer(vault, port);
+  try {
+    const { setSecret } = await import("../core/secrets.js");
+    setSecret(keyRefFor("pb2"), key);
+    const p = getProject("pb2")!;
+    upsertProject({ ...p, brain: { backend: "server", url: `http://127.0.0.1:${port}`, keyRef: keyRefFor("pb2"), teamsChats: [], slackChannels: [] } });
+    resetBackends(); setBackendFactory();
+    // save → on the server (with a git commit), searchable, mirrored into the cache
+    const s1 = await saveTeamNotes("pb2", [{ project: "pb2", kind: "decision", subject: "search engine", claim: "Product search uses Postgres full text", source: "transcript", source_ref: "call-1#1", said_by: "Ann", said_at: "2026-04-01T09:00:00Z" }]);
+    assert.equal(s1.saved, true, String(s1.error)); assert.match(String(s1.result!.commit), /^[0-9a-f]{40}$/);
+    assert.equal(execFileSync("git", ["-C", vault, "log", "--oneline"], { encoding: "utf8" }).trim().split("\n").length >= 2, true);
+    const be = new ServerBackend("pb2", `http://127.0.0.1:${port}`, () => key);
+    assert.equal((await be.search({ q: "postgres" }))[0].claim, "Product search uses Postgres full text");
+    await syncProject("pb2");
+    assert.equal(searchCache("pb2", "full text")[0]?.claim, "Product search uses Postgres full text");
+    assert.equal((await brainSearch("pb2", "postgres"))[0]?.source, "transcript");
+    // dedupe on the server
+    const s2 = await saveTeamNotes("pb2", [{ project: "pb2", kind: "decision", subject: "Search engine", claim: "product search uses postgres full-text", source: "teams", source_ref: "m-7" }]);
+    assert.equal(s2.result!.results[0].action, "skipped");
+    // stop → the save waits in the outbox (one alert), the brief still sees it; start → sync replays it
+    await stopServer(srv);
+    upAgain("pb2", "server");
+    const s3 = await saveTeamNotes("pb2", [{ project: "pb2", kind: "owner", subject: "search owner", claim: "Ravi owns product search", source: "teams", source_ref: "m-8" }]);
+    assert.equal(s3.saved, false); assert.equal(readOutbox("pb2").length, 1);
+    assert.equal(searchCache("pb2", "owns product search")[0]?.claim, "Ravi owns product search");
+    const inbox = db().prepare("SELECT COUNT(*) AS n FROM notifications WHERE kind='connector_problem' AND channel='inbox' AND title LIKE 'Shared brain%pb2%'").get() as any;
+    assert.equal(inbox.n, 1);
+    srv = await startServer(vault, port);
+    const sync = await syncProject("pb2");
+    assert.equal(sync.ok, true, String(sync.error)); assert.equal(sync.sent, 1); assert.equal(readOutbox("pb2").length, 0);
+    assert.equal((await be.search({ q: "ravi" }))[0]?.claim, "Ravi owns product search");
+    assert.ok(!Object.keys(readCache("pb2").notes).some((id) => id.startsWith("pending-")));
+    // lock contention: one reader per project
+    assert.equal((await be.lock.acquire("teams", "machine-a", 60)).ok, true);
+    const b2 = await be.lock.acquire("teams", "machine-b", 60);
+    assert.equal(b2.ok, false); assert.equal(b2.holder, "machine-a");
+    assert.equal((await be.lock.release("teams", "machine-b")).ok, false);
+    assert.equal((await be.lock.release("teams", "machine-a")).ok, true);
+    assert.equal((await be.lock.acquire("teams", "machine-b", 60)).ok, true);
+    // mark wrong through the server
+    const id = (await be.search({ q: "ravi" }))[0].id;
+    assert.equal((await be.markWrong(id, "tester", "left the team"))!.note.status, "wrong");
+    // a wrong key is refused
+    await assert.rejects(new ServerBackend("pb2", `http://127.0.0.1:${port}`, () => "aiwm_wrong").search({ q: "x" }), /401|key/i);
+    void queueSave; void replayOutbox;
+  } finally {
+    await stopServer(srv);
+    upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
+  }
+});

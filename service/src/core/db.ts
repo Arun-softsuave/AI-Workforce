@@ -164,7 +164,16 @@ export function openDb(file: string): DatabaseSync {
   d.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
   migrate(d, file);
   ensureV38Tables(d);
+  ensureV39Tables(d);
   return d;
+}
+
+/** 3.9 Shared Brain (M4): where each project's source reader stopped (CREATE IF NOT EXISTS, like ensureV38Tables). */
+export function ensureV39Tables(d: DatabaseSync): void {
+  d.exec(`
+  CREATE TABLE IF NOT EXISTS brain_cursors (project TEXT NOT NULL, source TEXT NOT NULL, cursor TEXT, last_run TEXT, last_ok INTEGER,
+    detail TEXT, PRIMARY KEY (project, source));
+  `);
 }
 
 /**

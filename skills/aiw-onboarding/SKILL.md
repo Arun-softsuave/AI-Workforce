@@ -129,6 +129,18 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
     *Looks right – confirm (Recommended)* · *I'll review the files first* · *Something is wrong (tell me)*. Confirm with `aiw brain confirm <project>`.
     Mention the Handbook lives in `<repo>/.ai-workforce/knowledge/` (uncommitted; commit it to share with the team).
 
+10a. **Shared brain (optional)** – one sentence: when several developers each run AI Workforce on the same project, a
+    shared brain keeps what the TEAM decided (in Teams chats, Slack channels, call transcripts and ticket retrospectives)
+    so every developer's AI uses it and nobody is asked twice. Ask: *Set it up now* · *Later (Recommended if you work alone)*.
+    If now, per project ask where the notes live: *a team memory server* (someone on the team runs `aiw-memory-server`;
+    they give you the URL and an API key from `aiw-memory-server invite <you>`) · *a shared private git repository* ·
+    *only this computer*. Then run in a terminal (the key is typed hidden there, never in this chat):
+    `aiw brain shared setup <project>` – it asks the URL, the key, the Teams Personal MCP address and which chats to read
+    (from the list the MCP shows), the Slack channel ids, and once whether confirmed code knowledge may be shared in
+    `.claude/aiw/` with ticket PRs (this is asked once and never again). Notes are saved automatically – no
+    confirmation; wrong ones are fixed in Teams with "brain wrong <words>" or "brain undo last". Check with
+    `aiw brain shared status`. Tell the user the team should know their chosen chats are summarised.
+
 10b. **Team conventions** – `aiw conventions detect <project>` for each project (also runs during Brain onboarding). Show the summary:
     base branch (from where PRs actually go), branch and commit style, instruction files (CLAUDE.md, AGENTS.md, CONTRIBUTING…), PR template,
     lint/format checks and Jira ticket style. Options: *Looks right – confirm (Recommended)* · *Change something*.

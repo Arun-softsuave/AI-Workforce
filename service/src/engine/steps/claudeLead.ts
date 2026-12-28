@@ -953,7 +953,17 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
       // 2.5 (A8): said once – only when the rules above do not already give the commit format
       if (c && !(rules && rules.includes(tpl))) bits.push(`Commit messages MUST follow "${tpl}" (key = the ticket key). Base branch ${c.baseBranch ?? pr.github?.baseBranch ?? "dev"}. Checks to run before you finish: ${(c.checks ?? []).join(", ") || "the test command"}.`);
     } catch { /* optional */ }
+    // 3.9 Shared Brain (M9): teammates' shared code knowledge (<repo>/.claude/aiw/) joins the local Handbook first
+    try { const GL = await import("../../brain/shared/gitLayer.js"); GL.importGitLayer(pr.id); } catch { /* nothing shared */ }
     try { const { activeFacts } = await import("../../brain/handbook.js"); const h = handbookBlock(pr.local.path, activeFacts as any); if (h) bits.push(h); } catch { /* no Handbook */ }
+    // 3.9 Shared Brain (M8): what the team decided in Teams / Slack / calls about this ticket's topic (local cache)
+    try {
+      const lead = itemId ? getTask(itemId) : undefined;
+      const text = lead ? `${lead.title ?? ""}\n${String(lead.data?.description ?? lead.data?.ticket?.description ?? "").slice(0, 3000)}` : "";
+      const { teamBlock } = await import("../../brain/shared/brief.js");
+      const t = teamBlock(pr.id, text);
+      if (t) bits.push(t);
+    } catch { /* no shared brain */ }
     try { const { lessonsBlock } = await import("../../brain/lessons.js"); const l = lessonsBlock(pr, { maxChars: 1000 }); if (l) bits.push(l); } catch { /* no lessons */ }
     try {
       const { loadCodeMap, mapSummary } = await import("../../brain/codemap.js");

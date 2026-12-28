@@ -210,6 +210,25 @@ export interface ProjectConfig {
   status?: "active" | "needs-attention" | "paused";
   /** Who reviews this repository's PRs: a fixed list of GitHub logins (or "org/team"), or the owners in CODEOWNERS for the changed files. */
   reviewers?: { from: "list" | "codeowners"; logins: string[] };
+  /** 3.9 Shared Brain (M2): where the team's notes live and which chats/channels the reader reads. The key is in the OS vault (keyRef), never here. */
+  brain?: ProjectBrain;
+}
+
+/** 3.9 Shared Brain: per-project settings (projects.<id>.brain). */
+export interface ProjectBrain {
+  backend: "server" | "git" | "local";
+  /** server: the memory server's https URL; git: the shared private repository's clone URL. */
+  url?: string;
+  /** The OS credential vault entry holding the API key (e.g. brain.<project>.key). */
+  keyRef?: string;
+  /** Teams chats (ids or exact titles) the reader may read – nothing else is read. */
+  teamsChats?: string[];
+  /** Slack channel ids the reader may read. */
+  slackChannels?: string[];
+  /** The Teams Personal MCP endpoint (set at setup; read/search tools only). */
+  teamsMcpUrl?: string;
+  /** M9: may AIW share .claude/aiw/ through git (true/false); unset = not asked yet (asked once). */
+  gitShare?: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -298,9 +317,13 @@ export function v38Num(key: string, dflt: number, s?: { workflow?: { v38?: Recor
 /** 3.9: is one "Claude understands every Teams message" item on (workflow.v39.<key>, default true; AIW_V39_OFF=key1,key2 turns some off)? */
 // Phase C (model access): modelKeys C1, autoSwitch C2, modelView C3, keyEnv C4, costGuard C5
 export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" | "live" | "keep" | "helpers" | "visible"
-  | "modelKeys" | "autoSwitch" | "modelView" | "keyEnv" | "costGuard";
+  | "modelKeys" | "autoSwitch" | "modelView" | "keyEnv" | "costGuard"
+  // Phase D (Shared Brain): brainClient M2(+M3), brainTickets M8, brainSources M4, brainReader M5, brainTimer M6,
+  // brainUpload M7, brainGit M9, brainControls M10, brainSetup M11
+  | "brainClient" | "brainTickets" | "brainSources" | "brainReader" | "brainTimer" | "brainUpload" | "brainGit" | "brainControls" | "brainSetup";
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup"];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
-  "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard"];
+  "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
   if ((process.env.AIW_V39_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
   let w = s?.workflow;
@@ -382,6 +405,19 @@ export function normaliseProject(p: any): ProjectConfig {
     figma: p.figma, notion: p.notion, screenshots: p.screenshots, qa: p.qa,
     reviewers: p.reviewers ? { from: p.reviewers.from === "codeowners" ? "codeowners" : "list", logins: (p.reviewers.logins ?? []).map(String) } : undefined,
     status: p.status ?? "active",
+    ...(p.brain && typeof p.brain === "object" ? { brain: normaliseBrain(p.brain) } : {}),
+  };
+}
+
+function normaliseBrain(b: any): ProjectBrain {
+  const list = (x: unknown) => (Array.isArray(x) ? x.map(String).filter(Boolean) : []);
+  return {
+    backend: b.backend === "server" || b.backend === "git" ? b.backend : "local",
+    ...(b.url ? { url: String(b.url) } : {}),
+    ...(b.keyRef ? { keyRef: String(b.keyRef) } : {}),
+    teamsChats: list(b.teamsChats), slackChannels: list(b.slackChannels),
+    ...(b.teamsMcpUrl ? { teamsMcpUrl: String(b.teamsMcpUrl) } : {}),
+    ...(typeof b.gitShare === "boolean" ? { gitShare: b.gitShare } : {}),
   };
 }
 

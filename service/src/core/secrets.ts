@@ -13,7 +13,8 @@ export type SecretName =
   | "anthropic.apiKey" | "jira.token" | "github.token" | "slack.botToken" | "slack.appToken"
   | "teams.webhookUrl" | "notion.token" | "figma.token" | "api.sessionToken"
   | `qa.${string}`                         // the QA demo account per product (qa.<project>.email / .password)
-  | `anthropic.key.${string}`;             // 3.9 (C1): labelled Anthropic API keys
+  | `anthropic.key.${string}`              // 3.9 (C1): labelled Anthropic API keys
+  | `brain.${string}`;                     // 3.9 Shared Brain: the memory server key / Teams MCP token per project
 
 /**
  * The Windows credential vault holds at most 2560 bytes (1280 UTF-16 characters) per entry; cloud session tokens and

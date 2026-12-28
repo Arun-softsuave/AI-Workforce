@@ -23,6 +23,9 @@ from the facts in the prompt and the code; never invent.
 - `projectAnswers`: questions answered in this ticket whose answer holds for every ticket (exact question + answer).
 - `skillFeedback`: where the plugin's instructions were missing or unclear - the skill, what was missing, one example.
   The user decides; nothing changes automatically.
+- `teamFacts` (at most 5): what the TEAM decided or stated during this ticket that every teammate's AI should know -
+  a decision, requirement, answer, owner or date - as {claim, subject, kind}. One self-contained sentence each, the
+  subject in 2-5 stable words. They go to the shared brain automatically. Not code details (those are lessons).
 Empty lists are fine. Fewer, truer items beat many.
 
 ## Examples

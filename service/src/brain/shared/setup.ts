@@ -1,0 +1,93 @@
+/**
+ * 3.9 Shared Brain (M11): `aiw brain shared setup|status|sync|search|read <project>`.
+ * setup: backend (server | git | local) and its URL, the API key read HIDDEN and kept only in the OS vault (keyRef), the
+ * sources (Teams Personal MCP endpoint + chats chosen from the list the MCP returns, Slack channel ids), and the
+ * one-time git-share answer. Everything can also be given as flags for scripted setups.
+ */
+import { v39On, getProject, upsertProject, type ProjectBrain } from "../../core/config.js";
+import { setSecret, type SecretName } from "../../core/secrets.js";
+import { backendFor, keyRefFor } from "./backend.js";
+import { syncProject, brainSearch } from "./index.js";
+import { brainStatus } from "./controls.js";
+import { formatNotes } from "./reader.js";
+import { mcpSession, parseChatList, isReadTool } from "./sources/toolPolicy.js";
+
+export interface SetupIo {
+  ask(question: string): Promise<string>;
+  askHidden(question: string): Promise<string>;
+  say(text: string): void;
+}
+
+const list = (v: unknown) => (typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
+
+/** List the user's chats through the MCP's list/search tool (read-only by name). */
+export async function listTeamsChats(url: string, f: typeof fetch = fetch): Promise<{ id: string; title: string }[]> {
+  const s = await mcpSession(url, {}, f);
+  const tools = (await s.listTools()).filter(isReadTool);
+  const tool = tools.find((t) => /list.*chat|chats|get.*chats|conversations/i.test(t)) ?? tools.find((t) => /list/i.test(t));
+  if (!tool) return [];
+  return parseChatList(await s.callTool(tool, {}));
+}
+
+export async function sharedSetup(projectId: string, flags: Record<string, unknown>, io: SetupIo, f: typeof fetch = fetch): Promise<{ ok: boolean; brain?: ProjectBrain; message: string }> {
+  if (!v39On("brainSetup")) return { ok: false, message: "Shared brain setup is switched off (workflow.v39.brainSetup)." };
+  const p = getProject(projectId);
+  if (!p) return { ok: false, message: `No project ${projectId}.` };
+  const cur = p.brain ?? { backend: "local" as const, teamsChats: [], slackChannels: [] };
+  const pick = async (flag: string, q: string, dflt = ""): Promise<string> => {
+    if (typeof flags[flag] === "string") return String(flags[flag]);
+    if (flags.yes) return dflt;
+    return ((await io.ask(`${q}${dflt ? ` [${dflt}]` : ""}: `)).trim() || dflt);
+  };
+  const backendRaw = (await pick("backend", "Where should the team's notes live – server, git or local", cur.backend)).toLowerCase();
+  const backend = (["server", "git", "local"].includes(backendRaw) ? backendRaw : "local") as ProjectBrain["backend"];
+  let url = cur.url;
+  if (backend !== "local") url = await pick("url", backend === "server" ? "Memory server URL (https://…)" : "Shared private git repository URL", cur.url ?? "");
+  if (backend !== "local" && !url) return { ok: false, message: "A URL is needed for the server and git backends." };
+  if (backend === "server" && url && !/^https?:\/\//i.test(url)) return { ok: false, message: "The server URL must start with https:// (or http:// for a local test)." };
+  let keyRef = cur.keyRef;
+  if (backend === "server" && !flags["no-key"]) {
+    const key = (await io.askHidden("API key from `aiw-memory-server invite <you>` (input is hidden; Enter keeps the saved one): ")).trim();
+    if (key) { keyRef = keyRefFor(projectId); setSecret(keyRef as SecretName, key); }
+    if (!keyRef) return { ok: false, message: "The server backend needs an API key." };
+  }
+  // sources
+  const teamsMcpUrl = (await pick("teams-mcp-url", "Teams Personal MCP URL (empty = no Teams source)", cur.teamsMcpUrl ?? "")) || undefined;
+  let teamsChats = list(flags["teams-chats"]) ?? cur.teamsChats ?? [];
+  if (teamsMcpUrl && !list(flags["teams-chats"]) && !flags.yes) {
+    try {
+      const chats = await listTeamsChats(teamsMcpUrl, f);
+      if (chats.length) {
+        io.say(chats.slice(0, 50).map((c, i) => `${i + 1}. ${c.title} (${c.id})`).join("\n"));
+        const ans = (await io.ask("Numbers of the chats to read, comma-separated (Enter keeps the current choice): ")).trim();
+        if (ans) teamsChats = ans.split(",").map((x) => chats[Number(x.trim()) - 1]?.id).filter((x): x is string => !!x);
+      } else io.say("The Teams MCP returned no chats – sign in to it first, or give chat ids with --teams-chats.");
+    } catch (e: any) { io.say(`Could not list chats (${String(e?.message ?? e).slice(0, 120)}) – give chat ids with --teams-chats.`); }
+  }
+  const slackChannels = list(flags["slack-channels"]) ?? (flags.yes ? cur.slackChannels ?? [] : list(await io.ask(`Slack channel ids to read, comma-separated [${(cur.slackChannels ?? []).join(",")}]: `)) ?? cur.slackChannels ?? []);
+  const gs = typeof flags["git-share"] === "string" ? String(flags["git-share"]).toLowerCase() : flags.yes ? "" : (await io.ask("Share confirmed code knowledge in .claude/aiw/ with ticket PRs (changes .gitignore)? yes/no/later: ")).trim().toLowerCase();
+  const brain: ProjectBrain = { backend, ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}), teamsChats, slackChannels,
+    ...(teamsMcpUrl ? { teamsMcpUrl } : {}), ...(gs === "yes" || gs === "y" ? { gitShare: true } : gs === "no" || gs === "n" ? { gitShare: false } : typeof cur.gitShare === "boolean" ? { gitShare: cur.gitShare } : {}) };
+  upsertProject({ ...p, brain });
+  if (brain.gitShare === true) { const GL = await import("./gitLayer.js"); GL.setGitShare(projectId, true); }
+  const h = await backendFor(projectId, brain).health();
+  if (h.ok) await syncProject(projectId).catch(() => {});
+  return { ok: true, brain, message: `Shared brain for ${projectId}: ${backend}${url ? ` (${url})` : ""} – ${h.ok ? `reachable, ${h.notes ?? 0} notes` : `NOT reachable yet (${h.error ?? "?"}) – notes wait in the outbox`}. Sources: ${[teamsChats.length ? `Teams ${teamsChats.length} chat(s)` : "", slackChannels.length ? `Slack ${slackChannels.length} channel(s)` : "", "transcripts", "ticket retrospectives"].filter(Boolean).join(", ")}.` };
+}
+
+/** The other sub-commands; returns the text to print. */
+export async function sharedCommand(verb: string, projectId: string | undefined, rest: string[]): Promise<string> {
+  if (verb === "status") {
+    const st = await brainStatus(projectId ? [projectId] : undefined);
+    if (!st.length) return "No project has a shared brain yet – run: aiw brain shared setup <project>";
+    return st.map((s) => [`${s.project}: ${s.backend}${s.url ? ` ${s.url}` : ""} – ${s.health.ok ? "reachable" : `unreachable (${s.health.error ?? "?"})`}`,
+      `  notes cached ${s.cached}, outbox ${s.outbox}, last 24 h: ${s.stats.fresh} new, ${s.stats.updated} updated, ${s.stats.open} open, ${s.stats.wrong} wrong`,
+      `  sources: ${s.sources.map((x) => `${x.id} ${x.enabled ? (x.down ? "DOWN" : x.ok === false ? "failed" : "on") : "off"}`).join(", ")}`,
+      `  git share: ${s.gitShare === undefined ? "not asked yet" : s.gitShare ? "yes" : "no"}`].join("\n")).join("\n\n");
+  }
+  if (!projectId) return `Usage: aiw brain shared ${verb} <project>`;
+  if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }
+  if (verb === "search") { const q = rest.join(" "); if (!q) return "Usage: aiw brain shared search <project> <words>"; const n = await brainSearch(projectId, q, 10); return n.length ? formatNotes(n) : "Nothing found."; }
+  if (verb === "read") { const { runReader } = await import("./reader.js"); return (await runReader(projectId)).map((r) => `${r.source}: ${r.status}${r.detail ? ` – ${r.detail}` : ""}`).join("\n") || "No sources are set up."; }
+  return "Usage: aiw brain shared setup|status|sync|search|read <project>";
+}
