@@ -41,9 +41,28 @@ Further rules:
 - **Deletes.** Nothing is ever deleted except by undo.
 - **Write order.** All writes run one at a time through a queue, and each write is one git commit.
 
+## Sign-in: GitHub tokens and invite keys
+
+Every endpoint except `/health` needs one of these:
+
+- **GitHub token** (how AIW clients connect, with no setup): `Authorization: Bearer gh:<github-token>` or `X-GitHub-Token: <github-token>`. The server calls GitHub with the caller's token, only in memory, never stored or logged: `GET /user` for the login, and `GET /repos/{owner}/{repo}` for the permissions. Decisions are cached for about 10 minutes per (SHA-256 of the token, repo). If GitHub can't answer (rate limit, network, 5xx), the request is **denied** with a 503 that says why; access is never granted on an error. The GitHub login is the actor: it is the default `said_by`, `wrong_by` and lock holder, and it appears in commit messages. Set `GITHUB_API_URL` to use another API base (GitHub Enterprise, or a fake one in tests).
+- **Invite key** (for admins and scripts): `Authorization: Bearer <key>` from `invite <name>`. An invite key may do everything in every space.
+
+### Spaces (notes keyed by GitHub repository)
+
+- **Space id.** The repository id `owner/name` in lowercase, written as the folder name `owner__name`. GitHub owner names never contain `_`, so the first `__` splits it unambiguously. A product made of several repositories (an AIW project group) shares **one** space. Its id is the `owner__name` of its anchor repository: the alphabetically smallest repo id of the group when the space is first created. After that the id never changes, and later repositories are added to the space's list.
+- **Mapping.** `<vault>/.spaces.json` holds `{spaces: {<id>: {repos: [...], created, updated, by}}}`. It is git-ignored, so an undo never reverts it. A repo-style id that was never registered belongs to that one repository.
+- **Permissions (GitHub callers).** *Read* (search, changes, note) needs **pull** on **any** repository of the space. *Write* (save, mark-wrong, undo, lock) needs **push** on **any** repository of the space. For a public repository, reading also needs push, because team notes are not public. GitHub callers must name the space (`project=`) on search and changes. An undo is allowed only for a note commit whose every touched space the caller may write.
+- **Names.** Project and space names are 1-160 characters of letters, digits, `_`, `.` and `-`. They can't start with a dot and can't contain `..`, so a name is always one folder directly under the vault. Anything else gets a 400.
+
+| Method & path | Description |
+|---|---|
+| `POST /spaces/register` | `{space, repos:["owner/name"…], migrateFrom?:["old-project-id"…]}`. A **new** space needs push on every listed repository, and its id must be the `owner__name` of one of them. An **existing** space only grows, and every **added** repository needs push from the caller. Re-sending repos already in the list needs read access. `migrateFrom` moves notes saved under old local project ids (plain names: not repo-style, not a registered space) into the space, once, and needs write access. Each note keeps its id, its `project` is rewritten, and the move is one commit. Returns `{space, repos, migrated:{id: count}, read, write}`. |
+| `GET /spaces/:id` | `{space, repos, read, write}` for the caller. |
+
 ## API
 
-Every endpoint except `/health` needs the header `Authorization: Bearer <key>`. All bodies and responses are JSON.
+All bodies and responses are JSON.
 
 | Method & path | Description |
 |---|---|

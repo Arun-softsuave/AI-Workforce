@@ -4,13 +4,14 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { sharedDir, type BrainBackend } from "./backend.js";
+import { notesDir, spaceOf, type BrainBackend } from "./backend.js";
 import { searchNotes } from "./vault.js";
 import type { Note } from "./notes.js";
 
 export interface CacheFile { since?: string; syncedAt?: string; notes: Record<string, Note> }
 
-const file = (projectId: string) => path.join(sharedDir(projectId), "cache.json");
+// 3.9.2: one cache per notes space (projects of one group share it)
+const file = (projectId: string) => path.join(notesDir(projectId), "cache.json");
 
 export function readCache(projectId: string): CacheFile {
   try { const c = JSON.parse(fs.readFileSync(file(projectId), "utf8")); return { notes: {}, ...c }; } catch { return { notes: {} }; }
@@ -53,7 +54,7 @@ export function dropPending(projectId: string): void {
 
 export function searchCache(projectId: string, q: string, o: { limit?: number; kind?: string; status?: string } = {}): Note[] {
   const c = readCache(projectId);
-  return searchNotes(new Map(Object.entries(c.notes)), { project: projectId, q, limit: o.limit ?? 10, kind: o.kind, status: o.status });
+  return searchNotes(new Map(Object.entries(c.notes)), { project: spaceOf(projectId), q, limit: o.limit ?? 10, kind: o.kind, status: o.status });
 }
 
 export function cacheNotes(projectId: string): Note[] { return Object.values(readCache(projectId).notes); }

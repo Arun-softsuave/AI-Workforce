@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { Store } from "./store.js";
 import { authenticate } from "./auth.js";
 import { LIMITS, safeName } from "./notes.js";
+import { GitHubAuth, githubToken } from "./github.js";
+import { spaceRepos, planRegister, recordSpace, loadSpaces } from "./spaces.js";
 
 export class Locks {
   constructor() { /** @type {Map<string, {holder: string, expires: number}>} */ this.map = new Map(); }
@@ -51,13 +53,15 @@ function readBody(req) {
 
 /**
  * Create the server (not yet listening).
- * @param {{vault: string, log?: (m: string) => void}} opts
+ * @param {{vault: string, log?: (m: string) => void, githubApi?: string, githubCacheMs?: number}} opts
+ * githubApi: the GitHub API base URL (default env GITHUB_API_URL, else https://api.github.com) – tests point it at a fake.
  */
 export async function createMemoryServer(opts) {
   const log = opts.log || ((m) => console.log(`[${new Date().toISOString()}] ${m}`));
   const store = new Store({ vault: opts.vault, log });
   await store.init();
   const locks = new Locks();
+  const gh = new GitHubAuth({ api: opts.githubApi, cacheMs: opts.githubCacheMs });
 
   const server = httpServer(async (req, res) => {
     try {
@@ -65,45 +69,103 @@ export async function createMemoryServer(opts) {
       const path = url.pathname.replace(/\/+$/, "") || "/";
       const q = Object.fromEntries(url.searchParams);
       if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, notes: store.notes.size });
-      const user = authenticate(opts.vault, req.headers.authorization);
-      if (!user) return send(res, 401, { error: "missing or invalid API key" });
+      // who is calling: a GitHub token (checked against GitHub, never stored) or an invite key (admin / scripts)
+      const ghToken = githubToken(req.headers);
+      /** @type {{name: string, kind: "key" | "github", token?: string}} */
+      let who;
+      if (ghToken) who = { name: await gh.login(ghToken), kind: "github", token: ghToken };
+      else {
+        const key = authenticate(opts.vault, req.headers.authorization);
+        if (!key) return send(res, 401, { error: "missing or invalid API key or GitHub token" });
+        who = { name: key, kind: "key" };
+      }
+      const user = who.name;
+      /** May the caller read / write this space? Invite keys may do everything; GitHub callers per the space's repos. */
+      const can = async (space, need) => {
+        if (who.kind === "key") return true;
+        if (!safeName(space)) return false;
+        for (const r of spaceRepos(opts.vault, space)) {
+          const p = await gh.permission(/** @type {string} */ (who.token), r);
+          if (need === "read" ? p.pull : p.push) return true;
+        }
+        return false;
+      };
+      const deny = (space, need) => send(res, 403, { error: `${user} has no ${need === "read" ? "read (pull)" : "write (push)"} access to a GitHub repository of space ${space}` });
 
-      if (req.method === "GET" && path === "/search") {
+      if (req.method === "GET" && (path === "/search" || path === "/changes")) {
         if (q.project && !safeName(q.project)) return send(res, 400, { error: "bad project" });
-        return send(res, 200, { notes: store.search(q) });
+        if (who.kind === "github" && !q.project) return send(res, 400, { error: "project (space) required" });
+        if (q.project && !(await can(q.project, "read"))) return deny(q.project, "read");
+        if (path === "/search") return send(res, 200, { notes: store.search(q) });
+        if (q.since && Number.isNaN(Date.parse(q.since))) return send(res, 400, { error: "bad since" });
+        return send(res, 200, store.changes(q));
       }
       if (req.method === "GET" && path.startsWith("/note/")) {
         const n = store.get(decodeURIComponent(path.slice(6)));
+        if (n && !(await can(n.project, "read"))) return deny(n.project, "read");
         return n ? send(res, 200, n) : send(res, 404, { error: "not found" });
       }
-      if (req.method === "GET" && path === "/changes") {
-        if (q.since && Number.isNaN(Date.parse(q.since))) return send(res, 400, { error: "bad since" });
-        return send(res, 200, store.changes(q));
+      if (req.method === "GET" && path.startsWith("/spaces/")) {
+        const space = decodeURIComponent(path.slice(8));
+        if (!safeName(space)) return send(res, 400, { error: "bad space" });
+        return send(res, 200, { space, repos: spaceRepos(opts.vault, space), read: await can(space, "read"), write: await can(space, "write") });
       }
       if (req.method !== "POST") return send(res, 404, { error: "not found" });
       const body = await readBody(req);
 
+      if (path === "/spaces/register") {
+        const space = String(body.space || "");
+        if (!safeName(space)) return send(res, 400, { error: "bad space" });
+        const plan = planRegister(opts.vault, space, body.repos);
+        if (plan.error) return send(res, plan.status, { error: plan.error });
+        if (who.kind === "github") {
+          if (plan.added.length) {
+            for (const r of plan.added) if (!(await gh.permission(/** @type {string} */ (who.token), r)).push) return send(res, 403, { error: `${user} needs push access to ${r} to add it to space ${space}` });
+          } else if (!(await can(space, "read"))) return deny(space, "read");
+        }
+        if (plan.added.length) { recordSpace(opts.vault, space, plan.repos, user); log(`space ${space} ${plan.create ? "created" : "grew"} by ${user}: ${plan.added.join(", ")}`); }
+        // move notes saved under local project ids (before repo spaces) into the space – once; the folder is gone after
+        const migrated = {};
+        const known = loadSpaces(opts.vault).spaces;
+        for (const from of Array.isArray(body.migrateFrom) ? body.migrateFrom.slice(0, 20).map(String) : []) {
+          if (!safeName(from) || from === space || from.includes("__") || known[from]) continue;
+          if (!(await can(space, "write"))) return deny(space, "write");
+          const m = await store.migrate(from, space, user);
+          if (m.moved) { migrated[from] = m.moved; log(`moved ${m.moved} note(s) from ${from} to ${space} by ${user}`); }
+        }
+        return send(res, 200, { space, repos: spaceRepos(opts.vault, space), migrated, read: await can(space, "read"), write: await can(space, "write") });
+      }
       if (path === "/save") {
         const list = Array.isArray(body) ? body : Array.isArray(body.notes) ? body.notes : null;
         if (!list) return send(res, 400, { error: "body must be an array of notes or {notes: [...]}" });
         if (list.length > LIMITS.notesPerRequest) return send(res, 413, { error: `at most ${LIMITS.notesPerRequest} notes per request` });
+        for (const sp of new Set(list.map((c) => c?.project).filter(safeName))) if (!(await can(sp, "write"))) return deny(sp, "write");
         const r = await store.save(list, user);
         log(`save by ${user}: ${r.results.length} candidate(s), commit ${r.commit || "none"}`);
         return send(res, 200, r);
       }
       if (path === "/mark-wrong") {
         if (!body.id) return send(res, 400, { error: "id required" });
-        const r = await store.markWrong({ id: String(body.id), by: body.by || user, reason: body.reason });
+        const n = store.notes.get(String(body.id));
+        if (n && !(await can(n.project, "write"))) return deny(n.project, "write");
+        const r = await store.markWrong({ id: String(body.id), by: who.kind === "github" ? user : body.by || user, reason: body.reason });
         return r ? send(res, 200, r) : send(res, 404, { error: "not found" });
       }
       if (path === "/lock/acquire" || path === "/lock/release") {
         if (!safeName(body.project) || !body.source) return send(res, 400, { error: "project and source required" });
+        if (!(await can(body.project, "write"))) return deny(body.project, "write");
         const holder = String(body.holder || user);
         const r = path.endsWith("acquire") ? locks.acquire(body.project, String(body.source), holder, body.ttlSec) : locks.release(body.project, String(body.source), holder);
         return send(res, r.ok ? 200 : 409, r);
       }
       if (path.startsWith("/undo/")) {
-        const r = await store.undo(decodeURIComponent(path.slice(6)));
+        const commit = decodeURIComponent(path.slice(6));
+        if (who.kind === "github") {
+          const touched = await store.commitProjects(commit);
+          if (!touched.length) return send(res, 403, { error: "only note commits can be undone with a GitHub token" });
+          for (const sp of touched) if (!(await can(sp, "write"))) return deny(sp, "write");
+        }
+        const r = await store.undo(commit);
         if (r.error) return send(res, r.status || 400, { error: r.error });
         log(`undo by ${user}: ${r.reverted}`);
         return send(res, 200, r);
@@ -115,7 +177,7 @@ export async function createMemoryServer(opts) {
       if (!res.headersSent) send(res, status, { error: status === 500 ? "internal error" : e.message });
     }
   });
-  return { server, store, locks };
+  return { server, store, locks, github: gh };
 }
 
 /** Copy the vault to <backupDir>/<YYYY-MM-DD> once per day. Returns a stop function. */

@@ -188,6 +188,8 @@ export async function readAllProjects(): Promise<ReaderRun[]> {
   try { const E = await import("../../engine/engine.js"); if (E.isPaused()) return []; } catch { /* no engine */ }
   if (await usageLimitPaused()) return [];
   const { brainProjects, syncProject } = await import("./index.js");
+  // 3.9.2: projects not on the team server yet get another try (GitHub connected later, server back, remote added)
+  try { const { autoConnectAll } = await import("./autoConnect.js"); await autoConnectAll(); } catch (e: any) { logger.warn("shared brain auto-connect failed", { error: e?.message }); }
   const all: ReaderRun[] = [];
   for (const pid of brainProjects()) {
     await syncProject(pid).catch(() => {});

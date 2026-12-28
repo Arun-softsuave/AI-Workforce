@@ -5,7 +5,7 @@
 import { v39On, loadProjects } from "../../core/config.js";
 import { getMeta, setMeta, delMeta } from "../../core/db.js";
 import { logger } from "../../core/log.js";
-import { backendFor, brainOf, type BrainBackend } from "./backend.js";
+import { backendFor, brainOf, spaceOf, type BrainBackend } from "./backend.js";
 import { queueSave, replayOutbox, outboxSize } from "./outbox.js";
 import { syncCache, searchCache, mergeIntoCache, cacheNotes, dropPending } from "./cache.js";
 import { hasSecret, validateCandidate, type Candidate, type Note, type SaveResult } from "./notes.js";
@@ -55,7 +55,7 @@ export async function saveTeamNotes(projectId: string, candidates: Candidate[], 
 
 function pendingNote(projectId: string, c: Candidate, i: number): Note {
   const at = new Date().toISOString();
-  return { id: `pending-${Date.now()}-${i}`, project: projectId, kind: c.kind as any, status: "active", source: (c.source ?? "ticket") as any, source_ref: c.source_ref ?? "",
+  return { id: `pending-${Date.now()}-${i}`, project: spaceOf(projectId), kind: c.kind as any, status: "active", source: (c.source ?? "ticket") as any, source_ref: c.source_ref ?? "",
     said_by: c.said_by ?? "", said_at: c.said_at ?? at, subject: c.subject ?? "", claim: c.claim, body: c.body ?? c.claim, seen_in: [], conflicts_with: [], tags: ["pending"], created_at: at, updated_at: at };
 }
 

@@ -1218,6 +1218,8 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
     upsertProject(p);
     fs.mkdirSync(paths.projectDir(pid), { recursive: true });
     audit("user", "project.add", pid, { keys, repo });
+    // 3.9.2: join the repository's notes space on the team server with the GitHub sign-in (no prompts; the reason when not)
+    try { const { autoConnect } = await import("../brain/shared/autoConnect.js"); await autoConnect(pid); } catch { /* shown in aiw brain shared status */ }
     progress("project", "done", `${pid} → ${keys.join(",") || "no Jira"} · ${repo ?? "no GitHub remote"} · ${abs}`);
     // 21 Nov (E2): the setup gaps (paired backend, cloud keys, CI that only runs on GitHub, Docker / uv, disk) are found
     // now, once – not in the middle of the first ticket. Fast: no agent, no lint or test run (`aiw ready` does those).

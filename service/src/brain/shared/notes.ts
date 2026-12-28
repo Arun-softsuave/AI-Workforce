@@ -35,7 +35,8 @@ export interface Candidate {
 export type SaveAction = "created" | "skipped" | "replaced" | "open" | "dropped" | "rejected";
 export interface SaveResult { commit: string | null; droppedSecrets: number; results: { action: SaveAction; id?: string; reason?: string; replaces?: string; conflicts_with?: string }[] }
 
-const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+// 3.9.2: up to 160 chars so repo-style space ids ("owner__name") fit; still one folder name (no separators, no "..")
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$/;
 export function safeName(s: unknown): s is string { return typeof s === "string" && SAFE_NAME.test(s) && !s.includes(".."); }
 
 /** Serialize a note to markdown with YAML frontmatter (values in JSON flow style, which is valid YAML). */

@@ -5,7 +5,7 @@
  */
 import { v39On, getProject, loadProjects } from "../../core/config.js";
 import { getMeta } from "../../core/db.js";
-import { backendFor, brainOf, whoAmI } from "./backend.js";
+import { backendFor, brainOf, whoAmI, spaceOf } from "./backend.js";
 import { brainProjects, brainStats, brainSearch, isDown, syncProject } from "./index.js";
 import { cacheNotes, readCache } from "./cache.js";
 import { outboxSize } from "./outbox.js";
@@ -80,7 +80,7 @@ export function checkupLine(): string {
 }
 
 export interface BrainProjectStatus {
-  project: string; backend: string; url?: string; health: { ok: boolean; notes?: number; error?: string };
+  project: string; backend: string; url?: string; space?: string; auth?: string; health: { ok: boolean; notes?: number; error?: string };
   outbox: number; cached: number; syncedAt?: string; stats: ReturnType<typeof brainStats>;
   recent: { id: string; claim: string; status: string; said_by: string; source: string; updated_at?: string }[];
   open: { id: string; claim: string; said_by: string }[]; wrong: { id: string; claim: string; wrong_by?: string }[];
@@ -99,7 +99,7 @@ export async function brainStatus(projectIds = brainProjects(), o: { health?: bo
     const enabled = new Set(sourcesFor(project).map((s) => s.id));
     const rows = cursorRows(project);
     out.push({
-      project, backend: b.backend, url: b.url, health, outbox: outboxSize(project), cached: notes.length, syncedAt: readCache(project).syncedAt,
+      project, backend: b.backend, url: b.url, space: spaceOf(project, b), auth: b.backend === "server" ? b.auth ?? "key" : undefined, health, outbox: outboxSize(project), cached: notes.length, syncedAt: readCache(project).syncedAt,
       stats: brainStats(project),
       recent: byTime.slice(0, 10).map((n) => ({ id: n.id, claim: n.claim, status: n.status, said_by: n.said_by, source: n.source, updated_at: n.updated_at })),
       open: notes.filter((n) => n.status === "open").slice(0, 20).map((n) => ({ id: n.id, claim: n.claim, said_by: n.said_by })),

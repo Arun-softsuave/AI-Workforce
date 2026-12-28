@@ -12,7 +12,9 @@ export const LIMITS = { noteBytes: 8 * 1024, notesPerRequest: 200, requestBytes:
 
 /** @typedef {{[k:string]: any, body: string}} Note */
 
-const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+// project / space folder names: plain ids ("p1") and repo-style ids ("owner__name", up to 39 + 2 + 100 chars); never a
+// path separator, never "..", never a leading dot – so a name can only ever be one folder directly under the vault
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$/;
 export function safeName(s) { return typeof s === "string" && SAFE_NAME.test(s) && !s.includes(".."); }
 
 /** Serialize a note to markdown with YAML frontmatter (values in JSON flow style, which is valid YAML). */

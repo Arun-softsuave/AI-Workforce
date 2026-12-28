@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import path from "node:path";
 import YAML from "yaml";
-import { paths, ensureBaseDirs } from "./paths.js";
+import { paths, ensureBaseDirs, serviceRoot } from "./paths.js";
 
 export type Tier = "small" | "medium" | "large";
 export type Autonomy = "observe" | "plan" | "prepare" | "publish-drafts" | "shadow";
@@ -89,7 +90,9 @@ export interface Settings {
     /** 3.8: "works like a human" items (all default on) plus numbers: briefTokens, remindAfterH, maxCheckerRounds. */
     v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
     /** 3.9: Teams understanding switches (all on by default), plus inputRoots (extra folders a local path may be in). */
-    v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[]; limitFallback?: "api-key" | "pause"; keyDailyCapUsd?: number };
+    v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[]; limitFallback?: "api-key" | "pause"; keyDailyCapUsd?: number;
+      /** 3.9.2: the team memory server every project connects to (default: the plugin's defaults.json); projects.<id>.brain.url overrides. */
+      brainUrl?: string };
     /**
      * 2.3: "per-phase" (default) – a Claude-led ticket gets a fresh session per phase (plan, build, each PR fix job),
      * handed over with a short handoff note; "single" – one session resumed for the whole ticket (2.0–2.2 behaviour).
@@ -233,6 +236,12 @@ export interface ProjectBrain {
   teamsMcpUrl?: string;
   /** M9: may AIW share .claude/aiw/ through git (true/false); unset = not asked yet (asked once). */
   gitShare?: boolean;
+  /** 3.9.2: how the server is signed in to – "github" (the user's GitHub token, checked by the server) or "key" (an invite key in keyRef). */
+  auth?: "github" | "key";
+  /** 3.9.2: the notes space on the server ("owner__name" of the product's anchor repository) – shared by the projects of one group. */
+  space?: string;
+  /** 3.9.2: set by `aiw brain shared setup` – auto-connect leaves a hand-made setup alone. */
+  manual?: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -324,8 +333,10 @@ export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" 
   | "modelKeys" | "autoSwitch" | "modelView" | "keyEnv" | "costGuard"
   // Phase D (Shared Brain): brainClient M2(+M3), brainTickets M8, brainSources M4, brainReader M5, brainTimer M6,
   // brainUpload M7, brainGit M9, brainControls M10, brainSetup M11
-  | "brainClient" | "brainTickets" | "brainSources" | "brainReader" | "brainTimer" | "brainUpload" | "brainGit" | "brainControls" | "brainSetup";
-export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup"];
+  | "brainClient" | "brainTickets" | "brainSources" | "brainReader" | "brainTimer" | "brainUpload" | "brainGit" | "brainControls" | "brainSetup"
+  // 3.9.2: brainAutoConnect – every project joins its repository's space on the team server with the user's GitHub sign-in
+  | "brainAutoConnect";
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect"];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
   "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
@@ -424,7 +435,30 @@ function normaliseBrain(b: any): ProjectBrain {
     teamsChats: list(b.teamsChats), slackChannels: list(b.slackChannels),
     ...(b.teamsMcpUrl ? { teamsMcpUrl: String(b.teamsMcpUrl) } : {}),
     ...(typeof b.gitShare === "boolean" ? { gitShare: b.gitShare } : {}),
+    ...(b.auth === "github" || b.auth === "key" ? { auth: b.auth } : {}),
+    ...(b.space ? { space: String(b.space) } : {}),
+    ...(b.manual === true ? { manual: true } : {}),
   };
+}
+
+/**
+ * 3.9.2: the plugin's shipped defaults (service/defaults.json) – values a team ships with its copy of the plugin, such as
+ * the shared memory server's URL. Read-only here; settings.yaml overrides them. AIW_PLUGIN_DEFAULTS=0 ignores the file
+ * (tests), AIW_PLUGIN_DEFAULTS=<path> reads another one.
+ */
+export function pluginDefaults(): { workflow?: { v39?: Record<string, unknown> } } {
+  const env = process.env.AIW_PLUGIN_DEFAULTS;
+  if (env === "0") return {};
+  const f = env && env !== "1" ? env : path.join(serviceRoot(), "defaults.json");
+  try { const j = JSON.parse(fs.readFileSync(f, "utf8")); return j && typeof j === "object" ? j : {}; } catch { return {}; }
+}
+
+/** 3.9.2: the team memory server URL (workflow.v39.brainUrl, else the plugin default), or undefined. */
+export function brainUrl(s?: { workflow?: { v39?: Record<string, unknown> } }): string | undefined {
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  const v = w?.v39?.brainUrl ?? pluginDefaults().workflow?.v39?.brainUrl;
+  return typeof v === "string" && /^https?:\/\//i.test(v.trim()) ? v.trim().replace(/\/+$/, "") : undefined;
 }
 
 export function saveProjects(list: ProjectConfig[]): void {

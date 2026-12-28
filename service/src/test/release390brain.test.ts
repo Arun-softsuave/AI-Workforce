@@ -69,7 +69,7 @@ const freshLocal = (pid: string, name: string) => new LocalBackend(pid, path.joi
 // ------------------------------------------------------------------ switches
 
 test("brain switches: one v39 key per item M2, M4–M11, all on by default, AIW_V39_OFF turns one off", () => {
-  assert.deepEqual(V39_BRAIN_KEYS, ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup"]);
+  assert.deepEqual(V39_BRAIN_KEYS, ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect"]);
   for (const k of V39_BRAIN_KEYS) assert.equal(v39On(k), true, k);
   process.env.AIW_V39_OFF = "brainReader,brainGit";
   try { assert.equal(v39On("brainReader"), false); assert.equal(v39On("brainGit"), false); assert.equal(v39On("brainClient"), true); }
@@ -624,4 +624,141 @@ test("3.9.1 (7): a refused lock push takes back ONLY our lock commit (no reset -
   assert.equal(fs.readFileSync(path.join(dir, "scratch.txt"), "utf8"), "local work", "uncommitted work is kept");
   assert.equal(fs.existsSync(path.join(dir, ".locks", "teams.json")), false);
   assert.doesNotMatch(fs.readFileSync(path.join(SRC, "brain", "shared", "backend.ts"), "utf8"), /"reset", "--hard", "HEAD~1"/);
+});
+
+// ------------------------------------------------------------------ 3.9.2 zero-touch sharing (brainAutoConnect)
+
+test("3.9.2 repo identity: https / ssh / scp remotes, .git, credentials and case → owner/name; group space id", async () => {
+  const A = await import("../brain/shared/autoConnect.js");
+  assert.equal(A.repoIdFromRemote("https://github.com/Acme/Web-App.git"), "acme/web-app");
+  assert.equal(A.repoIdFromRemote("https://github.com/Acme/Web-App"), "acme/web-app");
+  assert.equal(A.repoIdFromRemote("https://x-access-token:abc123@github.com/Acme/api.git\n"), "acme/api");
+  assert.equal(A.repoIdFromRemote("git@github.com:ACME/My_Repo.js.git"), "acme/my_repo.js");
+  assert.equal(A.repoIdFromRemote("ssh://git@github.com/Acme/api.git"), "acme/api");
+  assert.equal(A.repoIdFromRemote("Acme/Api"), "acme/api");
+  assert.equal(A.repoIdFromRemote("https://github.com/"), undefined);
+  assert.equal(A.repoIdFromRemote(""), undefined);
+  assert.equal(A.repoSpaceId("acme/web-app"), "acme__web-app");
+  // a group: the alphabetically smallest repo is the anchor, unless a sibling already has a space (never changes)
+  assert.equal(A.groupSpaceId(["acme/zeta-api", "acme/alpha-web"]), "acme__alpha-web");
+  assert.equal(A.groupSpaceId(["acme/zeta-api", "acme/alpha-web"], [undefined, "acme__zeta-api"]), "acme__zeta-api");
+  assert.equal(A.groupSpaceId([]), undefined);
+  // the default URL is a setting (workflow.v39.brainUrl) with a plugin-file default, never a constant in the code
+  const { brainUrl } = await import("../core/config.js");
+  assert.equal(brainUrl({ workflow: { v39: { brainUrl: "https://brain.example.com/" } } }), "https://brain.example.com");
+  assert.equal(brainUrl({ workflow: { v39: {} } }), undefined, "tests ignore the shipped defaults.json");
+  const f = path.join(TMP, "plugin-defaults.json");
+  fs.writeFileSync(f, JSON.stringify({ workflow: { v39: { brainUrl: "https://team-brain.example.com" } } }));
+  process.env.AIW_PLUGIN_DEFAULTS = f;
+  try { assert.equal(brainUrl({ workflow: { v39: {} } }), "https://team-brain.example.com"); } finally { process.env.AIW_PLUGIN_DEFAULTS = "0"; }
+  const shipped = JSON.parse(fs.readFileSync(path.join(ROOT, "service", "defaults.json"), "utf8"));
+  assert.match(String(shipped.workflow?.v39?.brainUrl ?? ""), /^https:\/\//);
+});
+
+async function startServerEnv(vault: string, port: number, env: Record<string, string>): Promise<ChildProcess> {
+  const ch = spawn(process.execPath, [path.join(MEMSRV, "cli.js"), "serve", "--vault", vault, "--port", String(port)], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
+  await new Promise<void>((res, rej) => {
+    const t = setTimeout(() => rej(new Error("memory server did not start")), 20_000);
+    ch.stdout!.on("data", (d) => { if (/listening/.test(String(d))) { clearTimeout(t); res(); } });
+    ch.on("exit", (c) => { clearTimeout(t); rej(new Error(`memory server exited ${c}`)); });
+  });
+  return ch;
+}
+
+test("3.9.2 auto-connect: GitHub sign-in to the real memory server (fake GitHub API), group space, migration, shared lock, no prompts", { timeout: 120_000 }, async () => {
+  const http = await import("node:http");
+  const A = await import("../brain/shared/autoConnect.js");
+  const { setGithubTokenProvider, spaceOf, backendFor: bf } = await import("../brain/shared/backend.js");
+  const { updateSettings, removeProject } = await import("../core/config.js");
+  // fake GitHub: tok-dev = "devon" with push on both repos of the product
+  const perms: Record<string, { pull: boolean; push: boolean }> = { "acme/zeta-api": { pull: true, push: true }, "acme/alpha-web": { pull: true, push: true } };
+  const gh = http.createServer((req, res) => {
+    if (req.headers.authorization !== "Bearer tok-dev") { res.writeHead(401); res.end("{}"); return; }
+    if (req.url === "/user") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ login: "devon" })); return; }
+    const m = /^\/repos\/(.+)$/.exec(req.url ?? "");
+    const p = m && perms[m[1]];
+    if (!p) { res.writeHead(404); res.end("{}"); return; }
+    res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ private: true, permissions: p }));
+  });
+  await new Promise<void>((r) => gh.listen(0, "127.0.0.1", () => r()));
+  const ghUrl = `http://127.0.0.1:${(gh.address() as net.AddressInfo).port}`;
+  const vault = path.join(TMP, "auto-vault");
+  const out = execFileSync(process.execPath, [path.join(MEMSRV, "cli.js"), "invite", "admin", "--vault", vault], { encoding: "utf8", windowsHide: true });
+  const key = /(aiwm_\S+)/.exec(out)![1];
+  const port = await freePort();
+  const srv = await startServerEnv(vault, port, { GITHUB_API_URL: ghUrl });
+  const url = `http://127.0.0.1:${port}`;
+  const cloneWith = (name: string, remote?: string) => { const d = repo(name); if (remote) g(d, "remote", "add", "origin", remote); return d; };
+  try {
+    // two repos of one product (group "acme-prod"); ga1 was on the server with an invite key under its local id
+    const { setSecret } = await import("../core/secrets.js");
+    setSecret(keyRefFor("ga1"), key);
+    upsertProject(normaliseProject({ id: "ga1", group: "acme-prod", local: { path: cloneWith("ga1", "https://github.com/Acme/Zeta-API.git") }, roles: ["fullstack-developer"],
+      brain: { backend: "server", url, keyRef: keyRefFor("ga1"), teamsChats: [], slackChannels: [] } }));
+    upsertProject(normaliseProject({ id: "ga2", group: "acme-prod", local: { path: cloneWith("ga2", "git@github.com:acme/alpha-web.git") }, roles: ["fullstack-developer"] }));
+    resetBackends(); setBackendFactory();
+    const old = await saveTeamNotes("ga1", [{ project: "ga1", kind: "decision", subject: "api style", claim: "The API uses REST with JSON", source: "teams", source_ref: "c1/m1", said_by: "Ann" }]);
+    assert.equal(old.saved, true, String(old.error));
+    assert.ok(fs.existsSync(path.join(vault, "ga1")));
+    // a save that waited on this computer under the old id (outbox) and the old cache
+    queueSave("ga1", [{ project: "ga1", kind: "owner", subject: "web owner", claim: "Bea owns the web app", source: "teams", source_ref: "c1/m2" }]);
+    assert.equal(readOutbox("ga1").length, 1);
+    assert.ok(Object.keys(readCache("ga1").notes).length >= 1);
+
+    // no GitHub connection → stays as it is, the reason is shown
+    setGithubTokenProvider(() => undefined);
+    updateSettings((s) => { (s.workflow as any).v39 = { ...((s.workflow as any).v39 ?? {}), brainUrl: url }; });
+    const none = await A.autoConnect("ga2");
+    assert.equal(none.ok, false); assert.match(none.reason, /no GitHub connection/);
+    assert.equal(getProject("ga2")!.brain, undefined, "nothing changed");
+    // a clone without a remote and no github.repo → local, with the reason
+    setGithubTokenProvider(() => "tok-dev");
+    upsertProject(normaliseProject({ id: "ga3", local: { path: cloneWith("ga3") }, roles: ["fullstack-developer"] }));
+    const nr = await A.autoConnect("ga3");
+    assert.equal(nr.ok, false); assert.match(nr.reason, /no GitHub remote/);
+
+    // with the GitHub token: both join ONE space (the anchor = smallest repo id), no prompt anywhere (no io is even passed)
+    const r = await A.autoConnectAll();
+    assert.equal(r.ga1?.ok, true, r.ga1?.reason); assert.equal(r.ga2?.ok, true, r.ga2?.reason);
+    for (const id of ["ga1", "ga2"]) {
+      const b = getProject(id)!.brain!;
+      assert.equal(b.backend, "server"); assert.equal(b.auth, "github"); assert.equal(b.space, "acme__alpha-web"); assert.equal(b.url, url);
+      assert.equal(spaceOf(id), "acme__alpha-web");
+    }
+    const spaces = JSON.parse(fs.readFileSync(path.join(vault, ".spaces.json"), "utf8"));
+    assert.deepEqual(spaces.spaces["acme__alpha-web"].repos, ["acme/alpha-web", "acme/zeta-api"]);
+    // server side: the old ga1 folder moved into the space; client side: cache and outbox re-keyed to the space
+    assert.ok(!fs.existsSync(path.join(vault, "ga1")));
+    assert.ok(fs.existsSync(path.join(paths.home(), "brain-shared", "ga1", "outbox.json.migrated")));
+    assert.equal(readOutbox("ga2").length, 1, "the waiting save is now in the space's outbox");
+    resetBackends();
+    const sync = await syncProject("ga2");
+    assert.equal(sync.ok, true, String(sync.error)); assert.equal(sync.sent, 1);
+    assert.equal(searchCache("ga2", "REST JSON")[0]?.project, "acme__alpha-web");
+    assert.equal(searchCache("ga1", "owns web app")[0]?.claim, "Bea owns the web app");
+    // saves now go to the space with the GitHub login as the actor; said_by defaults to it
+    const s = await saveTeamNotes("ga1", [{ project: "ga1", kind: "fact", subject: "deploy", claim: "Deploys run on merge to main", source: "ticket" }]);
+    assert.equal(s.saved, true, String(s.error));
+    assert.equal((await bf("ga2").search({ q: "deploys merge" }))[0]?.said_by, "devon");
+    const st = await sharedCommand("status", "ga1", []);
+    assert.match(st, /space acme__alpha-web \(GitHub sign-in\)/);
+    assert.match(await sharedCommand("status", "ga3", []), /ga3: not on the team server – no GitHub remote/);
+    // one reader per space across users: ga1 and ga2 share the lock
+    assert.equal((await bf("ga1").lock.acquire("teams", "pc-a:devon", 60)).ok, true);
+    const l2 = await bf("ga2").lock.acquire("teams", "pc-b:devon", 60);
+    assert.equal(l2.ok, false); assert.equal(l2.holder, "pc-a:devon");
+    await bf("ga1").lock.release("teams", "pc-a:devon");
+    // the brief and brain_search read the space's cache
+    assert.match(teamBlock("ga2", "Which API style: REST with JSON?"), /REST with JSON/);
+    // a hand-made setup is left alone
+    upsertProject({ ...getProject("ga3")!, brain: { backend: "local", manual: true, teamsChats: [], slackChannels: [] } });
+    assert.match((await A.autoConnect("ga3")).reason, /set up by hand/);
+  } finally {
+    setGithubTokenProvider();
+    updateSettings((s) => { delete (s.workflow as any).v39?.brainUrl; });
+    for (const id of ["ga1", "ga2", "ga3"]) removeProject(id);
+    resetBackends();
+    await stopServer(srv);
+    await new Promise<void>((r) => gh.close(() => r()));
+  }
 });

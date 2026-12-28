@@ -1,0 +1,8 @@
+{
+  "_comment": "Plugin-level defaults shipped with this copy of AI Workforce. settings.yaml (workflow.v39.*) overrides them; projects.<id>.brain.url overrides brainUrl per project.",
+  "workflow": {
+    "v39": {
+      "brainUrl": "https://aiw-brain.softsuaveai.space"
+    }
+  }
+}

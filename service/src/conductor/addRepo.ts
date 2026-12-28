@@ -38,6 +38,8 @@ export async function addRepo(a: AddRepoArgs, who: string, opts: { background?: 
   } as any);
   upsertProject(p);
   audit(`user:${who}`, "project.added", id, { github: gh, via: "teams" });
+  // 3.9.2: join the product's notes space on the team server (GitHub sign-in, no prompts)
+  try { const { autoConnectSoon } = await import("../brain/shared/autoConnect.js"); autoConnectSoon(id); } catch { /* best effort */ }
   const learn = async () => {
     const lines: string[] = [];
     try { const { onboardProject } = await import("../brain/brain.js"); await onboardProject(id); lines.push("✅ Learned its code, conventions and rules"); } catch (e: any) { lines.push(`⚠️ Learning it: ${String(e?.message ?? e).slice(0, 120)}`); }

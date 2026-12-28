@@ -4,7 +4,7 @@
  * sources (Teams Personal MCP endpoint + chats chosen from the list the MCP returns, Slack channel ids), and the
  * one-time git-share answer. Everything can also be given as flags for scripted setups.
  */
-import { v39On, getProject, upsertProject, type ProjectBrain } from "../../core/config.js";
+import { v39On, getProject, upsertProject, loadProjects, type ProjectBrain } from "../../core/config.js";
 import { setSecret, type SecretName } from "../../core/secrets.js";
 import { backendFor, keyRefFor, cfSecretRefFor } from "./backend.js";
 import { syncProject, brainSearch } from "./index.js";
@@ -79,7 +79,8 @@ export async function sharedSetup(projectId: string, flags: Record<string, unkno
   }
   const slackChannels = list(flags["slack-channels"]) ?? (flags.yes ? cur.slackChannels ?? [] : list(await io.ask(`Slack channel ids to read, comma-separated [${(cur.slackChannels ?? []).join(",")}]: `)) ?? cur.slackChannels ?? []);
   const gs = typeof flags["git-share"] === "string" ? String(flags["git-share"]).toLowerCase() : flags.yes ? "" : (await io.ask("Share confirmed code knowledge in .claude/aiw/ with ticket PRs (changes .gitignore)? yes/no/later: ")).trim().toLowerCase();
-  const brain: ProjectBrain = { backend, ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}),
+  // 3.9.2: a hand-made setup is an override – auto-connect (GitHub sign-in) leaves it alone from now on
+  const brain: ProjectBrain = { backend, manual: true, ...(backend === "server" ? { auth: "key" as const } : {}), ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}),
     ...(cfAccessClientId ? { cfAccessClientId } : {}), ...(cfAccessSecretRef ? { cfAccessSecretRef } : {}), teamsChats, slackChannels,
     ...(teamsMcpUrl ? { teamsMcpUrl } : {}), ...(gs === "yes" || gs === "y" ? { gitShare: true } : gs === "no" || gs === "n" ? { gitShare: false } : typeof cur.gitShare === "boolean" ? { gitShare: cur.gitShare } : {}) };
   upsertProject({ ...p, brain });
@@ -93,11 +94,15 @@ export async function sharedSetup(projectId: string, flags: Record<string, unkno
 export async function sharedCommand(verb: string, projectId: string | undefined, rest: string[]): Promise<string> {
   if (verb === "status") {
     const st = await brainStatus(projectId ? [projectId] : undefined);
-    if (!st.length) return "No project has a shared brain yet – run: aiw brain shared setup <project>";
-    return st.map((s) => [`${s.project}: ${s.backend}${s.url ? ` ${s.url}` : ""} – ${s.health.ok ? "reachable" : `unreachable (${s.health.error ?? "?"})`}`,
+    // 3.9.2: projects that did not auto-connect, with the reason
+    const { autoStatus, isAutoConnected } = await import("./autoConnect.js");
+    const notConnected = loadProjects().filter((p) => (!projectId || p.id === projectId) && !isAutoConnected(p.brain))
+      .map((p) => `${p.id}: not on the team server – ${autoStatus(p.id)?.reason ?? "not tried yet (the service connects it at start and on the brain timer)"}`);
+    if (!st.length) return [...notConnected, "No project has a shared brain yet – connect GitHub, or run: aiw brain shared setup <project>"].join("\n");
+    return st.map((s) => [`${s.project}: ${s.backend}${s.url ? ` ${s.url}` : ""}${s.space && s.space !== s.project ? ` space ${s.space}` : ""}${s.auth ? ` (${s.auth === "github" ? "GitHub sign-in" : "invite key"})` : ""} – ${s.health.ok ? "reachable" : `unreachable (${s.health.error ?? "?"})`}`,
       `  notes cached ${s.cached}, outbox ${s.outbox}, last 24 h: ${s.stats.fresh} new, ${s.stats.updated} updated, ${s.stats.open} open, ${s.stats.wrong} wrong`,
       `  sources: ${s.sources.map((x) => `${x.id} ${x.enabled ? (x.down ? "DOWN" : x.ok === false ? "failed" : "on") : "off"}`).join(", ")}`,
-      `  git share: ${s.gitShare === undefined ? "not asked yet" : s.gitShare ? "yes" : "no"}`].join("\n")).join("\n\n");
+      `  git share: ${s.gitShare === undefined ? "not asked yet" : s.gitShare ? "yes" : "no"}`].join("\n")).concat(notConnected).join("\n\n");
   }
   if (!projectId) return `Usage: aiw brain shared ${verb} <project>`;
   if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }

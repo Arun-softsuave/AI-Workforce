@@ -53,19 +53,54 @@ export function whoAmI(): string {
 
 export const sharedDir = (projectId: string) => path.join(paths.home(), "brain-shared", projectId);
 
+/**
+ * 3.9.2: the notes space a project reads and writes – its repository space on the server once auto-connect (or setup)
+ * set one (projects of one group share it), else the project id itself. The cache, the outbox, the server calls, the
+ * reader lock, briefs and retro saves all go through this.
+ */
+export function spaceOf(projectId: string, b: ProjectBrain = brainOf(projectId)): string {
+  return b.backend === "server" && b.space ? b.space : projectId;
+}
+/** Where the cache and outbox of a project's space live on this computer. */
+export const notesDir = (projectId: string) => path.join(paths.home(), "brain-shared", spaceOf(projectId));
+
+// ---------------------------------------------------------------------------- GitHub sign-in (3.9.2)
+
+let ghTokenOverride: (() => string | undefined) | undefined;
+let ghTokenCache: { v: string | undefined; at: number } | undefined;
+/** For tests: replace where the GitHub token comes from (undefined = the real lookup). */
+export function setGithubTokenProvider(f?: () => string | undefined): void { ghTokenOverride = f; ghTokenCache = undefined; }
+/**
+ * The user's GitHub token from the existing GitHub connection: the vault entry the connect page saves (github.token),
+ * else the `gh` CLI login. Kept in memory for 5 minutes; never written anywhere or logged.
+ */
+export async function githubToken(): Promise<string | undefined> {
+  if (ghTokenOverride) return ghTokenOverride();
+  if (ghTokenCache && Date.now() - ghTokenCache.at < 5 * 60_000) return ghTokenCache.v;
+  let v = getSecret("github.token");
+  if (!v && process.env.AIW_NO_GH_CLI !== "1") { const { tokenFromGhCli } = await import("../../connectors/github.js"); v = tokenFromGhCli(); }
+  ghTokenCache = { v, at: Date.now() };
+  return v;
+}
+
 // ---------------------------------------------------------------------------- server
 
 export class HttpError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
 export class ServerBackend implements BrainBackend {
   readonly kind = "server" as const;
-  constructor(private project: string, private url: string, private key: () => string | undefined, private timeoutMs = 10_000,
+  /** key: the Bearer value – an invite key, or "gh:<GitHub token>" for GitHub sign-in (3.9.2). */
+  constructor(private project: string, private url: string, private key: () => string | undefined | Promise<string | undefined>, private timeoutMs = 10_000,
     private access: () => { id?: string; secret?: string } = () => ({})) {}
+  /** 3.9.2: register this space's repositories (and move notes kept under old local project ids into it). */
+  async registerSpace(repos: string[], migrateFrom: string[] = []): Promise<{ space: string; repos: string[]; migrated: Record<string, number>; read: boolean; write: boolean }> {
+    return this.call("POST", "/spaces/register", { space: this.project, repos, migrateFrom });
+  }
   private async call(method: string, p: string, body?: unknown, okStatuses: number[] = []): Promise<any> {
-    const key = this.key();
+    const key = await this.key();
     const cf = this.access();
     const cfHeaders: Record<string, string> = cf.id && cf.secret ? { "CF-Access-Client-Id": cf.id, "CF-Access-Client-Secret": cf.secret } : {};
-    if (!key && p !== "/health") throw new HttpError(401, "no memory server key in the OS vault – run: aiw brain shared setup <project>");
+    if (!key && p !== "/health") throw new HttpError(401, "no sign-in for the memory server – connect GitHub (aiw connect github) or run: aiw brain shared setup <project>");
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
@@ -219,7 +254,9 @@ export function setBackendFactory(f?: (projectId: string) => BrainBackend): void
 
 export function backendFor(projectId: string, b: ProjectBrain = brainOf(projectId)): BrainBackend {
   if (override) return override(projectId);
-  if (b.backend === "server" && b.url) return new ServerBackend(projectId, b.url, () => (b.keyRef ? getSecret(b.keyRef as SecretName) : undefined), 10_000,
+  if (b.backend === "server" && b.url && b.auth === "github") return new ServerBackend(spaceOf(projectId, b), b.url, async () => { const t = await githubToken(); return t ? `gh:${t}` : undefined; }, 10_000,
+    () => ({ id: b.cfAccessClientId, secret: b.cfAccessSecretRef ? getSecret(b.cfAccessSecretRef as SecretName) : undefined }));
+  if (b.backend === "server" && b.url) return new ServerBackend(spaceOf(projectId, b), b.url, () => (b.keyRef ? getSecret(b.keyRef as SecretName) : undefined), 10_000,
     () => ({ id: b.cfAccessClientId, secret: b.cfAccessSecretRef ? getSecret(b.cfAccessSecretRef as SecretName) : undefined }));
   if (b.backend === "git" && b.url) return new GitBackend(projectId, b.url);
   return new LocalBackend(projectId);

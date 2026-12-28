@@ -4,13 +4,14 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { sharedDir } from "./backend.js";
+import { notesDir } from "./backend.js";
 import type { Candidate } from "./notes.js";
 
 export interface OutboxEntry { at: string; candidates: Candidate[]; tries: number }
 const MAX_ENTRIES = 2000;
 
-const file = (projectId: string) => path.join(sharedDir(projectId), "outbox.json");
+// 3.9.2: one outbox per notes space (the server backend sets each candidate's project to the space when sending)
+const file = (projectId: string) => path.join(notesDir(projectId), "outbox.json");
 
 export function readOutbox(projectId: string): OutboxEntry[] {
   try { const x = JSON.parse(fs.readFileSync(file(projectId), "utf8")); return Array.isArray(x) ? x : []; } catch { return []; }

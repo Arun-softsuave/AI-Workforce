@@ -25,6 +25,9 @@ export class Store {
     await fsp.mkdir(this.vault, { recursive: true });
     const gi = join(this.vault, ".gitignore");
     if (!existsSync(gi)) await fsp.writeFile(gi, ".keys.json\n.keys.json.tmp\n");
+    // 3.9.2: the space → repositories list is server state, not note history (an undo must never revert it)
+    const giText = readFileSync(gi, "utf8");
+    if (!/^\.spaces\.json$/m.test(giText)) await fsp.writeFile(gi, giText.replace(/\n?$/, "\n") + ".spaces.json\n.spaces.json.tmp\n");
     if (!existsSync(join(this.vault, ".git"))) {
       await this.git("init", "-q");
       await this.git("add", "-A");
@@ -206,6 +209,38 @@ export class Store {
       const upd = { ...n, status: "wrong", wrong_by: String(by || ""), wrong_reason: String(reason || "").slice(0, 500), updated_at: new Date().toISOString() };
       const commit = await this.writeAndCommit([upd], `mark wrong ${id} by ${upd.wrong_by}`);
       return { commit, note: upd };
+    });
+  }
+
+  /** The project folders a commit touched (for checking who may undo it). */
+  async commitProjects(commit) {
+    if (!/^[0-9a-f]{7,40}$/i.test(commit)) return [];
+    try {
+      const { stdout } = await this.git("show", "--name-only", "--format=", commit);
+      return [...new Set(stdout.split(/\r?\n/).map((l) => l.split("/")[0]).filter((p) => p && safeName(p) && !p.startsWith(".")))];
+    } catch { return []; }
+  }
+
+  /**
+   * 3.9.2: move a project's notes to another project / space folder (a local project id becoming a repo space).
+   * Every note keeps its id; its `project` field is rewritten. One commit. Returns how many notes moved.
+   */
+  migrate(from, to, by) {
+    return this.enqueue(async () => {
+      if (!safeName(from) || !safeName(to) || from === to) return { moved: 0 };
+      const moving = [...this.notes.values()].filter((n) => n.project === from);
+      if (!moving.length) return { moved: 0 };
+      for (const n of moving) {
+        await fsp.rm(this.pathOf(n), { force: true });
+        n.project = to; n.updated_at = new Date().toISOString();
+      }
+      for (const r of this.removed) if (r.project === from) r.project = to;
+      if (this.removed.length) await fsp.writeFile(join(this.vault, ".removed.json"), JSON.stringify(this.removed, null, 1));
+      // remove only the now-empty folders (never a recursive delete)
+      for (const k of KINDS) await fsp.rmdir(join(this.vault, from, k)).catch(() => {});
+      await fsp.rmdir(join(this.vault, from)).catch(() => {});
+      const commit = await this.writeAndCommit(moving, `move ${moving.length} note(s) from ${from} to ${to} by ${by}`);
+      return { moved: moving.length, commit };
     });
   }
 
