@@ -29,6 +29,7 @@ import { CLAUDE_FIX_STEPS } from "./claudeFix.js";
 import { CRITERIA_VERIFY_STEPS } from "./criteriaVerify.js";
 import { TICKET_VERIFY_STEPS, TICKET_CHECKER_AGENT } from "./ticketVerify.js";
 import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
+import { DESIGN_SHORTLIST_AGENT, DESIGN_FINDER_AGENT } from "../designFinder.js";
 import { JUDGE_AGENT } from "../verifyJudge.js";
 import { ASK_GATE_AGENT } from "../askGate.js";
 import { SCOUT_AGENT } from "../contextNeeds.js";
@@ -45,6 +46,8 @@ export const WAVE4_AGENTS: Record<string, AgentDef> = {
   // 21 Nov (C1 / C2): is the ticket already built? which Figma frame is this ticket's screen?
   "existing-work": EXISTING_WORK_AGENT,
   "design-matcher": DESIGN_MATCHER_AGENT,
+  "design-shortlist": DESIGN_SHORTLIST_AGENT,
+  "design-finder": DESIGN_FINDER_AGENT,
   ...SCOPE_AGENTS,
   auditor: AUDITOR_AGENT,
   "gap-analyst": GAP_ANALYST_AGENT,

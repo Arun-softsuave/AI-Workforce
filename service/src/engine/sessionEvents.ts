@@ -11,7 +11,9 @@ export type SessionEventKind = "brief_sent" | "skill_loaded" | "source_read" | "
   // 3.9.4 (B6): the brain note ids that went into a brief (ref = project, detail = comma-separated ids)
   | "brain_notes"
   // 3.10: a question the gate judged; a message to the session with its blocks and why; what the driver chose; a needed source
-  | "ask_gate" | "message" | "driver" | "scout" | "first_call";
+  | "ask_gate" | "message" | "driver" | "scout" | "first_call"
+  // 3.10.1: which design was chosen and why
+  | "design";
 
 export interface SessionEvent { id: number; task_id: string; session_id: string | null; phase: string | null; kind: SessionEventKind;
   ref: string | null; detail: string | null; tokens: number | null; at: string }
@@ -55,7 +57,7 @@ export function savePrompt(taskId: string, phase: string, text: string, sessionI
 }
 
 /** 3.10 (part 7): in order, everything Claude was told, asked for and decided for – with the reason. */
-export interface TimelineRow { at: string; kind: "message" | "driver" | "question" | "scout" | "first_call"; title: string; detail: string[]; tokens?: number; file?: string }
+export interface TimelineRow { at: string; kind: "message" | "driver" | "question" | "scout" | "design" | "first_call"; title: string; detail: string[]; tokens?: number; file?: string }
 export function contextTimeline(taskId: string): TimelineRow[] {
   const out: TimelineRow[] = [];
   for (const e of eventsOf(taskId)) {
@@ -71,6 +73,7 @@ export function contextTimeline(taskId: string): TimelineRow[] {
         d.unchanged?.length ? `Not repeated (Claude already has it): ${d.unchanged.map(name).join(", ")}` : ""].filter(Boolean) as string[] });
     } else if (e.kind === "driver") out.push({ at: e.at, kind: "driver", title: `Next step chosen: ${String(e.ref ?? "").replace(/_/g, " ")}${d.times > 1 ? ` (same failure ${d.times}×)` : ""}`, detail: [d.instruction, d.reason && `Why: ${d.reason}`].filter(Boolean) });
     else if (e.kind === "ask_gate") out.push({ at: e.at, kind: "question", title: ({ answered: "Question answered without you", repair: "Question avoided: repaired", decide: "Small choice made for you", ask: "Question sent to you" } as Record<string, string>)[e.ref ?? ""] ?? "Question", detail: [d.question, d.answer && `→ ${d.answer}`, d.source && `Source: ${d.source}`, d.reason && `Why: ${d.reason}`].filter(Boolean) });
+    else if (e.kind === "design") out.push({ at: e.at, kind: "design", title: `Design: ${e.ref ?? ""}`, detail: [d.why, ...(d.frames ?? [])].filter(Boolean) });
     else if (e.kind === "scout" && Array.isArray(d)) out.push({ at: e.at, kind: "scout", title: e.ref === "added" ? "Claude found another source it needs" : "What this ticket depends on", detail: d.length ? d.map((n: any) => `${n.level}: ${n.id} – ${n.why}`) : [e.ref === "failed" ? "could not be worked out – the ticket's own links are required" : "nothing beyond the ticket's own links"] });
     else if (e.kind === "first_call") out.push({ at: e.at, kind: "first_call", title: `Session started (${e.phase ?? ""})`, detail: [`${d.tools} tools, ${d.skills} skills, ${d.helpers} helpers listed`] });
   }

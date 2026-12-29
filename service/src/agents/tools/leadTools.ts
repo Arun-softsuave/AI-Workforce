@@ -351,9 +351,11 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       catch (e) { docNote = ` (The design document could not be updated: ${errMsg(e)})`; }
       // 3.7 (G-11): the plan message says what it leaves out and whether the use case still works
       const scope = o.requireRtm ? await scopeOf(taskId) : "";
-      let skipped = "";
+      let skipped = "", design = "";
+      // 3.10.1: which design it builds from, and how to correct it – always said
+      if (o.requireRtm && v310On("designFinder")) { const now = getTask(itemId); if (now) design = (await import("../../engine/designFinder.js")).designLine(now); }
       try { const SL = await import("../../engine/sourceLedger.js"); const sk = SL.skippedSources(itemId); if (sk.length) skipped = `Sources not read (and why):\n${sk.map((x) => `- ${x.id}: ${x.why}`).join("\n")}`; } catch { /* none */ }
-      const note = setOutcome(holder, { kind: "plan", summary, plan: [plan, scope, skipped].filter(Boolean).join("\n\n") });
+      const note = setOutcome(holder, { kind: "plan", summary, plan: [plan, design, scope, skipped].filter(Boolean).join("\n\n") });
       return reply("Plan sent for approval. End your turn now." + note + docNote);
     },
 

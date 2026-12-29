@@ -656,6 +656,7 @@ async function notAChange(ref: string, reason: string, who: string, channel: str
 
 export async function applyDecision(a: Approval): Promise<void> {
   let t = getTask(a.task_id);
+  if (t && a.action === "implement_plan" && a.reason) await (await import("./designFinder.js")).takeDesignFrom(t, a.reason, a.approver ?? "you");
   if (t && t.state !== "AWAITING_APPROVAL") {
     // engine v2: work on an open PR (a fix) asks for approval without changing the item's state
     const job = jobForApproval(a.id);

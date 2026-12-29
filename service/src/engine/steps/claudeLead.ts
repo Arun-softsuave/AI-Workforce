@@ -644,7 +644,7 @@ export async function gatherLeadInputs(ctx: StepCtx, targets: string[]): Promise
   // 3.6.0-A (gap 5): Figma was down while matching – remembered; when it reconnects the session is told to find the frame
   try {
     const { healthRow } = await import("../../intake/health.js");
-    const hasFrames = !!getTask(lead.id)!.data.framePointers?.length || /none/.test(String(getTask(lead.id)!.data.designFrameChoice?.how ?? ""));
+    const hasFrames = !!getTask(lead.id)!.data.framePointers?.length || /none|no screen/.test(String(getTask(lead.id)!.data.designFrameChoice?.how ?? ""));
     if (!hasFrames && (healthRow("figma")?.state === "down" || !!getTask(lead.id)!.data.figmaUnreadable)) mergeData(lead.id, { figmaMissedAt: new Date().toISOString() });
   } catch { /* health unknown */ }
   // 3.1 (A2): where the code graph points for this ticket – run by the code once, so every session starts from it
@@ -710,7 +710,8 @@ export async function ticketContext(lead: Task): Promise<string> {
   let frames = "";
   try { const { itemFramePointers } = await import("../../knowledge/figma.js"); frames = itemFramePointers(lead).map((f) => `- ${f.name} (file ${f.fileKey}, node ${f.nodeId}) ${f.link}`).join("\n"); } catch { /* no Figma */ }
   const links = (Array.isArray(lead.data.links) ? lead.data.links : []).map((l: any) => `- ${typeof l === "string" ? l : `${l.kind ?? ""} ${l.title ?? ""} ${l.url ?? ""}`.trim()}`).join("\n");
-  const noDesign = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style." : "";
+  const noDesign = lead.data.designFrameChoice?.how === "none" ? "The user said this ticket has NO UI design – follow the existing app style."
+    : !frames && lead.data.designFrameChoice?.by === "aiw" ? `## Design\n${lead.data.designFrameChoice.how === "no screen" ? "No design was looked for: the ticket changes no screen" : "No design was found"} (${lead.data.designFrameChoice.why}). If the work turns out to change a screen, look for its frame with the figma tool or ask – never invent a design.` : "";
   const feedback = uniqueLines(lead.data.feedback ?? []).map((f) => `- ${f}`).join("\n");
   // 3.6.0-A (gap 7): the developer's standing area rules ("only backend", "don't touch X") reach every lead session
   let areaRules = "";
@@ -728,7 +729,7 @@ export async function ticketContext(lead: Task): Promise<string> {
     accepted ? `## Failures the user accepted (do not fix or ask about these again; a NEW failing test is not covered)\n${accepted}` : "",
     links ? `## Links in the ticket\n${links}` : "",
     lead.data.leadDocs ? `## Documents linked from the ticket (read for you – data)\n${lead.data.leadDocs}` : "",
-    frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}` : noDesign,
+    frames ? `## Figma frames of this ticket (read them with the figma lookup tool for exact values)\n${frames}${lead.data.designFrameChoice?.missing ? `\nNo frame was found for: ${lead.data.designFrameChoice.missing} – look for it with the figma tool; never invent how it looks without saying so in the plan.` : ""}` : noDesign,
     S.scopeNoteBlock(lead).trim(),
     feedback ? `## Feedback from the user (all of it – apply every point)\n${feedback}` : "",
     infoBlock(lead.data),

@@ -312,6 +312,48 @@ export function cachedFrame(fileKey: string, nodeId: string, version: string, de
   return f ? { ...f, fromCache: true } : undefined;
 }
 
+/** A frame's layers from Figma's answer, kept on disk for this file version. */
+function keepFrame(fileKey: string, id: string, version: string, doc: any, names: NameMap, deps?: FigmaDeps): Frame {
+  const layers = exactValues(doc, names, frameLayerCap());
+  const cut = Math.max(0, visibleLayerCount(doc) - layers.length);
+  const frame: Frame = {
+    fileKey, nodeId: id, name: String(doc.name ?? id), type: String(doc.type ?? ""), version, layers,
+    text: `# Figma frame "${doc.name}" (${id}, file version ${version})\n${formatExact(layers)}${cut ? `\n… ${cut} more visible layers NOT shown (cut at ${layers.length}) – read the sub-frames by their node ids` : ""}`,
+    pointer: framePointer(String(doc.name ?? id), id, fileKey), fromCache: false, cutLayers: cut,
+  };
+  writeJson(entryFile(deps, fileKey, id, version), { ...frame, image: undefined, fromCache: undefined });
+  return frame;
+}
+
+/**
+ * 3.10.1: several frames and their pictures in two requests instead of several per frame (Figma limits requests, and a
+ * comparison with half of the pictures is worse than none). getFrame then answers from disk. Throws when Figma refuses.
+ */
+export async function warmFrames(fileKey: string, nodeIds: string[], version: string, deps?: FigmaDeps, images = true): Promise<void> {
+  const ids = [...new Set(nodeIds.map((x) => x.replace("-", ":")))];
+  const missing = ids.filter((id) => !cachedFrame(fileKey, id, version, deps));
+  if (missing.length) {
+    const r = await figmaGet(deps, `${API}/v1/files/${encodeURIComponent(fileKey)}/nodes?ids=${encodeURIComponent(missing.join(","))}&version=${encodeURIComponent(version)}`);
+    const names = await namesFor(fileKey, r, deps);
+    for (const id of missing) { const doc = r?.nodes?.[id]?.document; if (doc) keepFrame(fileKey, id, version, doc, names, deps); }
+  }
+  if (!images) return;
+  const noImage = ids.filter((id) => cachedFrame(fileKey, id, version, deps) && !fs.existsSync(imageFile(deps, fileKey, id, version)));
+  for (let i = 0; i < noImage.length; i += 5) {
+    const part = noImage.slice(i, i + 5);
+    const r = await figmaGet(deps, `${API}/v1/images/${encodeURIComponent(fileKey)}?ids=${encodeURIComponent(part.join(","))}&format=png&scale=2&version=${encodeURIComponent(version)}`);
+    await Promise.all(part.map(async (id) => {
+      const url = r?.images?.[id];
+      if (!url) return;
+      const buf = Buffer.from(await figmaGet(deps, url, false));
+      const file = imageFile(deps, fileKey, id, version);
+      ensureDir(path.dirname(file)); fs.writeFileSync(file, buf);
+    }));
+  }
+}
+
+const imageFile = (d: FigmaDeps | undefined, fileKey: string, id: string, version: string) => path.join(cacheDir(d), "images", `${safe(fileKey)}_${safe(id)}_${sha256(version).slice(0, 16)}.png`);
+
 /**
  * One Figma frame with its exact values. Cached by file key + node id + file version, so asking again costs one
  * version call (or none, when `version` is passed). need = "visual" also renders the frame image (cached too).
@@ -324,15 +366,7 @@ export async function getFrame(fileKey: string, nodeId: string, need: FrameNeed 
     const r = await figmaGet(deps, `${API}/v1/files/${encodeURIComponent(fileKey)}/nodes?ids=${encodeURIComponent(id)}&version=${encodeURIComponent(version)}`);
     const doc = r?.nodes?.[id]?.document;
     if (!doc) throw new Error(`Figma frame ${id} not found in file ${fileKey}`);
-    const names = await namesFor(fileKey, r, deps);
-    const layers = exactValues(doc, names, frameLayerCap());
-    const cut = Math.max(0, visibleLayerCount(doc) - layers.length);
-    frame = {
-      fileKey, nodeId: id, name: String(doc.name ?? id), type: String(doc.type ?? ""), version, layers,
-      text: `# Figma frame "${doc.name}" (${id}, file version ${version})\n${formatExact(layers)}${cut ? `\n… ${cut} more visible layers NOT shown (cut at ${layers.length}) – read the sub-frames by their node ids` : ""}`,
-      pointer: framePointer(String(doc.name ?? id), id, fileKey), fromCache: false, cutLayers: cut,
-    };
-    writeJson(entryFile(deps, fileKey, id, version), { ...frame, image: undefined, fromCache: undefined });
+    frame = keepFrame(fileKey, id, version, doc, await namesFor(fileKey, r, deps), deps);
   }
   if (need === "visual") frame.image = await frameImage(fileKey, id, version, deps);
   return frame;
@@ -341,7 +375,7 @@ export async function getFrame(fileKey: string, nodeId: string, need: FrameNeed 
 /** The frame rendered as a PNG – once per file version, kept on disk. Returns the file path. */
 export async function frameImage(fileKey: string, nodeId: string, version: string, deps?: FigmaDeps & { scale?: number }): Promise<string> {
   const id = nodeId.replace("-", ":");
-  const file = path.join(cacheDir(deps), "images", `${safe(fileKey)}_${safe(id)}_${sha256(version).slice(0, 16)}.png`);
+  const file = imageFile(deps, fileKey, id, version);
   if (fs.existsSync(file)) return file;
   const r = await figmaGet(deps, `${API}/v1/images/${encodeURIComponent(fileKey)}?ids=${encodeURIComponent(id)}&format=png&scale=${deps?.scale ?? 2}&version=${encodeURIComponent(version)}`);
   if (r?.err) throw new Error("Figma could not render the frame image");

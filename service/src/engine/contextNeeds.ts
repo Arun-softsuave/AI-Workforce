@@ -55,13 +55,15 @@ const shared = (a: Set<string>, b: string) => [...words(b)].filter((w) => a.has(
 
 /** Titles of what exists for this ticket's repositories – never contents (a team note is one line: its title is its text). */
 /** The frames of a design file. A large file takes minutes to list: kept for a day, waited for at most `waitMs` (the listing goes on for the next ticket); an older list is better than none. */
-export async function framesOf<T>(file: string, load: () => Promise<T[]>, waitMs = 90_000): Promise<T[]> {
+export async function framesOf<T>(file: string, load: () => Promise<T[]>, waitMs = 90_000, version?: string): Promise<T[]> {
   const fs = await import("node:fs"); const path = await import("node:path");
   const { aiwHome } = await import("../core/paths.js");
   const at = path.join(aiwHome(), "cache", "figma-frames", `${file.replace(/\W/g, "")}.json`);
   let old: T[] = [];
-  try { old = JSON.parse(fs.readFileSync(at, "utf8")); if (Date.now() - fs.statSync(at).mtimeMs < 24 * 3600_000) return old; } catch { /* not listed yet */ }
-  const fresh = load().then((x) => { if (x.length) { fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, JSON.stringify(x)); } return x.length ? x : old; }).catch(() => old);
+  // with the file's version (3.10.1): listed again only when the file changed – a frame added today is found today
+  const seen = () => { try { return fs.readFileSync(`${at}.version`, "utf8"); } catch { return ""; } };
+  try { old = JSON.parse(fs.readFileSync(at, "utf8")); if (version ? seen() === version : Date.now() - fs.statSync(at).mtimeMs < 24 * 3600_000) return old; } catch { /* not listed yet */ }
+  const fresh = load().then((x) => { if (x.length) { fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, JSON.stringify(x)); fs.writeFileSync(`${at}.version`, version ?? ""); } return x.length ? x : old; }).catch(() => old);
   let timer: NodeJS.Timeout | undefined;
   try { return await Promise.race([fresh, new Promise<T[]>((r) => { timer = setTimeout(() => r(old), waitMs); })]); } finally { clearTimeout(timer); }
 }

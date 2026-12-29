@@ -106,6 +106,11 @@ export async function findDesignFrames(ctx: StepCtx, projects: ProjectConfig[], 
   const front = projects.filter((p) => isFrontendProject(p));
   if (!front.length) return undefined;
   const text = ticketText(t);
+  // 3.10.1: found by number, name and picture; a link to a frame in the ticket still wins
+  {
+    const D = await import("./designFinder.js");
+    if (D.designFinderOn(ctx) && !(figmaKeyFromText(text) && figmaNodeFromText(text))) return D.findDesign(ctx, front, text);
+  }
   // your answer to the one question
   const answered = answeredFrame(t);
   if (answered?.pointer) { await savePointers(ctx, [answered.pointer], "you chose it"); return undefined; }

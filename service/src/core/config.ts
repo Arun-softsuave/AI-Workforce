@@ -385,8 +385,10 @@ export function v39List(key: string, s?: { workflow?: { v39?: Record<string, unk
  * control: stop / change replies / cost; scout: what a ticket depends on; builder: messages from blocks, nothing sent twice;
  * driver: the next message fits the situation; askGate: a question only when a person is needed; questionFormat; toolMenu; contextView.
  */
-export type V310Key = "control" | "scout" | "builder" | "driver" | "askGate" | "questionFormat" | "toolMenu" | "contextView";
-export const V310_KEYS: V310Key[] = ["control", "scout", "builder", "driver", "askGate", "questionFormat", "toolMenu", "contextView"];
+export type V310Key = "control" | "scout" | "builder" | "driver" | "askGate" | "questionFormat" | "toolMenu" | "contextView"
+  // 3.10.1: the ticket's design is searched by number, name and picture; asked or waited for, never skipped silently
+  | "designFinder";
+export const V310_KEYS: V310Key[] = ["control", "scout", "builder", "driver", "askGate", "questionFormat", "toolMenu", "contextView", "designFinder"];
 export function v310On(key: V310Key, s?: { workflow?: { v310?: Record<string, unknown> } }): boolean {
   if ((process.env.AIW_V310_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
   let w = s?.workflow;

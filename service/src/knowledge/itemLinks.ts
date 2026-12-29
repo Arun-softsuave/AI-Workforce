@@ -58,7 +58,8 @@ export function attachLinks(taskId: string, links: ResolvedLink[], opts: { noDes
   const frames = links.flatMap((l) => (l.frames?.length ? l.frames : l.frame ? [l.frame] : [])).filter((f): f is FramePointer => !!f);
   const data: Record<string, unknown> = {};
   if (frames.length) {
-    const have = (Array.isArray(t.data.framePointers) ? t.data.framePointers : []).flatMap((p: any) => typeof p === "string" ? parseFramePointers(p) : []);
+    // 3.10.1: a design AIW found itself is replaced by the one you name, not kept next to it
+    const have = t.data.designFrameChoice?.by === "aiw" ? [] : (Array.isArray(t.data.framePointers) ? t.data.framePointers : []).flatMap((p: any) => typeof p === "string" ? parseFramePointers(p) : []);
     const merged = [...frames, ...have.filter((h: FramePointer) => !frames.some((f) => f.fileKey === h.fileKey && f.nodeId === h.nodeId))];
     data.framePointers = merged.map(framePointerLine);
     data.designFrameChoice = { how: "you sent it in Teams", at: nowIso() };
