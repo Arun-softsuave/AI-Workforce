@@ -214,7 +214,7 @@ test("ticket from Teams: plan approval -> question while building -> PR approval
   assert.match(lastMessage(), /Should refunds above 1000 need a manager's approval\?\n\n1️⃣  Yes, above 1000   ⭐ recommended\n\n2️⃣  No limit for managers/);
   // Claude Code can see where it is (status), but cannot answer
   assert.match(taskDetail("PAY-7")!.now, /asked you a question/);
-  assert.equal(taskDetail("PAY-7")!.waitingFor, "your answer in Teams");
+  assert.equal(taskDetail("PAY-7")!.waitingFor, "your answer (here or in Teams)");
   assert.equal((await answerTask("PAY-7", "1", "Owner", "claude-code")).ok, false);
 
   // 5. the answer by number

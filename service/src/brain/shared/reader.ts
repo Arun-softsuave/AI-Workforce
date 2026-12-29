@@ -86,7 +86,7 @@ export function refWithin(ref: string, allowed: string[]): boolean {
 }
 
 /** Validate the reader's JSON into candidates per project (secrets dropped, capped). */
-export function readerCandidates(projectId: string, sourceKind: string, data: any, projects = loadProjects(), refsWithin?: string[]): { byProject: Map<string, Candidate[]>; dropped: number; secrets: number } {
+export function readerCandidates(projectId: string, sourceKind: string, data: any, projects = loadProjects(), refsWithin?: string[], max = MAX_NOTES_PER_RUN): { byProject: Map<string, Candidate[]>; dropped: number; secrets: number } {
   const byProject = new Map<string, Candidate[]>();
   let dropped = 0, secrets = 0, n = 0;
   for (const x of Array.isArray(data?.notes) ? data.notes : []) {
@@ -99,7 +99,7 @@ export function readerCandidates(projectId: string, sourceKind: string, data: an
       source_ref: String(x?.source_ref ?? "").slice(0, 300), said_by: String(x?.said_by ?? "").slice(0, 100),
       ...(x?.said_at && !Number.isNaN(Date.parse(x.said_at)) ? { said_at: new Date(x.said_at).toISOString() } : {}) };
     if (textHasSecret([c.claim, c.subject, c.source_ref].join("\n"))) { secrets++; continue; }
-    if (++n > MAX_NOTES_PER_RUN) { dropped++; continue; }
+    if (++n > max) { dropped++; continue; }
     const target = routeProject(projectId, `${c.claim} ${c.subject}`, projects);
     if (!byProject.has(target)) byProject.set(target, []);
     byProject.get(target)!.push({ ...c, project: target });
@@ -125,13 +125,13 @@ export function readerPrompt(projectId: string, source: SourceAdapter, batch: So
 export interface ReaderRun { source: string; status: "ok" | "skipped" | "locked" | "failed" | "empty"; saved?: number; queued?: number; detail?: string }
 
 /** Read every set-up source of one project once. */
-export async function runReader(projectId: string, o: { be?: BrainBackend; holder?: string } = {}): Promise<ReaderRun[]> {
+export async function runReader(projectId: string, o: { be?: BrainBackend; holder?: string; /** 3.11: this source only */ only?: string } = {}): Promise<ReaderRun[]> {
   if (!v39On("brainReader")) return [{ source: "*", status: "skipped", detail: "switched off (workflow.v39.brainReader)" }];
   if (!v39On("brainSources")) return [{ source: "*", status: "skipped", detail: "sources switched off (workflow.v39.brainSources)" }];
   const be = o.be ?? backendFor(projectId);
   const holder = o.holder ?? holderId();
   const out: ReaderRun[] = [];
-  for (const src of sourcesFor(projectId)) {
+  for (const src of sourcesFor(projectId).filter((x) => !o.only || x.id === o.only)) {
     let lock;
     try { lock = await be.lock.acquire(src.id, holder, 1800); }
     catch (e: any) {
@@ -151,25 +151,60 @@ export async function runReader(projectId: string, o: { be?: BrainBackend; holde
   return out;
 }
 
+/** 3.11: at most MAX_ITEMS_CHARS per session. Before, what did not fit was dropped and still counted as read. */
+export function itemGroups<T extends { text: string }>(items: T[], max = MAX_ITEMS_CHARS): T[][] {
+  const out: T[][] = [];
+  let used = 0;
+  for (const i of items) { if (!out.length || used + i.text.length > max) { out.push([]); used = 0; } out[out.length - 1].push(i); used += i.text.length; }
+  return out;
+}
+
+/** The reading itself: one session per group of items; the notes of all of them. A failed group fails the whole reading (it is read again). */
+async function readBatch(projectId: string, src: SourceAdapter, batch: SourceBatch, step?: (done: number, of: number) => void): Promise<{ ok: boolean; data?: any; error?: string }> {
+  const { getRunner } = await import("../../agents/runner.js");
+  const servers: Record<string, unknown> = { [BRAIN_SERVER]: await brainSearchServer(projectId).catch(() => ({})) };
+  if (batch.mcp) servers[batch.mcp.server] = batch.mcp.config;
+  const groups = batch.mcp ? [batch.items] : itemGroups(batch.items);
+  const notes: any[] = [], unread: any[] = [];
+  for (const [i, items] of groups.entries()) {
+    step?.(i, groups.length);
+    const r = await getRunner().run({
+      agent: "brain-reader", tier: "medium",
+      system: "You read team conversations and keep only what the team decided or stated clearly, as notes. Follow the instructions in the prompt exactly. Never send anything.",
+      prompt: readerPrompt(projectId, src, { ...batch, items }), schema: READER_SCHEMA, tools: [], maxTurns: batch.mcp ? 25 : 8,
+      mcp: { servers, allow: [BRAIN_SEARCH_TOOL, ...(batch.mcp?.allow ?? [])], deny: batch.mcp?.deny ?? [], guard: batch.mcp?.guard },
+    });
+    try { const { recordUsage } = await import("../../engine/tasks.js"); recordUsage(`brain:${projectId}`, r as any, { agent: "brain-reader" }); } catch { /* usage is best effort */ }
+    if (!r.ok) return { ok: false, error: String(r.error ?? "reader failed") };
+    notes.push(...(Array.isArray(r.data?.notes) ? r.data.notes : [])); unread.push(...(Array.isArray(r.data?.unread_chats) ? r.data.unread_chats : []));
+  }
+  return { ok: true, data: { notes, unread_chats: unread } };
+}
+
+/**
+ * 3.11: read a transcript for this computer only. The same reading, but nothing goes through the shared-notes path: the
+ * notes are returned and stored as a private document by the caller.
+ */
+export async function readPrivately(projectId: string, name: string, text: string, step?: (done: number, of: number) => void): Promise<Candidate[]> {
+  const { cleanTranscript, chunkText } = await import("./sources/transcript.js");
+  const chunks = chunkText(cleanTranscript(text)), said_at = new Date().toISOString();
+  const items = chunks.map((c, i) => ({ id: `${i + 1}`, text: c, said_at, source_ref: `transcript:${name}#${i + 1}`, where: `transcript "${name}" part ${i + 1}/${chunks.length}` }));
+  const src = { id: "transcript", kind: "transcript", enabled: () => true, listNew: async () => ({ items, cursor: "" }) } as SourceAdapter;
+  const r = await readBatch(projectId, src, { items, cursor: "" }, step);
+  if (!r.ok) throw new Error(r.error);
+  return [...readerCandidates(projectId, "transcript", r.data, [], undefined, MAX_NOTES_PER_RUN * itemGroups(items).length).byProject.values()].flat();
+}
+
 async function readOne(projectId: string, src: SourceAdapter): Promise<ReaderRun> {
   const batch = await src.listNew(projectId, getCursor(projectId, src.id));
   upAgain(projectId, src.id);
   if (src.id === "teams") upAgain(projectId, "teams-sign-in");
   if (!batch.items.length && !batch.mcp) { setCursor(projectId, src.id, batch.cursor, true, "nothing new"); return { source: src.id, status: "empty" }; }
-  const { getRunner } = await import("../../agents/runner.js");
-  const servers: Record<string, unknown> = { [BRAIN_SERVER]: await brainSearchServer(projectId).catch(() => ({})) };
-  if (batch.mcp) servers[batch.mcp.server] = batch.mcp.config;
-  const r = await getRunner().run({
-    agent: "brain-reader", tier: "medium",
-    system: "You read team conversations and keep only what the team decided or stated clearly, as notes. Follow the instructions in the prompt exactly. Never send anything.",
-    prompt: readerPrompt(projectId, src, batch), schema: READER_SCHEMA, tools: [], maxTurns: batch.mcp ? 25 : 8,
-    mcp: { servers, allow: [BRAIN_SEARCH_TOOL, ...(batch.mcp?.allow ?? [])], deny: batch.mcp?.deny ?? [], guard: batch.mcp?.guard },
-  });
-  try { const { recordUsage } = await import("../../engine/tasks.js"); recordUsage(`brain:${projectId}`, r as any, { agent: "brain-reader" }); } catch { /* usage is best effort */ }
+  const r = await readBatch(projectId, src, batch);
   if (!r.ok) { setCursor(projectId, src.id, undefined, false, String(r.error ?? "reader failed")); return { source: src.id, status: "failed", detail: String(r.error ?? "reader failed").slice(0, 200) }; }
   // 3.9.7: still signed in after the session? If not, messages may be unread: throws, the cursor stays, they are read next time
   await batch.mcp?.check?.();
-  const { byProject, dropped, secrets } = readerCandidates(projectId, src.kind, r.data, undefined, batch.mcp?.refsWithin);
+  const { byProject, dropped, secrets } = readerCandidates(projectId, src.kind, r.data, undefined, batch.mcp?.refsWithin, MAX_NOTES_PER_RUN * (batch.mcp ? 1 : itemGroups(batch.items).length));
   let saved = 0, queued = 0;
   for (const [pid, cands] of byProject) {
     const s = await saveTeamNotes(pid, cands);

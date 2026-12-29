@@ -7,6 +7,7 @@ import { toolCallToLine, testProgressFromOutput, recordActivity, getActivity, cl
 import { registerTimer, runTimed, listTimers, everyToMs } from "../core/timers.js";
 import { handleStream, streamClientCount, closeAllStreams, sseFrame } from "../api/stream.js";
 import { createTask, transition, mergeData, startStep, endStep, getTask } from "../engine/tasks.js";
+import { questionsKey, normaliseQuestions } from "../core/questions.js";
 import { requestApproval } from "../approvals/approvals.js";
 import { db } from "../core/db.js";
 import { overview, needsYou, workingNow, board, itemTimeline, agents, timers, connections, stageOf, dashboardRoutes, STATE_LABEL } from "../api/dashboardData.js";
@@ -289,10 +290,10 @@ test("dashboard data: needs, working, board, timeline, agents, connections, over
   // since 1.0.3 every button goes through /api/act – the same code as the Teams command, echoed to Teams
   assert.deepEqual(q.options.map((o) => o.label), ["Hide them", "Show them", "Write an answer", "You decide"]);
   assert.equal(q.recommended, 0);
-  assert.deepEqual(q.options[1], { label: "Show them", method: "POST", path: "/api/act", body: { id: ids.q.id, action: "option", value: "2" }, primary: false });
-  assert.deepEqual(q.options[2].body, { id: ids.q.id, action: "answer" });
+  assert.deepEqual(q.options[1], { label: "Show them", method: "POST", path: "/api/act", body: { id: ids.q.id, action: "option", value: "2", key: questionsKey(normaliseQuestions(getTask(ids.q.id)!.data.questions, 10)) }, primary: false });
+  assert.deepEqual(q.options[2].body, { id: ids.q.id, action: "answer", key: questionsKey(normaliseQuestions(getTask(ids.q.id)!.data.questions, 10)) });
   assert.ok(q.options[2].ask, "a free answer opens a text box");
-  assert.deepEqual(q.options[3].body, { id: ids.q.id, action: "you_decide" });
+  assert.deepEqual(q.options[3].body, { id: ids.q.id, action: "you_decide", key: questionsKey(normaliseQuestions(getTask(ids.q.id)!.data.questions, 10)) });
   const ap = needs[1];
   assert.equal(ap.options[0].path, "/api/act");
   assert.deepEqual(ap.options[0].body, { id: ids.a.id, action: "approve" });

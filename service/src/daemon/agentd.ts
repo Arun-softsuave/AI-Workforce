@@ -38,6 +38,8 @@ async function main(): Promise<void> {
   logger.info("aiw-agentd started", { pid: process.pid, port, recovered });
   audit("service", "service.start", undefined, { port, recovered, version: VERSION });
 
+  // 3.11: documents and transcripts that were being read when the service stopped
+  void import("../api/knowledge.js").then((K) => K.resumeItems()).catch((e: any) => logger.warn("knowledge items not resumed", { error: e?.message }));
   // Every background job is listed on the dashboard ("every 2 min · last run 40 s ago · healthy").
   registerTimers(settings);
   // Connector health (W3): every 5 min one cheap call per connector; down -> work that needs it waits, one reconnect message

@@ -15,13 +15,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { v39On, getProject, loadProjects, type ProjectConfig } from "../../core/config.js";
+import { v39On, v311On, getProject, loadProjects, type ProjectConfig } from "../../core/config.js";
 import { db, getMeta, setMeta } from "../../core/db.js";
 import { paths } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { brainOf, spaceOf, whoAmI } from "./backend.js";
 import { cacheNotes } from "./cache.js";
-import { norm, tokens, HEADER_RE, type Candidate, type Note } from "./notes.js";
+import { norm, tokens, HEADER_RE, PLAIN_LABEL, type Candidate, type Note } from "./notes.js";
 import { fireShare, withoutShare } from "./hook.js";
 import { gateRead } from "./gate.js";
 
@@ -263,6 +263,76 @@ export function docCandidates(title: string, slug: string, text: string, section
   return [full, ...docNoteCandidates(title, slug, sections)];
 }
 
+/** "Password: must be …" is a sentence, not a password – but the shared brain refuses a text that looks like one. */
+export const softenLabels = (t: string) => t.replace(PLAIN_LABEL, "$1 – ");
+
+const waitKey = (pid: string) => `docs.sharing.${pid}`;
+/** Documents changed here whose new state has not reached the shared brain yet (with the titles of older versions). */
+function waitingDocs(pid: string): Record<string, string[]> { try { return JSON.parse(getMeta(waitKey(pid)) ?? "{}"); } catch { return {}; } }
+export const docIsWaiting = (pid: string, slug: string): boolean => !!waitingDocs(pid)[slug];
+function setWaiting(pid: string, slug: string, titles: string[] | undefined): void {
+  const w = waitingDocs(pid);
+  if (titles) w[slug] = [...new Set([...(w[slug] ?? []), ...titles])]; else delete w[slug];
+  try { setMeta(waitKey(pid), JSON.stringify(w)); } catch { /* no db */ }
+}
+
+/**
+ * 3.11: bring the shared brain to this computer's version of one document: save the version in use (nothing for a private
+ * or removed one), then retire every shared note of older versions that it no longer says. Offline: finished later.
+ */
+export async function shareDocVersion(projectId: string, slug: string, oldTitles: string[] = []): Promise<void> {
+  if (!sharesProject(projectId)) return;
+  const D = await import("../docs.js");
+  setWaiting(projectId, slug, oldTitles);
+  const cands = await docState(D, projectId, slug);
+  const { saveTeamNotes } = await import("./index.js");
+  if (cands.length) { const r = await saveTeamNotes(projectId, cands); if (r.error) return; }
+  await settleDoc(projectId, slug);
+}
+/** The notes the version in use stands for ([] when it is private or removed). */
+async function docState(D: typeof import("../docs.js"), projectId: string, slug: string): Promise<Candidate[]> {
+  const cur = D.currentDoc(projectId, slug);
+  if (!cur || cur.private) return [];
+  const text = softenLabels(D.docText(cur.file));
+  return docCandidates(cur.meta.title, slug, text, D.splitSections(text)).filter((c) => isUseful(c).ok);
+}
+async function settleDoc(projectId: string, slug: string): Promise<void> {
+  const D = await import("../docs.js"), H = await import("../handbook.js");
+  const { backendFor } = await import("./backend.js"), { syncCache } = await import("./cache.js");
+  const be = backendFor(projectId);
+  const say = (x: { subject?: string; claim?: string }) => `${norm(x.subject)}|${norm(x.claim)}`;
+  const keep = new Set((await docState(D, projectId, slug)).map(say));
+  const titles = waitingDocs(projectId)[slug] ?? [];
+  const repo = getProject(projectId)?.local?.path;
+  const facts = new Set(repo ? H.HANDBOOK_FILES.flatMap((f) => H.readDoc(repo, f).facts).filter((f) => f.status !== "replaced").map((f) => norm(f.text)) : []);
+  try {
+    await syncCache(projectId, be);
+    const version = D.currentDoc(projectId, slug)?.meta.version;
+    for (const n of cacheNotes(projectId)) {
+      if (n.id.startsWith("pending-") || (n.status !== "active" && n.status !== "open") || n.kind === "hub") continue;
+      const tags = n.tags ?? [];
+      const ofDoc = tags.includes(`doc:${slug}`) && !keep.has(say(n));
+      const ofFacts = tags.some((t) => t.startsWith("handbook:")) && !tags.includes("verified") && titles.some((t) => n.source_ref === `document: ${t}`) && !facts.has(norm(n.claim));
+      if (ofDoc || ofFacts) await be.markWrong(n.id, whoAmI(), version ? `replaced by version ${version} of the document` : "the document is not shared any more");
+    }
+    await syncCache(projectId, be);
+    setWaiting(projectId, slug, undefined);
+  } catch (e: any) { logger.info("shared brain: an older document version is retired later", { project: projectId, slug, error: e?.message }); }
+}
+/** Documents that could not be finished while the brain was away (every sync, once the waiting notes were sent). */
+export async function settleDocs(projectId: string): Promise<void> { for (const slug of Object.keys(waitingDocs(projectId))) await settleDoc(projectId, slug); }
+
+/** The team removed a document: it leaves this computer's use too, when it is still the very text the note had. */
+function dropDoc(D: typeof import("../docs.js"), p: ProjectConfig, n: Note, all: Note[]): boolean {
+  const slug = tagVal(n, "doc:");
+  if (!slug || !v311On("docVersions") || waitingDocs(p.id)[slug]) return false;
+  if (all.some((x) => x.kind === "doc" && (x.status === "active" || x.status === "open") && tagVal(x, "doc:") === slug)) return false;
+  const cur = D.currentDoc(p.id, slug);
+  if (!cur || cur.private || norm(softenLabels(D.docText(cur.file)).slice(0, 850_000)) !== norm(stripMeta(n.body))) return false;
+  D.keepVersion(p, slug, "removed by the team");
+  return true;
+}
+
 export function shareDoc(projectId: string, title: string, slug: string, text: string, sections: DocSectionLike[], privateDoc: boolean): number {
   if (privateDoc) return 0;                                                 // private documents never leave this computer
   return shareNotes(projectId, docCandidates(title, slug, text, sections));
@@ -299,6 +369,7 @@ export async function materialize(projectId: string, o: { all?: boolean } = {}):
       const live = n.status === "active" || n.status === "open";
       const file = tagVal(n, "handbook:") as HandbookFileName | undefined;
       try {
+        if (!live && n.kind === "doc") { if (n.status === "wrong" && dropDoc(D, p, n, notes)) res.retired++; continue; }
         if (!live) { res.retired += retireLocal(H, repo, n); continue; }
         if (file && (n.tags ?? []).includes("narrative")) {
           const text = stripMeta(n.body);
@@ -364,9 +435,12 @@ function importDoc(D: typeof import("../docs.js"), p: ProjectConfig, n: Note): b
   const dir = D.docsDir(p, false);
   const file = path.join(dir, `${slug}.md`);
   const text = stripMeta(n.body);
-  if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes(text.slice(0, 2000)) && fs.readFileSync(file, "utf8").length >= text.length) return false;
+  if (waitingDocs(p.id)[slug]) return false;                                // this computer has a newer version on its way
+  // 3.11: the whole text counts – before, an update whose start was the same was taken for the version already here
+  if (fs.existsSync(file) && norm(softenLabels(D.docText(file)).slice(0, 850_000)) === norm(text)) return false;
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, `<!-- aiw-doc: ${JSON.stringify({ title, source: "shared brain", added: n.updated_at, private: false, shared: n.id })} -->\n# ${title}\n\n${text}\n`);
+  const version = v311On("docVersions") ? D.keepVersion(p, slug, `replaced by a version from ${n.said_by || "the team"}`) + 1 : 1;
+  fs.writeFileSync(file, D.docFileText({ title, source: "shared brain", added: n.updated_at, private: false, shared: n.id, version, ...(n.said_by ? { by: n.said_by } : {}) }, text));
   D.indexDocument(p.id, file, title);
   return true;
 }

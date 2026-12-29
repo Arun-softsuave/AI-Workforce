@@ -3,12 +3,13 @@ import { outsideList } from "../engine/outsideWork.js";
 import { slotPlan } from "../kernel/slots.js";
 import { phaseCost } from "../engine/budget.js";
 import { db, getMeta } from "../core/db.js";
-import { loadSettings, v310On } from "../core/config.js";
+import { loadSettings, loadProjects, v310On, v311On } from "../core/config.js";
 import { safeJson } from "../core/util.js";
 import { readRuntime, VERSION } from "../core/runtime.js";
 import { pageState } from "../knowledge/pageState.js";
-import { normaliseQuestions, approvalChoices } from "../core/questions.js";
-import { actionsFor } from "./actions.js";
+import { normaliseQuestions, approvalChoices, questionsKey, type Question } from "../core/questions.js";
+import { rulesList } from "../brain/shared/knowledge.js";
+import { actionsFor, asksOf } from "./actions.js";
 import { getTask, listTasks, partsOf, stepsFor, type Task, type State } from "../engine/tasks.js";
 import { getPlaybook } from "../engine/playbooks.js";
 import { getRecipe } from "../kernel/recipes.js";
@@ -210,7 +211,7 @@ const nowText = (t: Task) => taskNow(t).now;
 // ------------------------------------------------------------------ needs you
 
 export interface NeedItem {
-  id: string; kind: "question" | "start" | "approval" | "problem"; taskId: string; ref: string; title: string; detail: string;
+  id: string; kind: "question" | "start" | "approval" | "problem" | "rule"; taskId: string; ref: string; title: string; detail: string;
   options: Action[]; recommended?: number; freeText?: Action; at: string;
   /** Every question with its own options (the dashboard shows one answer box per question; the first option is recommended). */
   questions?: import("../core/questions.js").Question[];
@@ -219,7 +220,7 @@ export interface NeedItem {
 }
 
 /** The per-question answer action of an item (dashboard → the same answerTask as Teams, echoed to Teams). */
-const answerAllAction = (taskId: string): Action => ({ label: "Send answers", method: "POST", path: "/api/act", body: { id: taskId, action: "answers" }, primary: true });
+const answerAllAction = (taskId: string, qs: Question[]): Action => ({ label: "Send answers", method: "POST", path: "/api/act", body: { id: taskId, action: "answers", key: questionsKey(qs) }, primary: true });
 
 const short = (s: unknown, n = 220) => { const t = String(s ?? "").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const refOf = (t: Task) => t.source_ref ?? t.id;
@@ -247,7 +248,7 @@ export function needsYou(): NeedItem[] {
         options: actionsFor(t),
         recommended: one?.options.length && !one.noPick ? 0 : undefined,
         questions: qs,
-        answerAll: answerAllAction(t.id),
+        answerAll: answerAllAction(t.id, qs),
       });
     } else if (t.state === "AWAITING_START" && ["left", "unclear"].includes(outsideOf(t)?.status ?? "") && !outsideOf(t)!.released) {
       const o = outsideOf(t)!;
@@ -286,15 +287,22 @@ export function needsYou(): NeedItem[] {
     out.push({
       taskId: t.id, ref: refOf(t), at: j.at, id: `jq:${j.jobId}`, kind: "question",
       title: qs.length === 1 ? qs[0].question : `${qs.length} questions`, detail: short(`${j.type.replace(/_/g, " ")} on ${refOf(t)}`),
-      options: [], questions: qs, answerAll: answerAllAction(t.id),
+      options: [], questions: qs, answerAll: answerAllAction(t.id, qs),
     });
   }
   // the assistant's open choice in Teams ("together or side by side?") – answered here like a reply in Teams
   const conv = conductorChoice();
   if (conv) out.push(conv);
-  const order = { question: 0, approval: 1, start: 2, problem: 3 };
+  // 3.11: rules learned from your answers wait here for your yes (before: on the Project memory page)
+  if (v311On("knowledgePage")) for (const p of loadProjects()) for (const x of rulesOf(p.id)) {
+    const rule = (state: string, label: string, primary = false): Action => ({ label, method: "POST", path: "/api/knowledge/rule", body: { project: p.id, id: x.id, state }, primary });
+    out.push({ id: `r:${p.id}:${x.id}`, kind: "rule", taskId: "", ref: p.id, at: x.at, title: `Keep this rule for every ticket? ${x.rule}`, detail: `Learned from ${x.from}${x.ticket ? ` (${x.ticket})` : ""}`, options: [rule("confirmed", "Keep it", true), rule("rejected", "Drop it")], recommended: undefined });
+  }
+  const order = { question: 0, approval: 1, start: 2, problem: 3, rule: 4 };
   return out.sort((a, b) => order[a.kind] - order[b.kind] || a.at.localeCompare(b.at));
 }
+
+const rulesOf = (pid: string) => { try { return rulesList(pid).filter((x) => x.state === "proposed"); } catch { return []; } };
 
 /** Waiting jobs that asked the user something (engine v2: questions kept on the job, the item keeps its state). */
 function askingJobs(): { jobId: string; itemId: string; type: string; questions: unknown; at: string }[] {
@@ -364,6 +372,8 @@ export interface BoardCard {
   phases?: { phase: string; tokens: number; cost: number; minutes: number }[];
   /** The ticket's status in Jira right now (e.g. "In Progress", "Blocked"). */
   jiraStatus?: string;
+  /** 3.11: a part of it or a job beside it waits for an answer (the item's own state does not say so) */
+  asks?: number;
   /** Dashboard v2: the sprint / epic / batch it belongs to, its wave, merge position and the PR it is stacked on. */
   scope?: { id: string; ref: string; level: string }; wave?: number; merge?: string; stackedOn?: string;
 }
@@ -400,6 +410,7 @@ export function boardCard(t: Task): BoardCard {
     // 2.6 (G6): where this ticket's tokens and time went, per phase (billable tokens)
     phases: phaseCost([t.id, ...parts.map((p) => p.id)]),
     updated: t.updated_at, ticketUrl: t.data.ticket?.url, jiraStatus: t.source === "jira" ? t.data.ticket?.status : undefined, ...scopeOfCard(t),
+    ...(t.state !== "NEEDS_INFO" && v311On("ticketAnswers") ? { asks: [t, ...parts].reduce((n, x) => n + asksOf(x).length, 0) || undefined } : {}),
   };
 }
 
@@ -513,6 +524,9 @@ export function itemTimeline(id: string) {
     stages: STAGES.map(([key, label]) => ({ key, label })),
     agent: agentName(runningStep(t.id)?.agent ?? STEP_AGENT[currentStep(t) ?? ""]) || undefined,
     questions: normaliseQuestions(t.data.questions, 10),
+    // 3.11: answered right here – the ticket's own questions, those of its repository parts and of jobs beside them
+    asks: v311On("ticketAnswers") ? [t, ...parts].flatMap((x) => asksOf(x).map((a) => ({ ...a, from: x.id === t.id ? a.about : [x.project_id, a.about].filter(Boolean).join(" · "), action: answerAllAction(x.id, a.questions) })))
+      .filter((a, i, all) => all.findIndex((b) => b.key === a.key) === i) : undefined,
     branch: t.branch, error: t.error ?? undefined, kind: t.kind,
     timeline: entries, actions, deps: dependencyView(t.id),
     // 3.2 (Step 0): tokens the lead and each helper really read, with calls and peak context
@@ -824,7 +838,7 @@ export function overview() {
   const s = loadSettings();
   const needConn = conns.filter((c) => c.tone !== "ok" && c.tone !== "wait");
   return {
-    at: new Date().toISOString(),
+    at: new Date().toISOString(), features: { knowledge: v311On("knowledgePage") },
     service: { running: true, paused, pausedUntil: paused ? getMeta("paused_until") ?? null : null, version: rt?.version ?? VERSION,
       startedAt: rt?.startedAt ?? null, uptime: uptimeText(rt?.startedAt), mock: s.models.provider === "mock",
       // 21 Nov (Phase D): the auto-mode switch in the header

@@ -8,7 +8,7 @@
 import { handledOutside, outsideOf, releaseOutside } from "../engine/outside.js";
 import { getTask, mergeData, type Task } from "../engine/tasks.js";
 import { latestApproval } from "../approvals/approvals.js";
-import { normaliseQuestions, approvalChoices } from "../core/questions.js";
+import { normaliseQuestions, approvalChoices, questionsKey, optionText, type FormAnswer, type Question } from "../core/questions.js";
 import { truncate } from "../core/util.js";
 import { audit, db } from "../core/db.js";
 import { prEnded, reopenForOpenPr } from "../kernel/prs.js";
@@ -25,9 +25,9 @@ const STOPPED = new Set(["PAUSED", "FAILED", "STALE", "FAILED_PUBLISH", "BLOCKED
 const WORKING = new Set(["DETECTED", "TRIAGED", "QUEUED", "RUNNING", "PUBLISHING", "PLANNING", "WAITING_PARTS", "WAITING_CHILDREN", "PART_READY", "ASKING_LEAD"]);
 const refOf = (t: Task) => t.source_ref ?? t.id;
 
-const act = (t: Task, action: ActionKey, label: string, more: Partial<Action> & { confirm?: string; value?: string } = {}): Action & { confirm?: string } => {
-  const { value, ...rest } = more;
-  return { label, method: "POST", path: "/api/act", body: { id: t.id, action, ...(value !== undefined ? { value } : {}) }, ...rest };
+const act = (t: Task, action: ActionKey, label: string, more: Partial<Action> & { confirm?: string; value?: string; key?: string } = {}): Action & { confirm?: string } => {
+  const { value, key, ...rest } = more;
+  return { label, method: "POST", path: "/api/act", body: { id: t.id, action, ...(value !== undefined ? { value } : {}), ...(key ? { key } : {}) }, ...rest };
 };
 
 /** The PR number an item raised (data.pr / data.prs[0]). */
@@ -63,10 +63,10 @@ export function actionsFor(t: Task): (Action & { confirm?: string })[] {
     out.push(act(t, "start", "Start", { primary: !out.length }));
     out.push(act(t, "cancel", "Cancel", { confirm: `Cancel ${ref}? Nothing was published for it.` }));
   } else if (t.state === "NEEDS_INFO") {
-    const qs = normaliseQuestions(t.data.questions, 10);
-    if (qs.length === 1) qs[0].options.slice(0, 4).forEach((o, i) => out.push(act(t, "option", o, { value: String(i + 1), primary: i === 0 })));
-    out.push(act(t, "answer", qs.length > 1 ? "Answer the questions" : "Write an answer", { ask: qs.length > 1 ? "Your answers (one per question, in order)" : "Your answer" }));
-    out.push(act(t, "you_decide", "You decide"));
+    const qs = normaliseQuestions(t.data.questions, 10), key = questionsKey(qs);
+    if (qs.length === 1) qs[0].options.slice(0, 4).forEach((o, i) => out.push(act(t, "option", o, { value: String(i + 1), key, primary: i === 0 })));
+    out.push(act(t, "answer", qs.length > 1 ? "Answer the questions" : "Write an answer", { key, ask: qs.length > 1 ? "Your answers (one per question, in order)" : "Your answer" }));
+    out.push(act(t, "you_decide", "You decide", { key }));
   } else if (t.state === "AWAITING_APPROVAL") {
     const a = latestApproval(t.id);
     if (a?.state === "pending") {
@@ -106,6 +106,24 @@ export function actionsFor(t: Task): (Action & { confirm?: string })[] {
   return out;
 }
 
+/** 3.11: questions waiting for the user on this item: its own, and those of jobs beside it. */
+export interface ItemAsk { id: string; key: string; questions: Question[]; about?: string }
+export function asksOf(t: Task): ItemAsk[] {
+  if (handledOutside(t)) return [];
+  const out: ItemAsk[] = [];
+  const add = (raw: unknown, about?: string) => {
+    const questions = normaliseQuestions(raw, 10), key = questionsKey(questions);
+    if (questions.length && !out.some((x) => x.key === key)) out.push({ id: t.id, key, questions, ...(about ? { about } : {}) });
+  };
+  if (t.state === "NEEDS_INFO") add(t.data.questions);
+  try {
+    for (const j of db().prepare("SELECT type, data FROM jobs WHERE item_id=? AND state='waiting' AND json_extract(data,'$.questions') IS NOT NULL ORDER BY updated_at").all(t.id) as any[]) {
+      if (t.state !== "NEEDS_INFO") add(JSON.parse(j.data || "{}").questions, String(j.type).replace(/_/g, " "));
+    }
+  } catch { /* engine v1 has no jobs */ }
+  return out;
+}
+
 export interface ActionResult { ok: boolean; message: string }
 
 const WHAT: Record<ActionKey, string> = {
@@ -117,7 +135,7 @@ const WHAT: Record<ActionKey, string> = {
 };
 
 /** Run one dashboard action (same code as the Teams command), then tell Teams in one line. */
-export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; answers?: string[]; who: string; /** 2.9: who sent it – the dashboard (default) or a Claude Code terminal through the same API */ via?: "dashboard" | "claude-code" }): Promise<ActionResult> {
+export async function runDashboardAction(o: { id: string; action: ActionKey; text?: string; value?: string; answers?: (string | FormAnswer)[]; /** 3.11: which questions the form showed (questionsKey) */ key?: string; who: string; /** 2.9: who sent it – the dashboard (default) or a Claude Code terminal through the same API */ via?: "dashboard" | "claude-code" }): Promise<ActionResult> {
   const t = getTask(o.id);
   if (!t) return { ok: false, message: "That item no longer exists." };
   const ref = refOf(t);
@@ -142,16 +160,24 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
     }
     case "answers": {
       // one box per question on the dashboard – the same answerTask a Teams reply reaches
-      const answers = Array.isArray(o.answers) ? o.answers.map((x) => String(x ?? "")) : [];
-      if (!answers.some((x) => x.trim())) return { ok: false, message: "Please answer at least one question (an empty box means: use the recommended option)." };
+      const answers = Array.isArray(o.answers) ? o.answers.map((x) => (x && typeof x === "object" ? x : String(x ?? ""))) : [];
+      const inWords = answers.map((x) => (typeof x === "string" ? x.trim() : x.decide ? "you decide" : [(x.options ?? []).join(", "), String(x.text ?? "").trim()].filter(Boolean).join(" – ")));
+      if (!inWords.some(Boolean)) return { ok: false, message: "Please answer at least one question (an empty box means: use the recommended option)." };
       const { answerTask } = await import("../engine/engine.js");
-      res = await answerTask(ref, answers.join("\n"), o.who, "dashboard", { perQuestion: answers });
-      shown = answers.map((x, i) => `${i + 1}. ${x.trim() || "(recommended)"}`).join(" · ");
+      const asks = o.key ? asksOf(t).find((a) => a.key === o.key)?.questions : normaliseQuestions(t.data.questions, 10);
+      res = await answerTask(t.id, inWords.join("\n"), o.who, "dashboard", { perQuestion: answers, key: o.key });
+      shown = answers.map((x, i) => {
+        const picked = typeof x === "object" && !x.decide ? (x.options ?? []).map((n) => optionText(asks?.[i]?.options[n - 1] ?? String(n))).join(" + ") : "";
+        const words = typeof x === "object" ? (x.decide ? "you decide" : [picked, String(x.text ?? "").trim()].filter(Boolean).join(" – ")) : x.trim() || "(recommended)";
+        return answers.length > 1 ? `${i + 1}. ${words}` : words;
+      }).join(" · ");
       break;
     }
     case "option": case "answer": case "you_decide": {
       const answer = o.action === "you_decide" ? "you decide" : o.action === "option" ? String(o.value ?? "") : String(o.text ?? "").trim();
       if (!answer) return { ok: false, message: "Please write an answer." };
+      // 3.11: a button for questions that are not waiting any more never answers the next ones
+      if (o.key && !asksOf(t).some((a) => a.key === o.key)) return { ok: false, message: `${ref}: this question was already answered, or has changed. Please look at it again.` };
       if (o.action === "option") {
         const q = normaliseQuestions(t.data.questions, 10)[0];
         shown = q?.options[Number(o.value) - 1] ?? o.value;

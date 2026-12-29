@@ -66,7 +66,7 @@ r("POST", /^\/api\/tasks\/([^/]+)\/start$/, async (m) => { const n = startAwaiti
 r("POST", /^\/api\/approve\/([^/]+)$/, (m, b) => decideAndApply(decodeURIComponent(m[1]), "approved", b.approver ?? approver(), b.channel ?? "dashboard"));
 r("POST", /^\/api\/reject\/([^/]+)$/, (m, b) => decideAndApply(decodeURIComponent(m[1]), "rejected", b.approver ?? approver(), b.channel ?? "dashboard", b.reason));
 // dashboard buttons and message box: the same code as the Teams commands, echoed to Teams (api/actions.ts)
-r("POST", /^\/api\/act$/, async (_m, b) => (await import("./actions.js")).runDashboardAction({ id: String(b.id ?? ""), action: b.action, text: b.text ?? b.reason ?? b.answer, value: b.value, answers: Array.isArray(b.answers) ? b.answers : undefined, who: b.by ?? approver(), via: b.via === "claude-code" ? "claude-code" : "dashboard" }));
+r("POST", /^\/api\/act$/, async (_m, b) => (await import("./actions.js")).runDashboardAction({ id: String(b.id ?? ""), action: b.action, text: b.text ?? b.reason ?? b.answer, value: b.value, answers: Array.isArray(b.answers) ? b.answers : undefined, key: b.key ? String(b.key) : undefined, who: b.by ?? approver(), via: b.via === "claude-code" ? "claude-code" : "dashboard" }));
 r("POST", /^\/api\/message$/, async (_m, b) => (await import("./actions.js")).dashboardMessage(String(b.text ?? ""), b.by ?? approver()));
 // an answer from the dashboard (or any API client) is always told in Teams, like the buttons (§8: one conversation)
 r("POST", /^\/api\/answer$/, async (_m, b) => {
@@ -138,6 +138,14 @@ r("GET", /^\/api\/brain\/view\/(spaces|graph|note|search)$/, async (m, _b, u) =>
   if (!res) throw new HttpErr(404, m[1] === "note" ? "no such note in this brain" : "no such brain on this computer");
   return m[1] === "search" ? { notes: res } : res;
 });
+// 3.11: the "Add knowledge" page (api/knowledge.ts); the upload itself is handled before the JSON body is read
+const KN = () => import("./knowledge.js");
+r("GET", /^\/api\/knowledge$/, async () => (await KN()).knowledgeView());
+r("GET", /^\/api\/knowledge\/doc$/, async (_m, _b, u) => (await KN()).docView(u.searchParams.get("group"), u.searchParams.get("id") ?? "", Number(u.searchParams.get("version")) || undefined));
+r("POST", /^\/api\/knowledge\/doc$/, async (_m, b) => (await KN()).docAction(b, approver()));
+r("POST", /^\/api\/knowledge\/rule$/, async (_m, b) => (await KN()).ruleAction(b));
+r("GET", /^\/api\/knowledge\/items\/(\w+)\/changes$/, async (m, _b, u) => (await KN()).changesOf(m[1], u.searchParams.get("group"), u.searchParams.get("replaces") ?? ""));
+r("POST", /^\/api\/knowledge\/items\/(\w+)\/(confirm|retry|discard)$/, async (m, b) => { const K = await KN(); return m[2] === "confirm" ? K.confirmItem(m[1], b) : m[2] === "retry" ? K.retryItem(m[1]) : K.discardItem(m[1]); });
 r("GET", /^\/api\/brain\/([^/]+)$/, (m) => ({ summary: brainSummary(m[1]) }));
 r("POST", /^\/api\/brain\/([^/]+)\/ask$/, (m, b) => ({ answer: askBrain(m[1], String(b.q ?? "")) }));
 r("POST", /^\/api\/brain\/([^/]+)\/rebuild$/, (m) => { refreshProject(m[1]); return { ok: true }; });
@@ -247,6 +255,11 @@ export function startApiServer(port: number, token: string): Promise<{ server: h
       if (req.headers["x-aiw-token"] !== token) return send(401, { error: "missing or invalid session token" });
       const host = String(req.headers.host ?? "");
       if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return send(403, { error: "bad host" });   // DNS-rebinding guard
+      // 3.11: a file is streamed to disk (up to 30 MB); every other call keeps the 1 MB limit
+      if (req.method === "POST" && url.pathname === "/api/knowledge/upload") {
+        try { return send(200, await (await KN()).receiveUpload(req, url, approver())); }
+        catch (e: any) { res.setHeader("Connection", "close"); res.once("finish", () => req.destroy()); throw e; }
+      }
       const body = await readBody(req);
       for (const [method, re, h] of routes) {
         const m = url.pathname.match(re);

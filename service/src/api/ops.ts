@@ -85,7 +85,7 @@ export function taskNow(t: Task): { now: string; waitingFor?: string } {
     case "DETECTED": case "TRIAGED": return { now: "just picked up – sizing the work" };
     case "QUEUED": { const why = heldWhy(t.id); return { now: `queued${why ? ` – ${why}` : stepText ? ` – next: ${stepText}` : ""}` }; }
     case "RUNNING": { const why = heldWhy(t.id); return { now: why ?? (`${stepText}${attempt}` || "working") }; }
-    case "NEEDS_INFO": return { now: `asked you ${normaliseQuestions(t.data.questions, 10).length > 1 ? "some questions" : "a question"}`, waitingFor: "your answer in Teams" };
+    case "NEEDS_INFO": return { now: `asked you ${normaliseQuestions(t.data.questions, 10).length > 1 ? "some questions" : "a question"}`, waitingFor: "your answer (here or in Teams)" };
     case "AWAITING_START": return { now: "waiting to start", waitingFor: "you to say start" };
     case "AWAITING_APPROVAL": {
       const a = latestApproval(t.id);

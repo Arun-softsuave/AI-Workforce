@@ -91,6 +91,8 @@ export interface Settings {
     v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
     /** 3.10: one switch per part, all on by default */
     v310?: Partial<Record<V310Key, boolean>>;
+    /** 3.11: one switch per part, all on by default */
+    v311?: Partial<Record<V311Key, boolean>>;
     /** 3.9: Teams understanding switches (all on by default), plus inputRoots (extra folders a local path may be in). */
     v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[]; limitFallback?: "api-key" | "pause"; keyDailyCapUsd?: number;
       /** 3.9.2: the team memory server every project connects to (default: the plugin's defaults.json); projects.<id>.brain.url overrides. */
@@ -398,6 +400,20 @@ export function v310On(key: V310Key, s?: { workflow?: { v310?: Record<string, un
   let w = s?.workflow;
   if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
   return w?.v310?.[key] !== false;
+}
+
+/**
+ * 3.11 (workflow.v311.<key>, default true; AIW_V311_OFF=key1,key2 turns some off). ticketAnswers: questions are answered in
+ * the opened ticket; docVersions: a document can replace an older one, which goes to its history; knowledgePage: the
+ * dashboard's "Add knowledge" page.
+ */
+export type V311Key = "ticketAnswers" | "docVersions" | "knowledgePage";
+export const V311_KEYS: V311Key[] = ["ticketAnswers", "docVersions", "knowledgePage"];
+export function v311On(key: V311Key, s?: { workflow?: { v311?: Record<string, unknown> } }): boolean {
+  if ((process.env.AIW_V311_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  return w?.v311?.[key] !== false;
 }
 
 /** 3.5: "quick" (default) or "full" – see workflow.localCi. */

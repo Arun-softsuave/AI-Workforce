@@ -98,6 +98,8 @@ export async function syncProject(projectId: string, be: BrainBackend = backendF
     // 3.9.3 (G2): the local knowledge files become views of the shared brain
     // 3.9.4 (B2): with brainViews the files are regenerated from the WHOLE cache on every sync (not only what changed)
     try { const { materialize } = await import("./project.js"); await materialize(projectId, { all: v39On("brainViews") }); } catch (e: any) { logger.warn("shared brain: local refresh failed", { project: projectId, error: e?.message }); }
+    // 3.11: older document versions whose notes could not be retired while the brain was away
+    if (!r.left && !readOnly) { try { await (await import("./project.js")).settleDocs(projectId); } catch { /* next sync */ } }
     return { ok: true, sent: r.sent, left: r.left, changed: s.changed, total: s.total, ...(readOnly ? { readOnly } : {}) };
   } catch (e: any) {
     await alertDown(projectId, "server", String(e?.message ?? e));

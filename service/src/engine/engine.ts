@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { paths } from "../core/paths.js";
 import { loadSettings, getProject, loadProjects, requiredDecisionChannel, engineVersion, v310On, type ProjectConfig } from "../core/config.js";
-import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, dropsOf, optionText, type Question } from "../core/questions.js";
+import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, dropsOf, optionText, questionsKey, type FormAnswer, type Question } from "../core/questions.js";
 import { db, getMeta, setMeta, delMeta, audit } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { truncate } from "../core/util.js";
@@ -491,7 +491,7 @@ export function decisionRefused(channel: string): string | undefined {
 /** What a "you decide" answer tells the agent. */
 export const DELEGATED_ANSWER = "The user left this decision to you: investigate the code, the ticket and the linked documents, choose the best option, and state your choice and why (it is shown to the user with the plan). Do not ask this again.";
 
-export async function answerTask(ref: string | undefined, answer: string, by: string, channel = "claude-code", opts: { delegated?: boolean; perQuestion?: string[] } = {}): Promise<{ ok: boolean; message: string }> {
+export async function answerTask(ref: string | undefined, answer: string, by: string, channel = "claude-code", opts: { delegated?: boolean; perQuestion?: (string | FormAnswer)[]; /** 3.11: the questions the form showed (questionsKey) */ key?: string } = {}): Promise<{ ok: boolean; message: string }> {
   const refused = decisionRefused(channel);
   if (refused) return { ok: false, message: refused };
   const waiting = listTasks({ states: ["NEEDS_INFO"] }).filter(notOutside);
@@ -505,13 +505,16 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   }
   if (handledOutside(t)) return { ok: false, message: outsideRefusal(t) };
   if (!answer.trim() && !opts.delegated) return { ok: false, message: "Please include your answer." };
-  if (t.state !== "NEEDS_INFO") {
+  // 3.11: the form names the questions it showed – when the item itself does not ask them now, a job beside it may
+  const waitsHere = t.state === "NEEDS_INFO" && (!opts.key || questionsKey(normaliseQuestions(t.data.questions, 10)) === opts.key);
+  if (!waitsHere) {
     const { answerJob } = await import("./prFix.js");
-    const r = await answerJob(t.id, answer, by, opts.delegated ? { delegated: DELEGATED_ANSWER } : {});
+    const r = await answerJob(t.id, answer, by, { ...(opts.delegated ? { delegated: DELEGATED_ANSWER } : {}), perQuestion: opts.perQuestion, key: opts.key });
     if (r) {
       if (r.ok) { markInboxRead(t.id, "needs_info"); await tick(); }
       return r.ok && opts.delegated ? { ok: true, message: `👍 OK – I'll check the code and decide for ${t.source_ref ?? t.id}.` } : r;
     }
+    if (opts.key) return { ok: false, message: alreadyAnswered(getTask(t.id) ?? t) };
     return { ok: false, message: `${t.source_ref} is not waiting for information (state: ${t.state}).` };
   }
   if (!answer.trim()) return { ok: false, message: "Please include your answer." };
@@ -520,8 +523,12 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   // 3.7 (G-10): an option that drops part of the ticket is never picked for the user – a question whose every option
   // drops something stays open for the user (held)
   const { v37On } = await import("../core/config.js");
+  if (opts.key) {   // answered in Teams while this one was on its way: nothing is stored twice
+    const now = getTask(t.id);
+    if (now?.state !== "NEEDS_INFO" || questionsKey(normaliseQuestions(now.data.questions, 10)) !== opts.key) return { ok: false, message: alreadyAnswered(now ?? t) };
+  }
   const rec = opts.delegated ? recommendedAnswer(asked, DELEGATED_ANSWER, v37On("scopeGuard")) : undefined;
-  const resolved = rec ? { ok: true as const, answer: rec.answer } : opts.perQuestion ? resolveEach(asked, opts.perQuestion, DELEGATED_ANSWER) : resolveReply(asked, answer);
+  const resolved: { ok: true; answer: string; decided?: string[] } | { ok: false; message: string } = rec ? { ok: true as const, answer: rec.answer } : opts.perQuestion ? resolveEach(asked, opts.perQuestion, DELEGATED_ANSWER) : resolveReply(asked, answer);
   if (!resolved.ok) return { ok: false, message: `${t.source_ref}: ${resolved.message}` };
   const held = rec?.held ?? [];
   const answeredQs = held.length ? asked.filter((q) => !held.includes(q)) : asked;
@@ -541,7 +548,7 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
   // 3.7 (G-12): one answer per question, each with its true source (you / delegated)
   try {
     const { recordAnswerList } = await import("../knowledge/askDesk.js");
-    const list = rec ? rec.byQuestion.map((x) => ({ ...x, source: "delegated" as const })) : answersByQuestion(asked, resolved.answer).map((x) => ({ ...x, source: "user" as const }));
+    const list = rec ? rec.byQuestion.map((x) => ({ ...x, source: "delegated" as const })) : answersByQuestion(asked, resolved.answer).map((x) => ({ ...x, source: (resolved.decided?.includes(x.question) ? "delegated" : "user") as "delegated" | "user" }));
     recordAnswerList(t.id, list, rec ? "you decide" : answer, await answerScopeOf(t.id));
   } catch (e: any) { logger.error("decision log write failed", { task: t.id, error: e.message }); }
   if (held.length) {
@@ -561,6 +568,12 @@ Please answer ${held.length === 1 ? "it" : "them"} (reply with the option number
     : opts.delegated
     ? `👍 OK – I'll check the code and decide for ${t.source_ref}. You'll see my choice in the plan before anything is built.`
     : `👍 Thanks – ${t.source_ref} continues with your answer.` };
+}
+
+/** 3.11: what to say when the questions a form showed are not the ones waiting any more. */
+function alreadyAnswered(t: Task): string {
+  const last = (t.data.clarifications ?? []).at(-1);
+  return last?.answer ? `Already answered: ${truncate(String(last.answer).replace(/\s*\n\s*/g, "; "), 300)}` : `${t.source_ref ?? t.id} is not waiting for this answer any more.`;
 }
 
 /**

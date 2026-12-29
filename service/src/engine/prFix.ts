@@ -16,7 +16,7 @@ import { lessonFromCiFix, verifyLessons } from "../brain/lessons.js";
 import { stripAttribution, attributionHits, attributionInDiff } from "../core/attribution.js";
 import { requestApproval, latestApproval, getApproval, verifyBinding, decide, type Approval } from "../approvals/approvals.js";
 import { notify } from "../notify/router.js";
-import { normaliseQuestions, resolveReply, recommendedAnswer, type Question } from "../core/questions.js";
+import { normaliseQuestions, resolveReply, resolveEach, questionsKey, recommendedAnswer, type FormAnswer, type Question } from "../core/questions.js";
 import { createTask, getTask, listTasks, transition, updateTask, type Task } from "./tasks.js";
 import { STEPS, ticketBlock, contractText, markUntested, clarifyRoundsLeft, costText, type StepCtx, type StepResult } from "./steps.js";
 import { myLogin, resolvePrTargets, findTicketPrs, projectForRepo, type PrTarget } from "./targets.js";
@@ -829,17 +829,17 @@ Object.assign(FIX_STEPS, AFTER_PR_STEPS);
  * item to NEEDS_INFO). The answer goes into the job's own context and the asking step runs again.
  * Returns undefined when no job of that item is waiting for an answer (then answerTask's own rules apply).
  */
-export async function answerJob(ref: string, answer: string, by: string, opts: { delegated?: string } = {}): Promise<{ ok: boolean; message: string } | undefined> {
+export async function answerJob(ref: string, answer: string, by: string, opts: { delegated?: string; perQuestion?: (string | FormAnswer)[]; /** 3.11: only the job that asks exactly these questions */ key?: string } = {}): Promise<{ ok: boolean; message: string } | undefined> {
   const t = getTask(ref);
   if (!t) return undefined;
   const { rowToJob } = await import("../kernel/mailbox.js");
-  const row = dbHandle().prepare("SELECT * FROM jobs WHERE item_id=? AND state='waiting' AND json_extract(data,'$.questions') IS NOT NULL ORDER BY updated_at DESC LIMIT 1").get(t.id);
-  if (!row) return undefined;
-  const job = rowToJob(row);
+  const rows = dbHandle().prepare("SELECT * FROM jobs WHERE item_id=? AND state='waiting' AND json_extract(data,'$.questions') IS NOT NULL ORDER BY updated_at DESC").all(t.id).map(rowToJob);
+  const job = opts.key ? rows.find((j) => questionsKey(normaliseQuestions(j.data.questions, 10)) === opts.key) : rows[0];
+  if (!job) return undefined;
   const qs: Question[] = normaliseQuestions(job.data.questions, 10);
   // "you decide" = the recommended option of each question (the agent decides only where there were no options)
   const rec = opts.delegated ? recommendedAnswer(qs, opts.delegated) : undefined;
-  const r = rec ? { ok: true as const, answer: rec.answer } : resolveReply(qs, answer);
+  const r = rec ? { ok: true as const, answer: rec.answer } : opts.perQuestion ? resolveEach(qs, opts.perQuestion, (await import("./engine.js")).DELEGATED_ANSWER) : resolveReply(qs, answer);
   if (!r.ok) return { ok: false, message: `${t.source_ref ?? t.id}: ${r.message}` };
   const c = job.data.ctx ?? {};
   const clarifications = [...(c.clarifications ?? []), { questions: qs.map((q) => q.question), answer: r.answer, reply: answer.trim(), by, at: new Date().toISOString(), ...(opts.delegated ? { delegated: true } : {}) }];

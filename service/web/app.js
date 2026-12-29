@@ -23,8 +23,9 @@
   };
   function svg(n, w) { w = w || 17; return '<svg viewBox="0 0 24 24" width="' + w + '" height="' + w + '" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICON[n] + '</svg>'; }
 
+  ICON.book = '<path d="M4 5a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2z"/><path d="M4 20a2 2 0 0 0 2 1.5h13V18M12 7v6M9 10h6"/>';
   ICON.tree = '<rect x="3" y="3" width="7" height="5" rx="1.2"/><rect x="14" y="10" width="7" height="5" rx="1.2"/><rect x="14" y="17" width="7" height="4" rx="1.2"/><path d="M6.5 8v10.5H14M6.5 12.5H14"/>';
-  var VIEWS = [['overview', 'Overview', 'home'], ['tickets', 'Tickets', 'board'], ['scopes', 'Sprints & epics', 'tree'], ['agents', 'Agents', 'agents'], ['background', 'Background', 'clock'], ['memory', 'Project memory', 'tree'], ['connections', 'Connections', 'plug']];
+  var VIEWS = [['overview', 'Overview', 'home'], ['tickets', 'Tickets', 'board'], ['scopes', 'Sprints & epics', 'tree'], ['agents', 'Agents', 'agents'], ['background', 'Background', 'clock'], ['knowledge', 'Add knowledge', 'book'], ['connections', 'Connections', 'plug']];
   var PALETTE = ['#1E4FD8', '#7C3AED', '#0E7490', '#B45309', '#BE123C', '#15803D', '#4D7C0F', '#9D174D'];
   var LOGO = { jira: ['#1868DB', 'J'], github: ['#24292F', 'G'], figma: ['#A259FF', 'F'], teams: ['#5B5FC7', 'T'], 'teams-personal': ['#5B5FC7', 'T'], notion: ['#37352F', 'N'], slack: ['#4A154B', 'S'], model: ['#C2410C', 'M'] };
 
@@ -67,31 +68,11 @@
       .then(function () { loading = false; if (S.dirty) { S.dirty = false; scheduleRefresh(); } });
   }
   function scheduleRefresh(ms) { clearTimeout(refreshT); refreshT = setTimeout(function () { load(); if (S.view === 'agents') loadAgents(); if (S.drawerId) loadDrawer(S.drawerId, true); }, ms == null ? 600 : ms); }
-  // 3.8 (E2, D1, F4): what the plugin learned per project and what waits on you
-  function loadMemory() { return api('GET', '/api/memory').then(function (m) { S.memory = m; if (S.view === 'memory') render(); }).catch(function () {}); }
-  function memoryView() {
-    var m = S.memory; if (!m) { loadMemory(); return '<div class="col"><div class="muted">Loading…</div></div>'; }
-    var wait = (m.waiting || []).map(function (w) { return '<li><button class="link" type="button" data-open="' + esc(w.taskId) + '">' + esc(w.ref) + '</button> – ' + esc(w.what) + ' <span class="muted">(' + (w.hours < 1 ? '<1' : Math.round(w.hours)) + ' h)</span></li>'; }).join('');
-    var proj = (m.projects || []).map(function (p) {
-      var prof = p.profile ? Object.keys(p.profile.entries || {}).map(function (k) { var e = p.profile.entries[k]; return '<li>' + (e.ok ? '✓ ' : '✗ ') + esc(k) + ': <span class="mono">' + esc(e.value) + '</span>' + (e.provenAt ? ' <span class="muted">' + esc(String(e.provenAt).slice(0, 10)) + '</span>' : '') + '</li>'; }).join('') : '';
-      var rules = (p.rules || []).map(function (r) { return '<li>' + (r.state === 'confirmed' ? '✓ ' : r.state === 'proposed' ? '? ' : '✗ ') + esc(r.rule) + ' <span class="muted">(' + esc(r.state) + ', id ' + esc(r.id) + ')</span></li>'; }).join('');
-      var ans = (p.answers || []).slice(-15).map(function (a) { return '<li>' + esc(a.question) + ' → <b>' + esc(a.answer) + '</b> <span class="muted">' + esc(a.by) + '</span></li>'; }).join('');
-      var les = (p.lessons || []).slice(-10).map(function (l) { return '<li>' + esc(l.text || '') + '</li>'; }).join('');
-      return '<section><div class="sec-h"><h2>' + esc(p.id) + '</h2></div>' +
-        '<div class="lbl">How it runs here (proven)</div>' + (prof ? '<ul>' + prof + '</ul>' : '<div class="muted">Not learned yet – the Mechanic learns it at the next ticket.</div>') +
-        '<div class="lbl">Project rules</div>' + (rules ? '<ul>' + rules + '</ul><div class="muted">Confirm or reject in Teams: "rule confirm &lt;id&gt;" / "rule reject &lt;id&gt;".</div>' : '<div class="muted">None yet.</div>') +
-        '<div class="lbl">Answers kept for every ticket</div>' + (ans ? '<ul>' + ans + '</ul>' : '<div class="muted">None yet.</div>') +
-        (les ? '<div class="lbl">Recent lessons</div><ul>' + les + '</ul>' : '') + '</section>';
-    }).join('');
-    var fb = (m.projects && m.projects[0] && m.projects[0].skillFeedback || []).filter(function (f) { return f.state === 'proposed'; }).map(function (f) { return '<li><b>' + esc(f.skill) + '</b>: ' + esc(f.missing) + ' <span class="muted">(' + esc(f.ticket) + ')</span></li>'; }).join('');
-    return '<div class="col"><section><div class="sec-h"><h2>Waiting on you</h2></div>' + (wait ? '<ul>' + wait + '</ul>' : '<div class="muted">Nothing.</div>') + '</section>' + proj +
-      (fb ? '<section><div class="sec-h"><h2>Skill notes from retrospectives</h2><p>Proposed changes to the plugin instructions – nothing changes until you accept one.</p></div><ul>' + fb + '</ul></section>' : '') + '</div>';
-  }
   function loadAgents() { return api('GET', '/api/agents').then(function (a) { S.agents = a; if (S.view === 'agents') render(); }).catch(function () { /* shown on next refresh */ }); }
   function showError(m) { var e = $('#errorBar'); e.textContent = m; e.hidden = false; }
   function setData(d) {
     if (!d || d.error) { showError(d && d.error ? d.error : 'No data'); return; }
-    S.data = d; render();
+    S.data = d; softRender();
   }
 
   // ------------------------------------------------------------------ live stream
@@ -136,8 +117,8 @@
     t.tone = p.state === 'running' ? 'work' : p.state === 'failed' ? 'bad' : p.state === 'healthy' ? 'ok' : 'wait';
     softRender();
   }
-  /** Re-render unless the person is typing an answer or the tour is open. */
-  function softRender() { if (document.querySelector('.need .answer') || tourOn) { S.dirty = true; return; } render(); }
+  /** Re-render unless the person is typing, an answer box is open or the tour is on; it is redrawn when they are done. */
+  function softRender() { if (document.querySelector('.need .answer') || busyIn('#view') || tourOn) { S.stale = true; return; } S.stale = false; keepFocus(render); }
   function renderLive() { var l = document.querySelectorAll('.live'); for (var i = 0; i < l.length; i++) { l[i].classList.toggle('off', !S.live); l[i].lastChild.textContent = S.live ? 'Live' : 'Reconnecting'; } }
 
   // ------------------------------------------------------------------ views
@@ -157,9 +138,9 @@
   function needs() { return S.data ? (S.data.needs || []).filter(function (n) { return !S.hidden[n.id]; }) : []; }
 
   function renderNav() {
-    var c = counts();
-    $('#nav').innerHTML = VIEWS.map(function (v) { var k = v[0]; return '<a href="#' + k + '"' + (k === S.view ? ' aria-current="page"' : '') + '>' + svg(v[2]) + v[1] + (c[k] ? '<span class="count ' + (c[k].you ? 'you' : '') + '">' + c[k].n + '</span>' : '') + '</a>'; }).join('');
-    $('#mnav').innerHTML = VIEWS.map(function (v) { return '<a href="#' + v[0] + '"' + (v[0] === S.view ? ' aria-current="page"' : '') + '>' + v[1] + '</a>'; }).join('');
+    var c = counts(), on = VIEWS.filter(function (v) { return v[0] !== 'knowledge' || !S.data || !S.data.features || S.data.features.knowledge !== false; });
+    $('#nav').innerHTML = on.map(function (v) { var k = v[0]; return '<a href="#' + k + '"' + (k === S.view ? ' aria-current="page"' : '') + '>' + svg(v[2]) + v[1] + (c[k] ? '<span class="count ' + (c[k].you ? 'you' : '') + '">' + c[k].n + '</span>' : '') + '</a>'; }).join('');
+    $('#mnav').innerHTML = on.map(function (v) { return '<a href="#' + v[0] + '"' + (v[0] === S.view ? ' aria-current="page"' : '') + '>' + v[1] + '</a>'; }).join('');
   }
 
   function strip() {
@@ -194,23 +175,143 @@
   }
   document.addEventListener('toggle', function (e) { var k = e.target.getAttribute && e.target.getAttribute('data-more'); if (k) S.moreOpen[k] = e.target.open; }, true);
 
+  // ------------------------------------------------------------------ 3.11: the question form ("Needs you" and the opened ticket)
+  // What the person picked or typed lives here, not in the page: a live update can redraw everything and nothing is lost.
+  S.forms = {}; S.formOpen = {}; S.note = {}; S.drafts = {};
+  try { S.drafts = JSON.parse(sessionStorage.getItem('aiw-drafts') || '{}') || {}; } catch (e) { S.drafts = {}; }
+  function saveDrafts() { try { sessionStorage.setItem('aiw-drafts', JSON.stringify(S.drafts)); } catch (e) { /* storage blocked */ } }
+  function formId(taskId, action) { return taskId + '|' + ((action.body || {}).key || ''); }
+  function draftOf(fid, i) { var d = S.drafts[fid] || (S.drafts[fid] = []); return d[i] || (d[i] = { options: [], text: '', decide: false }); }
+  function isAnswered(d) { return !!(d.decide || d.options.length || d.text.trim()); }
+  function dropsIn(o) { var m = /\[\s*drops?\s*:\s*([^\]]*)\]/i.exec(o); return m ? m[1].trim() : ''; }
+  function optText(o) { return String(o || '').replace(/\s*\[\s*drops?\s*:[^\]]*\]\s*/i, ' ').trim(); }
+  function formHtml(fid, questions, action, place) {
+    S.forms[fid] = { questions: questions, action: action };
+    var many = questions.length > 1, done = 0;
+    var qs = questions.map(function (q, i) {
+      var d = draftOf(fid, i); if (isAnswered(d)) done++;
+      var at = 'data-fid="' + esc(fid) + '" data-q="' + i + '"';
+      var opts = (q.options || []).map(function (o, k) {
+        var drops = dropsIn(o), rec = k === 0 && q.options.length > 1 && !q.noPick && !drops, fx = (q.effects || [])[k];
+        return '<label class="qo"><input type="' + (q.multi ? 'checkbox' : 'radio') + '" name="' + place + esc(fid) + i + '" ' + at + ' data-qo="' + (k + 1) + '"' + (d.options.indexOf(k + 1) >= 0 ? ' checked' : '') + '><span>' + esc(optText(o)) + (rec ? ' <b class="rec">★ recommended</b>' : '') +
+          (fx ? '<small>' + esc(fx) + '</small>' : '') + (drops ? '<small class="cut">⚠ Leaves out part of the ticket (' + esc(drops) + ')</small>' : '') + '</span></label>';
+      }).join('');
+      return '<div class="q" role="group" aria-label="' + esc(q.title || 'Question ' + (i + 1)) + '">' +
+        '<div class="qh">' + (many ? (i + 1) + '. ' : '') + (q.title ? '<b>' + esc(q.title) + ':</b> ' : '') + longText(fid + '#' + i, q.question) + '</div>' +
+        (q.why ? '<div class="muted">Why I ask: ' + esc(q.why) + '</div>' : '') + (q.multi ? '<div class="muted">You can choose more than one.</div>' : '') + opts +
+        '<textarea rows="2" ' + at + ' data-qt="1" maxlength="4000" aria-label="' + (opts ? 'Your own answer or a note' : 'Your answer') + '" placeholder="' + (opts ? 'Your own answer, or a note to the choice above' : 'Your answer') + '"' + (d.decide ? ' disabled' : '') + '>' + esc(d.text) + '</textarea>' +
+        (many ? '<label class="qo dec"><input type="checkbox" ' + at + ' data-qd="1"' + (d.decide ? ' checked' : '') + '><span>You decide</span></label>' : '') + '</div>';
+    }).join('');
+    return '<div class="qf" data-form="' + esc(fid) + '">' + qs + '<div class="row"><button class="btn sm primary" type="button" data-qsend="' + esc(fid) + '"' + (done < questions.length ? ' disabled' : '') + '>Send answer' + (many ? 's' : '') + '</button>' +
+      '<button class="btn sm" type="button" data-qrest="' + esc(fid) + '"' + (many && done === questions.length ? ' hidden' : '') + '>' + (many ? 'You decide the rest' : 'You decide') + '</button>' +
+      (place === 'n' ? '<button class="btn sm" type="button" data-qclose="' + esc(fid) + '">Close</button>' : '') +
+      '<span class="muted" data-qcount>' + (many ? done + ' of ' + questions.length + ' answered' : '') + '</span></div></div>';
+  }
+  /** After a choice or a key press: only the buttons and the counter change, the form itself is not redrawn. */
+  function formChanged(fid) {
+    saveDrafts();
+    var f = S.forms[fid]; if (!f) return;
+    var done = f.questions.filter(function (q, i) { return isAnswered(draftOf(fid, i)); }).length, all = done === f.questions.length, many = f.questions.length > 1;
+    Array.prototype.forEach.call(document.querySelectorAll('.qf'), function (el) {
+      if (el.getAttribute('data-form') !== fid) return;
+      el.querySelector('[data-qsend]').disabled = !all;
+      el.querySelector('[data-qrest]').hidden = many && all;
+      if (many) el.querySelector('[data-qcount]').textContent = done + ' of ' + f.questions.length + ' answered';
+      Array.prototype.forEach.call(el.querySelectorAll('[data-qo],[data-qd],[data-qt]'), function (x) {
+        var d = draftOf(fid, Number(x.getAttribute('data-q')));
+        if (x.hasAttribute('data-qo')) x.checked = d.options.indexOf(Number(x.getAttribute('data-qo'))) >= 0;
+        else if (x.hasAttribute('data-qd')) x.checked = d.decide;
+        else x.disabled = d.decide;
+      });
+    });
+  }
+  function sendForm(fid, rest, btn) {
+    var f = S.forms[fid]; if (!f) return;
+    var answers = f.questions.map(function (q, i) {
+      var d = draftOf(fid, i);
+      if (d.decide || (rest && (f.questions.length === 1 || !isAnswered(d)))) return { decide: true };
+      return { options: d.options, text: d.text.trim() };
+    });
+    btn.disabled = true;
+    var ticket = S.drawerId || '';
+    api('POST', f.action.path, Object.assign({}, f.action.body, { answers: answers })).then(function (r) {
+      var ok = r.ok !== false;
+      if (ok) { delete S.drafts[fid]; delete S.formOpen[fid]; delete S.forms[fid]; saveDrafts(); }
+      if (ticket) S.note[ticket] = { ok: ok, text: stripMd(r.message || (ok ? 'Your answer was sent.' : 'That did not work.')) };
+      toast(stripMd(r.message || (ok ? 'Sent.' : 'That did not work.')));
+      if (!ok) btn.disabled = false;
+      if (ok && S.drawer) S.drawer.asks = (S.drawer.asks || []).filter(function (a) { return formId(a.id, a.action) !== fid; });
+      render(); if (S.drawerId) { drawDrawer(); loadDrawer(S.drawerId, true); }
+      scheduleRefresh(150);
+    }).catch(function (x) { toast(x.message); btn.disabled = false; });
+  }
+  document.addEventListener('input', function (e) {
+    var el = e.target; if (!el.getAttribute) return;
+    if (el.hasAttribute('data-qt')) { var fid = el.getAttribute('data-fid'); draftOf(fid, Number(el.getAttribute('data-q'))).text = el.value; formChanged(fid); }
+    if (el.hasAttribute('data-asktext')) { S.drafts[el.getAttribute('data-asktext')] = el.value; saveDrafts(); }
+  });
+  document.addEventListener('change', function (e) {
+    var el = e.target, fid = el.getAttribute && el.getAttribute('data-fid'); if (!fid || el.hasAttribute('data-qt')) return;
+    var d = draftOf(fid, Number(el.getAttribute('data-q'))), n = Number(el.getAttribute('data-qo'));
+    if (el.hasAttribute('data-qd')) { d.decide = el.checked; if (d.decide) d.options = []; }
+    else { d.decide = false; d.options = el.type === 'radio' ? [n] : el.checked ? d.options.concat([n]) : d.options.filter(function (x) { return x !== n; }); }
+    formChanged(fid);
+  });
+  document.addEventListener('click', function (e) {
+    var el = e.target; if (!el.closest) return;
+    // a second click on a chosen option takes the choice back
+    if (el.type === 'radio' && el.hasAttribute('data-qo')) { var rf = el.getAttribute('data-fid'), rd = draftOf(rf, Number(el.getAttribute('data-q'))); if (rd.options[0] === Number(el.getAttribute('data-qo'))) { rd.options = []; formChanged(rf); } return; }
+    var send = el.closest('[data-qsend]'); if (send) { sendForm(send.getAttribute('data-qsend'), false, send); return; }
+    var rest = el.closest('[data-qrest]'); if (rest) { sendForm(rest.getAttribute('data-qrest'), true, rest); return; }
+    var close = el.closest('[data-qclose]'); if (close) { delete S.formOpen[close.getAttribute('data-qclose')]; render(); }
+  });
+  /** Is the person typing inside this part of the page (or holding the mouse on it)? Then it is not redrawn now. */
+  var pressed = false;
+  document.addEventListener('pointerdown', function () { pressed = true; }, true);
+  ['pointerup', 'pointercancel'].forEach(function (k) { document.addEventListener(k, function () { setTimeout(function () { pressed = false; redrawLate(); }, 50); }, true); });
+  function redrawLate() { if (S.stale) softRender(); if (S.drawerStale) drawDrawer(); }
+  function busyIn(sel) {
+    var a = document.activeElement, box = $(sel); if (!box) return false;
+    return pressed || !!(a && box.contains(a) && /^(TEXTAREA|SELECT)$/.test(a.tagName)) || !!(a && box.contains(a) && a.tagName === 'INPUT' && /^(text|search)$/.test(a.type));
+  }
+  document.addEventListener('focusout', function () {
+    setTimeout(redrawLate, 400);
+  });
+  /** Redraw, then put the keyboard back where it was. */
+  function keepFocus(draw) {
+    var a = document.activeElement, sel = '';
+    if (a && a.getAttribute && (a.getAttribute('data-fid') || a.getAttribute('data-k'))) sel = ['data-fid', 'data-q', 'data-qo', 'data-qd', 'data-qt', 'name', 'data-k', 'data-kid'].concat(a.type === 'radio' ? ['value'] : []).filter(function (k) { return a.hasAttribute(k); }).map(function (k) { return '[' + k + '="' + CSS.escape(a.getAttribute(k)) + '"]'; }).join('');
+    var root = a && a.closest && a.closest('#drawer') ? '#drawer ' : '#view ';
+    draw();
+    if (sel && document.activeElement !== a) { var b = $(root + sel); if (b) b.focus({ preventScroll: true }); }
+  }
+
   function needsHtml() {
     var list = needs();
     if (!list.length) return '<div class="needs"><div class="empty">Nothing needs you right now. Agents will ask here and in Teams.</div></div>';
     return '<div class="needs">' + list.map(function (n) {
-      var icon = n.kind === 'question' ? 'ask' : n.kind === 'start' ? 'play' : n.kind === 'problem' ? 'warn' : 'check';
+      var icon = n.kind === 'question' ? 'ask' : n.kind === 'start' ? 'play' : n.kind === 'problem' ? 'warn' : n.kind === 'rule' ? 'book' : 'check';
       var opts = (n.options || []).map(function (o, i) {
         return '<button class="opt ' + (i === n.recommended ? 'rec' : '') + '" type="button" data-need="' + esc(n.id) + '" data-i="' + i + '">' + esc(o.label) + (i === n.recommended && n.kind === 'question' ? ' (recommended)' : '') + '</button>';
       }).join('');
       if (n.freeText) opts += '<button class="opt" type="button" data-need="' + esc(n.id) + '" data-i="free">' + (n.options && n.options.length ? 'Something else' : 'Answer') + '</button>';
-      // several questions: one answer per question, each with its own options (same answer path as Teams)
-      var one = n.questions && n.questions.length === 1 ? n.questions[0] : null;
-      if (one && n.answerAll && (one.multi || (one.effects && one.effects.length))) opts = '<button class="opt rec" type="button" data-need="' + esc(n.id) + '" data-i="qs">See the ' + one.options.length + ' options</button>' + (n.options || []).slice(one.options.length).map(function (o, i) { return '<button class="opt" type="button" data-need="' + esc(n.id) + '" data-i="' + (i + one.options.length) + '">' + esc(o.label) + '</button>'; }).join('');
-      if (n.answerAll && n.questions && n.questions.length > 1) opts = '<button class="opt rec" type="button" data-need="' + esc(n.id) + '" data-i="qs">Answer the ' + n.questions.length + ' questions</button>' + opts.replace(/<button[^>]*data-i="\d+"[^>]*>Answer the questions<\/button>/, '');
-      var qlist = n.questions && n.questions.length > 1 ? '<ol class="qlist">' + n.questions.map(function (q, i) { return '<li>' + longText(n.id + '#' + i, q.question) + '</li>'; }).join('') + '</ol>' : '';
+      // questions: one form for all of them (3.11) – the same form as in the opened ticket
+      var fid = n.answerAll && n.questions && n.questions.length ? formId(n.taskId, n.answerAll) : '';
+      if (fid) {
+        var rich = n.questions.length > 1 || n.questions[0].multi || (n.questions[0].effects || []).length;
+        opts = (n.options || []).map(function (o, i) {
+          var k = o.body && o.body.action;
+          if (k === 'answer' || (k === 'option' && rich)) return '';
+          return '<button class="opt ' + (i === n.recommended ? 'rec' : '') + '" type="button" data-need="' + esc(n.id) + '" data-i="' + i + '">' + esc(optText(o.label)) + (i === n.recommended ? ' (recommended)' : '') + '</button>';
+        }).join('');
+        var go = '<button class="opt ' + (rich || !n.questions[0].options.length ? 'rec' : '') + '" type="button" data-need="' + esc(n.id) + '" data-i="qs">' + (n.questions.length > 1 ? 'Answer the ' + n.questions.length + ' questions' : rich ? 'See the ' + n.questions[0].options.length + ' options' : 'Write an answer') + '</button>';
+        opts = rich ? go + opts : opts + go;
+      }
+      var open = fid && S.formOpen[fid];
+      var qlist = !open && n.questions && n.questions.length > 1 ? '<ol class="qlist">' + n.questions.map(function (q, i) { return '<li>' + longText(n.id + '#' + i, q.question) + '</li>'; }).join('') + '</ol>' : '';
       return '<div class="need" data-need-row="' + esc(n.id) + '"><div class="ic">' + svg(icon, 18) + '</div>' +
-        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button> · ' + longText(n.id, n.title) + '</div><div class="d">' + esc(n.detail) + '</div>' + qlist + '</div>' +
-        '<div class="acts">' + opts + '</div></div>';
+        '<div style="min-width:0"><div class="t">' + (n.taskId ? '<button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button>' : '<span class="mono">' + esc(n.ref) + '</span>') + ' · ' + longText(n.id, n.title) + '</div><div class="d">' + esc(n.detail) + '</div>' + qlist + '</div>' +
+        (open ? formHtml(fid, n.questions, n.answerAll, 'n') : '<div class="acts">' + opts + '</div>') + '</div>';
     }).join('') + '</div>';
   }
 
@@ -231,7 +332,7 @@
     var multi = t.parts && t.parts.length > 1;
     var showBars = multi || (t.stage !== 'done' && t.stage !== 'waiting');
     return '<button class="card s-' + esc(t.tone) + '" type="button" data-open="' + esc(t.id) + '">' +
-      '<div class="r1"><span class="ref">' + esc(t.ref) + '</span><span class="chip ' + esc(t.tone) + '">' + esc(t.label) + '</span>' + (t.size ? '<span class="tier sz">' + esc(t.size) + '</span>' : '') + '</div>' +
+      '<div class="r1"><span class="ref">' + esc(t.ref) + '</span><span class="chip ' + esc(t.tone) + '">' + esc(t.label) + '</span>' + (t.asks ? '<span class="chip you">Question for you</span>' : '') + (t.size ? '<span class="tier sz">' + esc(t.size) + '</span>' : '') + '</div>' +
       '<div class="ttl">' + esc(t.title) + '</div>' +
       (t.jiraStatus ? '<div class="now">Jira: ' + esc(t.jiraStatus) + '</div>' : '') +
       (t.stage !== 'done' ?'<div class="now">' + esc(t.now) + '</div>' : '') +
@@ -420,8 +521,8 @@
       V.innerHTML = scopesView();
     } else if (S.view === 'agents') {
       V.innerHTML = agentsView();
-    } else if (S.view === 'memory') {
-      V.innerHTML = memoryView();
+    } else if (S.view === 'knowledge') {
+      V.innerHTML = knowledgeHtml();
     } else if (S.view === 'background') {
       V.innerHTML = '<div class="col"><div class="banner">' + svg('clock') + '<span>These run by themselves. Most use <b>no AI at all</b>, so they cost nothing.</span></div>' + jobsHtml(true) + feedHtml() + '</div>';
     } else {
@@ -429,6 +530,173 @@
     }
     window.scrollTo(0, y);
   }
+
+  // ------------------------------------------------------------------ 3.11: Add knowledge
+  // S.k = what the service knows; S.kf = what the person is choosing for an uploaded file (kept while the page redraws)
+  S.k = null; S.kf = {}; S.kup = []; S.kopen = {}; var kTimer = null, kSeen = null;
+  function loadKnowledge() {
+    clearTimeout(kTimer);
+    return api('GET', '/api/knowledge').then(function (k) {
+      var ids = {}; k.docs.forEach(function (d) { ids[d.group + d.id + d.version] = 1; });
+      k.docs.forEach(function (d) { d.fresh = !!kSeen && !kSeen[d.group + d.id + d.version]; }); kSeen = ids;
+      S.k = k; S.kerr = ''; if (S.view === 'knowledge') softRender();
+      if (S.view === 'knowledge' && k.items.some(function (i) { return i.state === 'reading' || i.state === 'waiting'; })) kTimer = setTimeout(loadKnowledge, 1500);
+    }).catch(function (e) { S.kerr = e.message; if (S.view === 'knowledge') softRender(); });
+  }
+  function kGroup(key) { return S.k.groups.filter(function (g) { return g.key === key; })[0]; }
+  function kDocsOf(key) { return S.k.docs.filter(function (d) { return d.group === key; }); }
+  function kForm(i) {
+    if (S.kf[i.id]) return S.kf[i.id];
+    var doc = i.suggests && S.k.docs.filter(function (d) { return d.id === i.suggests; })[0];
+    var g = doc ? doc.group : S.k.groups.length === 1 ? S.k.groups[0].key : '';
+    // a new version of a private document starts as private; everything else is the person's choice
+    return (S.kf[i.id] = { what: i.kind === 'transcript' ? 'transcript' : doc ? 'update' : 'new', group: g, replaces: doc ? doc.id : '', share: doc && doc.private ? 'no' : '', title: i.title });
+  }
+  function kReady(f) { return f.group && f.share && f.title.trim() && (f.what !== 'update' || f.replaces); }
+  function kRadio(id, name, value, now, label, hint) {
+    return '<label class="qo"><input type="radio" name="' + name + id + '" data-k="' + name + '" data-kid="' + esc(id) + '" value="' + value + '"' + (now === value ? ' checked' : '') + '><span>' + label + (hint ? '<small>' + hint + '</small>' : '') + '</span></label>';
+  }
+  function kChanges(i, f) {
+    if (f.what !== 'update' || !f.replaces || !f.group) return '';
+    var key = f.group + '|' + f.replaces;
+    if (f.chKey !== key) {
+      f.chKey = key; f.ch = null;
+      api('GET', '/api/knowledge/items/' + i.id + '/changes?group=' + encodeURIComponent(f.group) + '&replaces=' + encodeURIComponent(f.replaces)).then(function (c) { if (f.chKey === key) f.ch = c; softRender(); }).catch(function (e) { if (f.chKey === key) f.ch = { error: e.message }; softRender(); });
+    }
+    if (!f.ch) return '<div class="muted">Comparing with the version in use…</div>';
+    if (f.ch.error) return '<div class="muted">' + esc(f.ch.error) + '</div>';
+    if (f.ch.same) return '<div class="muted">The text is the same as in ' + esc(f.ch.from) + '.</div>';
+    var n = function (w) { return f.ch.changes.filter(function (c) { return c.what === w; }).length; };
+    return '<details class="kch" data-more="ch' + esc(i.id) + '"' + (S.moreOpen['ch' + i.id] ? ' open' : '') + '><summary>What changes against ' + esc(f.ch.from) + ': ' + n('added') + ' new, ' + n('changed') + ' changed, ' + n('removed') + ' removed</summary><ul>' +
+      f.ch.changes.map(function (c) { return '<li class="' + c.what + '"><b>' + ({ added: 'New', changed: 'Changed', removed: 'Removed' })[c.what] + ': ' + esc(c.key) + '</b>' + (c.old ? '<div class="old">' + esc(c.old.slice(0, 500)) + '</div>' : '') + (c['new'] ? '<div class="now2">' + esc(c['new'].slice(0, 500)) + '</div>' : '') + '</li>'; }).join('') + '</ul></details>';
+  }
+  function kPreview(i) {
+    var f = kForm(i), docs = f.group ? kDocsOf(f.group) : [], at = 'data-kid="' + esc(i.id) + '"';
+    var sel = function (k, now, opts, empty) { return '<select data-k="' + k + '" ' + at + '><option value="">' + empty + '</option>' + opts.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (o[0] === now ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>'; };
+    return '<div class="kcard new"><div class="khead"><b>' + esc(i.name) + '</b><span class="muted">' + (i.chars < 1000 ? i.chars : Math.round(i.chars / 1000) + 'k') + ' characters' + (i.sections.length > 1 ? ' · ' + i.sections.length + ' sections' : '') + '</span></div>' +
+      (i.truncated && f.what !== 'transcript' ? '<div class="sent no">This document is very long. Only its first 400,000 characters are used.</div>' : '') +
+      '<fieldset><legend>What is it?</legend>' + kRadio(i.id, 'what', 'new', f.what, 'A new document', 'PRD, specification, guideline…') + kRadio(i.id, 'what', 'update', f.what, 'A new version of a document', 'Replaces the older one; the older one stays in its history') + kRadio(i.id, 'what', 'transcript', f.what, 'A call transcript', 'Only decisions, requirements and open points are kept as short notes') + '</fieldset>' +
+      (S.k.groups.length > 1 || !f.group ? '<label class="kl"><span>Project</span>' + sel('group', f.group, S.k.groups.map(function (g) { return [g.key, g.label + (g.projects.length > 1 ? ' (' + g.projects.join(' + ') + ')' : '')]; }), 'Choose a project') + '</label>' : '') +
+      (f.what === 'update' ? '<label class="kl"><span>Which one does it replace?</span>' + (f.group && !docs.length ? '<span class="muted">This project has no document yet. Choose "A new document".</span>' : sel('replaces', f.replaces, docs.map(function (d) { return [d.id, d.title + ' (version ' + d.version + ')']; }), 'Choose the older document')) + '</label>' : '') + kChanges(i, f) +
+      '<label class="kl"><span>Name</span><input type="text" data-k="title" ' + at + ' maxlength="150" value="' + esc(f.title) + '"></label>' +
+      '<fieldset><legend>Who can use it?</legend>' + kRadio(i.id, 'share', 'yes', f.share, 'Share with team', f.what === 'transcript' ? 'The notes go to the shared brain; the full transcript stays on this computer' : 'Goes to the shared brain, and is written into the project folder (.ai-workforce/knowledge/docs, not committed)') + kRadio(i.id, 'share', 'no', f.share, 'Only this computer', 'Never sent to the shared brain. Claude still reads it for your tickets') + '</fieldset>' +
+      '<div class="row"><button class="btn primary" type="button" data-kgo="' + esc(i.id) + '"' + (kReady(f) ? '' : ' disabled') + '>Add it</button><button class="btn" type="button" data-kdrop="' + esc(i.id) + '">Cancel</button><span class="muted" data-khint>' + (kReady(f) ? '' : esc(kMissing(f))) + '</span></div></div>';
+  }
+  function kMissing(f) { return !f.group ? 'Choose a project.' : f.what === 'update' && !f.replaces ? 'Choose the document it replaces.' : !f.title.trim() ? 'Give it a name.' : 'Choose who can use it.'; }
+  function kItem(i) {
+    if (i.state === 'preview') return kPreview(i);
+    var at = i.state === 'saved' ? 3 : i.state === 'reading' ? 1 : i.state === 'waiting' ? 0 : 1;
+    var steps = ['Uploaded', 'Reading', 'Saved'].map(function (x, n) { return '<li class="' + (i.state === 'failed' && n === 1 ? 'bad' : n < at || (n === 0) ? 'ok' : n === at ? 'cur' : '') + '"><i></i>' + (i.state === 'failed' && n === 1 ? 'Stopped' : x) + '</li>'; }).join('');
+    return '<div class="kcard' + (i.state === 'failed' ? ' failed' : '') + '"><div class="khead"><b>' + esc(i.title) + '</b><span class="muted">' + (i.kind === 'transcript' ? 'Call transcript' : 'Document') + ' · ' + (i.share ? 'shared with team' : 'only this computer') + ' · ' + esc(ago(i.finished || i.at)) + '</span></div>' +
+      '<ol class="ksteps">' + steps + '</ol><div class="' + (i.state === 'failed' ? 'kerr' : 'muted') + '" role="status">' + esc(i.error || i.result || i.step || '') + (i.of > 1 ? ' (part ' + (i.done + 1) + ' of ' + i.of + ')' : '') + '</div>' +
+      (i.state === 'failed' ? '<div class="row"><button class="btn sm primary" type="button" data-kretry="' + esc(i.id) + '">Try again</button><button class="btn sm" type="button" data-kdrop="' + esc(i.id) + '">Remove</button></div>' : i.state === 'saved' ? '<div class="row"><button class="btn sm" type="button" data-kdrop="' + esc(i.id) + '">Hide</button></div>' : '') + '</div>';
+  }
+  function kDoc(d) {
+    var at = 'data-kg="' + esc(d.group) + '" data-kd="' + esc(d.id) + '"';
+    return '<div class="kdoc' + (d.fresh ? ' fresh' : '') + '"><div class="khead"><b>' + esc(d.title) + '</b><span class="chip ok">In use</span><span class="chip ' + (d.private ? 'wait' : 'work') + '">' + (d.private ? 'Only this computer' : 'Shared with team') + '</span><span class="muted">Version ' + d.version + '</span></div>' +
+      '<div class="muted">' + esc([d.source && d.source !== 'shared brain' ? 'From ' + d.source : d.source ? 'From your team' : '', d.added ? 'added ' + new Date(d.added).toLocaleDateString() : '', d.by ? 'by ' + d.by : '', 'used for ' + d.projects.join(' + ')].filter(Boolean).join(' · ')) + '</div>' +
+      d.paths.map(function (p) { return '<div class="kpath"><code>' + esc(p) + '</code><button class="link" type="button" data-kcopy="' + esc(p) + '">Copy path</button></div>'; }).join('') +
+      '<div class="row"><button class="btn sm" type="button" data-kact="open" ' + at + '>Open</button><button class="btn sm" type="button" data-kact="update" ' + at + '>Update</button><button class="btn sm" type="button" data-kact="versions" ' + at + '>Versions (' + d.versions + ')</button><button class="btn sm" type="button" data-kact="remove" ' + at + '>Remove</button></div></div>';
+  }
+  function knowledgeHtml() {
+    if (S.kerr) return '<div class="empty">' + esc(S.kerr) + '</div>';
+    if (!S.k) { return '<div class="empty">Loading…</div>'; }
+    if (!S.k.groups.length) return '<div class="empty">Add a project first (/ai-workforce:aiw-project), then its documents.</div>';
+    var up = S.kup.map(function (u) { return '<div class="kcard"><div class="khead"><b>' + esc(u.name) + '</b><span class="muted">' + (u.error ? '' : u.pct < 100 ? 'Uploading ' + u.pct + '%' : 'Checking the file…') + '</span></div>' + (u.error ? '<div class="kerr" role="alert">' + esc(u.error) + '</div><div class="row"><button class="btn sm" type="button" data-kupx="' + u.id + '">Close</button></div>' : '<div class="bar"><i style="width:' + u.pct + '%"></i></div>') + '</div>'; }).join('');
+    var its = S.k.items, multi = S.k.groups.length > 1;
+    return '<div class="col">' +
+      '<section><div class="sec-h"><h2>Add a document or a call</h2><p>AI Workforce uses it in every ticket of the project.</p></div>' +
+      '<div class="kdrop" id="kdrop"><div class="kico">' + svg('book', 26) + '</div><div><b>Drop files here</b><div class="muted">PRD, specification, notes: ' + esc(S.k.types.join(' ')) + ' · up to 30 MB</div></div><div class="row"><button class="btn primary" type="button" data-kpick="1">Choose files</button><button class="btn" type="button" data-kpaste="1">Paste text</button></div></div>' +
+      (S.kopen.paste ? '<div class="kcard"><label class="kl"><span>Name</span><input type="text" data-kpn="1" maxlength="100" value="' + esc(S.drafts.kpn || '') + '" placeholder="For example: Call with the client, 29 Dec"></label><textarea rows="8" data-kpt="1" aria-label="Text" placeholder="Paste the text here">' + esc(S.drafts.kpt || '') + '</textarea><div class="row"><button class="btn sm primary" type="button" data-kpasteok="1">Next</button><button class="btn sm" type="button" data-kpaste="1">Close</button></div></div>' : '') + up +
+      its.filter(function (i) { return i.state !== 'saved'; }).map(kItem).join('') + '</section>' +
+      (its.some(function (i) { return i.state === 'saved'; }) ? '<section><div class="sec-h"><h2>Recently added</h2></div>' + its.filter(function (i) { return i.state === 'saved'; }).slice(0, 6).map(kItem).join('') + '</section>' : '') +
+      '<section><div class="sec-h"><h2>What AI Workforce uses</h2><p>These exact files are read for your tickets.</p></div>' + S.k.groups.map(function (g) {
+        var docs = kDocsOf(g.key), src = S.k.sources.filter(function (x) { return x.group === g.key; }), old = S.k.removed.filter(function (x) { return x.group === g.key; });
+        return (multi ? '<h3 class="kg">' + esc(g.label) + '</h3>' : '') + (docs.map(kDoc).join('') || '<div class="empty">No document yet.</div>') +
+          (src.length ? '<div class="ksrc"><div class="lbl">Also read</div>' + src.map(function (x) { return '<div><b>' + esc(x.what) + '</b> <span>' + esc(x.name) + '</span> ' + (x.link && safeUrl(x.where) ? '<a href="' + esc(safeUrl(x.where)) + '" target="_blank" rel="noopener noreferrer">Open</a>' : '<code>' + esc(x.where) + '</code>') + '</div>'; }).join('') + '</div>' : '') +
+          (old.length ? '<details class="kold" data-more="old' + esc(g.key) + '"' + (S.moreOpen['old' + g.key] ? ' open' : '') + '><summary>Not used any more (' + old.length + ')</summary>' + old.map(function (x) { return '<div class="kpath"><span>' + esc(x.title) + '</span><button class="link" type="button" data-kback="' + x.version + '" data-kg="' + esc(g.key) + '" data-kd="' + esc(x.id) + '">Use again</button></div>'; }).join('') + '</details>' : '');
+      }).join('') + '</section></div>';
+  }
+  var upN = 0;
+  function kUpload(file, name) {
+    var u = { id: ++upN, name: name || file.name, pct: 0 }; S.kup.unshift(u); softRender();
+    if (file.size > S.k.maxBytes) { u.error = 'The file is larger than 30 MB.'; softRender(); return Promise.resolve(false); }
+    return new Promise(function (done) {
+      var x = new XMLHttpRequest();                                 // fetch can not report how much was sent
+      x.open('POST', '/api/knowledge/upload?name=' + encodeURIComponent(u.name)); x.setRequestHeader('X-AIW-Token', TOKEN); x.setRequestHeader('Content-Type', 'application/octet-stream');
+      x.upload.onprogress = function (e) { if (e.lengthComputable) { u.pct = Math.round(e.loaded / e.total * 100); softRender(); } };
+      x.onload = function () {
+        var j = {}; try { j = JSON.parse(x.responseText); } catch (e) { /* shown below */ }
+        if (x.status !== 200) { u.error = j.error || 'The upload did not work.'; softRender(); done(false); return; }
+        S.kup = S.kup.filter(function (y) { return y !== u; });
+        if (S.kfor) { S.kf[j.id] = { what: 'update', group: S.kfor.group, replaces: S.kfor.id, share: S.kfor.private ? 'no' : '', title: j.title }; S.kfor = null; }
+        loadKnowledge(); done(true);
+      };
+      x.onerror = function () { u.error = 'The upload was cut off. Please try again.'; softRender(); done(false); };
+      x.send(file);
+    });
+  }
+  function kFiles(list) { Array.prototype.slice.call(list, 0, 10).forEach(function (f) { kUpload(f); }); }
+  function kPick() { var i = document.createElement('input'); i.type = 'file'; i.accept = S.k.types.join(','); i.multiple = !S.kfor; i.addEventListener('change', function () { kFiles(i.files); }); i.addEventListener('cancel', function () { S.kfor = null; }); i.click(); }
+  function kPost(path, body, btn) {
+    if (btn) btn.disabled = true;
+    return api('POST', path, body || {}).then(function (r) { if (r.message) toast(r.message); return loadKnowledge().then(function () { return true; }); }).catch(function (e) { toast(e.message); if (btn) btn.disabled = false; return false; });
+  }
+  function kShow(group, id, version) {
+    S.drawerId = null; S.drawer = null; $('#drawer').hidden = false; $('#scrim').hidden = false;
+    $('#drawer').innerHTML = '<div class="dh"><h2>Loading…</h2><button class="x" type="button" id="closeD" aria-label="Close">✕</button></div>'; $('#closeD').focus();
+    api('GET', '/api/knowledge/doc?group=' + encodeURIComponent(group) + '&id=' + encodeURIComponent(id) + (version ? '&version=' + version : '')).then(function (d) {
+      if (S.drawerId || $('#drawer').hidden) return;
+      $('#drawer').innerHTML = '<div class="dh"><div style="min-width:0"><span class="muted">Version ' + d.version + '</span><h2>' + esc(d.title) + '</h2><div class="kpath"><code>' + esc(d.file) + '</code></div></div><button class="x" type="button" id="closeD" aria-label="Close">✕</button></div><div class="body">' +
+        (d.versions.length > 1 || version ? '<div class="kvers"><div class="lbl">Versions</div>' + d.versions.map(function (v) { return '<div class="kpath"><span><b>' + v.version + '</b> · ' + esc(v.title) + (v.added ? ' <span class="muted">' + new Date(v.added).toLocaleDateString() + (v.by ? ', ' + esc(v.by) : '') + '</span>' : '') + (v.current ? ' <span class="chip ok">In use</span>' : '') + '</span><span class="row"><button class="link" type="button" data-kv="' + v.version + '" data-kg="' + esc(group) + '" data-kd="' + esc(id) + '">Read</button>' + (v.current ? '' : '<button class="link" type="button" data-kback="' + v.version + '" data-kg="' + esc(group) + '" data-kd="' + esc(id) + '">Use this one</button>') + '</span></div>'; }).join('') + '</div>' : '') +
+        '<pre class="ktext">' + esc(d.text.slice(0, 300000)) + '</pre></div>';
+      $('#closeD').focus();
+    }).catch(function (e) { toast(e.message); closeDrawer(); });
+  }
+  document.addEventListener('click', function (e) {
+    var t = e.target; if (!t.closest) return;
+    var q = function (k) { var el = t.closest('[' + k + ']'); return el ? { el: el, v: el.getAttribute(k) } : null; }, x;
+    if (q('data-kpick')) { S.kfor = null; kPick(); }
+    else if (q('data-kpasteok')) {
+      var tx = $('[data-kpt]').value, nm = $('[data-kpn]').value.trim() || 'Pasted text ' + new Date().toISOString().slice(0, 10);
+      if (!tx.trim()) { $('[data-kpt]').focus(); return; }
+      S.kopen.paste = false; render();
+      kUpload(new Blob([tx]), nm.replace(/\.(txt|md)$/i, '') + '.txt').then(function (ok) { if (ok) { delete S.drafts.kpt; delete S.drafts.kpn; saveDrafts(); } });
+    } else if (q('data-kpaste')) { S.kopen.paste = !S.kopen.paste; render(); if (S.kopen.paste) $('[data-kpn]').focus(); }
+    else if ((x = q('data-kupx'))) { S.kup = S.kup.filter(function (u) { return String(u.id) !== x.v; }); render(); }
+    else if ((x = q('data-kdrop'))) kPost('/api/knowledge/items/' + x.v + '/discard', {}, x.el).then(function () { delete S.kf[x.v]; });
+    else if ((x = q('data-kretry'))) kPost('/api/knowledge/items/' + x.v + '/retry', {}, x.el);
+    else if ((x = q('data-kgo'))) { var f = S.kf[x.v]; kPost('/api/knowledge/items/' + x.v + '/confirm', { kind: f.what === 'transcript' ? 'transcript' : 'document', group: f.group, share: f.share === 'yes', title: f.title, replaces: f.what === 'update' ? f.replaces : undefined }, x.el).then(function (ok) { if (ok) delete S.kf[x.v]; }); }
+    else if ((x = q('data-kcopy'))) { if (navigator.clipboard) navigator.clipboard.writeText(x.v).then(function () { toast('Path copied.'); }, function () { toast(x.v); }); else toast(x.v); }
+    else if ((x = q('data-kv'))) kShow(x.el.getAttribute('data-kg'), x.el.getAttribute('data-kd'), x.v);
+    else if ((x = q('data-kback'))) { var bg = x.el.getAttribute('data-kg'), bd = x.el.getAttribute('data-kd'); if (armed(x.el, { confirm: 'Use this version again? The one in use now stays in the history.' })) kPost('/api/knowledge/doc', { action: 'restore', group: bg, id: bd, version: Number(x.v) }, x.el).then(function (ok) { if (ok) closeDrawer(); }); }
+    else if ((x = q('data-kact'))) {
+      var g = x.el.getAttribute('data-kg'), id = x.el.getAttribute('data-kd'), doc = kDocsOf(g).filter(function (d) { return d.id === id; })[0]; if (!doc) return;
+      if (x.v === 'open') kShow(g, id); else if (x.v === 'versions') kShow(g, id, doc.version);
+      else if (x.v === 'update') { S.kfor = doc; kPick(); }
+      else if (x.v === 'remove' && armed(x.el, { confirm: 'Stop using "' + doc.title + '"? You can put it back later.' })) kPost('/api/knowledge/doc', { action: 'remove', group: g, id: id }, x.el);
+    }
+  });
+  function kChoose(e) {
+    var el = e.target, k = el.getAttribute && el.getAttribute('data-k'), f = k && S.kf[el.getAttribute('data-kid')]; if (!f) return;
+    f[k] = el.value;
+    if (k === 'title') { var c = el.closest('.kcard'); c.querySelector('[data-kgo]').disabled = !kReady(f); c.querySelector('[data-khint]').textContent = kReady(f) ? '' : kMissing(f); return; }
+    if (k === 'group') f.replaces = '';
+    if (k === 'replaces') { var d = kDocsOf(f.group).filter(function (x) { return x.id === f.replaces; })[0]; if (d && d.private) f.share = 'no'; }
+    keepFocus(render);
+  }
+  document.addEventListener('change', kChoose);
+  document.addEventListener('input', function (e) {
+    if (!e.target.getAttribute) return;
+    if (e.target.getAttribute('data-k') === 'title') kChoose(e);
+    ['kpt', 'kpn'].forEach(function (k) { if (e.target.hasAttribute('data-' + k)) { S.drafts[k] = e.target.value; saveDrafts(); } });
+  });
+  // a file dropped beside the drop area must not replace the dashboard with that file
+  function hasFiles(e) { return e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0; }
+  function lit(on) { var d = $('#kdrop'); if (d) d.classList.toggle('over', on); }
+  ['dragenter', 'dragover'].forEach(function (k) { document.addEventListener(k, function (e) { if (!hasFiles(e)) return; e.preventDefault(); lit(!!(e.target.closest && e.target.closest('#kdrop'))); }); });
+  document.addEventListener('dragleave', function (e) { if (!e.relatedTarget) lit(false); });
+  document.addEventListener('drop', function (e) { if (!hasFiles(e)) return; e.preventDefault(); lit(false); if (S.view === 'knowledge' && S.k && e.target.closest('#kdrop')) { S.kfor = null; kFiles(e.dataTransfer.files); } });
 
   // ------------------------------------------------------------------ drawer
   function loadDrawer(id, quiet) {
@@ -440,20 +708,37 @@
   }
   function openTicket(id) {
     if (!id) return;
-    S.drawerId = id; S.drawer = null;
+    S.drawerId = id; S.drawer = null; S.askOpen = null; delete S.note[id];
     $('#drawer').innerHTML = '<div class="dh"><h2>Loading…</h2><button class="x" type="button" id="closeD" aria-label="Close">✕</button></div>';
     $('#drawer').hidden = false; $('#scrim').hidden = false; $('#closeD').focus();
     loadDrawer(id);
   }
   function drawDrawer() {
     var t = S.drawer; if (!t) return;
+    // typing in a form that still waits for its answer: redrawn when the person is done
+    var formNow = document.activeElement && document.activeElement.closest('#drawer [data-form]');
+    var gone = formNow && !(t.asks || []).some(function (a) { return formId(a.id, a.action) === formNow.getAttribute('data-form'); });
+    if (busyIn('#drawer') && !gone) { S.drawerStale = true; return; }
+    S.drawerStale = false;
+    var body = $('#drawer .body'), top = body ? body.scrollTop : 0;
+    keepFocus(paintDrawer);
+    var now = $('#drawer .body'); if (now) now.scrollTop = top;
+  }
+  function askKey(a) { return 'ask|' + ((a.body || {}).id || '') + '|' + ((a.body || {}).action || a.label); }
+  function paintDrawer() {
+    var t = S.drawer;
     var si = t.stageIndex;
-    var acts = (t.actions || []).map(function (a, i) { return '<button class="btn ' + (a.primary ? 'primary' : '') + '" type="button" data-dact="' + i + '">' + esc(a.label) + '</button>'; }).join('');
+    var asks = t.asks || [];
+    var acts = (t.actions || []).map(function (a, i) { if (asks.length && a.body && ['option', 'answer', 'you_decide'].indexOf(a.body.action) >= 0) return ''; return '<button class="btn ' + (a.primary ? 'primary' : '') + '" type="button" data-dact="' + i + '">' + esc(a.label) + '</button>'; }).join('');
     if (safeUrl(t.ticketUrl)) acts += '<a class="btn" href="' + esc(safeUrl(t.ticketUrl)) + '" target="_blank" rel="noopener noreferrer">Open in Jira</a>';
     (t.prs || []).forEach(function (p) { if (safeUrl(p.url)) acts += '<a class="btn" href="' + esc(safeUrl(p.url)) + '" target="_blank" rel="noopener noreferrer">Open PR ' + esc(p.label) + '</a>'; });
-    var qs = (t.questions || []);
+    var qs = t.asks ? [] : (t.questions || []);
+    var note = S.note[S.drawerId];
+    var asking = (t.actions || []).filter(function (a) { return a.ask && askKey(a) === S.askOpen; })[0];
     $('#drawer').innerHTML = '<div class="dh"><div style="min-width:0"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="mono muted">' + esc(t.ref) + '</span><span class="chip ' + esc(t.tone) + '">' + esc(t.label) + '</span>' + (t.size ? '<span class="tier">size ' + esc(t.size) + '</span>' : '') + '</div><h2>' + esc(t.title || t.ref) + '</h2></div><button class="x" type="button" id="closeD" aria-label="Close">✕</button></div>' +
       '<div class="body">' +
+      (note ? '<div class="sent' + (note.ok ? '' : ' no') + '" role="status">' + (note.ok ? '✓ Sent. ' : '') + esc(note.text) + '</div>' : '') +
+      asks.map(function (a) { return '<div class="askcard"><h3>' + svg('ask', 18) + ' Question' + (a.questions.length > 1 ? 's' : '') + ' for you' + (a.questions.length > 1 ? ' (' + a.questions.length + ')' : '') + (a.from ? ' <span class="muted">' + esc(a.from) + '</span>' : '') + '</h3>' + formHtml(formId(a.id, a.action), a.questions, a.action, 'd') + '</div>'; }).join('') +
       '<div class="nowbox"><b>Now:</b> ' + esc(t.now) + (t.waitingFor ? '<div class="sub">Waiting for ' + esc(t.waitingFor) + '</div>' : '') + (t.eta ? '<div class="sub">' + esc(t.eta) + '</div>' : '') + (t.agent ? '<div class="sub">Agent: ' + esc(t.agent) + '</div>' : '') + '</div>' +
       '<div><div class="lbl">Stage</div><div class="stages">' + t.stages.map(function (s, i) {
         return '<div><div class="bar' + (i < si ? ' okbar' : '') + '"><i style="width:' + (i < si ? 100 : i === si ? 50 : 0) + '%"></i></div><div class="sl' + (i <= si ? ' on' : '') + '">' + esc(s.label) + '</div></div>';
@@ -467,7 +752,8 @@
       contextHtml(t.context) +
       (t.usage ? '<div><div class="lbl">Tokens read (lead + helpers)</div><div class="muted">' + esc(t.usage.total) + '</div><ul class="muted">' + t.usage.agents.map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('') + '</ul></div>' : '') +
       '<div class="kv"><div><span>Tokens</span><b class="num">' + ktok(t.tokens) + '</b></div><div><span>Cost</span><b class="num">$' + Number(t.cost || 0).toFixed(2) + '</b></div><div><span>PR</span><b>' + esc((t.prs || []).map(function (p) { return p.label; }).join(', ') || '–') + '</b></div></div>' +
-      '</div>' + (acts ? '<div class="dacts">' + acts + '</div>' : '');
+      '</div>' + (asking ? '<div class="askbox"><textarea rows="3" maxlength="4000" data-asktext="' + esc(askKey(asking)) + '" aria-label="' + esc(asking.ask) + '" placeholder="' + esc(asking.ask) + '">' + esc(S.drafts[askKey(asking)] || '') + '</textarea><div class="row"><button class="btn sm primary" type="button" data-asksend="1">Send</button><button class="btn sm" type="button" data-askclose="1">Cancel</button></div></div>' : '') +
+      (acts ? '<div class="dacts">' + acts + '</div>' : '');
   }
   // 3.8 (A3, F2): required sources (read / skipped / missing), skills per phase, prompts sent, compactions, outward actions
   function contextHtml(c) {
@@ -509,7 +795,7 @@
     setTimeout(function () { btn.removeAttribute('data-armed'); btn.classList.remove('armed'); btn.textContent = old; }, 6000);
     return false;
   }
-  function closeDrawer() { $('#drawer').hidden = true; $('#scrim').hidden = true; S.drawerId = null; S.drawer = null; }
+  function closeDrawer() { $('#drawer').hidden = true; $('#scrim').hidden = true; S.drawerId = null; S.drawer = null; S.drawerStale = false; if (S.data) softRender(); }
 
   // ------------------------------------------------------------------ actions
   function runAction(a, text, btn) {
@@ -535,40 +821,10 @@
     div.innerHTML = '<textarea aria-label="' + esc(action.ask || 'Your answer') + '" placeholder="' + esc(action.ask || 'Your answer') + '"></textarea><button class="btn sm primary" type="button" data-send="1">Send</button><button class="btn sm" type="button" data-cancel="1">Cancel</button>';
     row.appendChild(div);
     var ta = div.querySelector('textarea'); ta.focus();
-    div.querySelector('[data-cancel]').addEventListener('click', function () { div.remove(); if (S.dirty) { S.dirty = false; render(); } });
+    div.querySelector('[data-cancel]').addEventListener('click', function () { div.remove(); if (S.stale) softRender(); });
     div.querySelector('[data-send]').addEventListener('click', function (e) {
       var v = ta.value.trim(); if (!v) { ta.focus(); return; }
       runAction(action, v, e.currentTarget).then(function () { div.remove(); }).catch(function () { /* toast shown */ });
-    });
-  }
-
-  /** One answer box per question, each with its own options (the first is recommended). Empty = recommended. */
-  function openQuestions(row, need) {
-    var old = row.querySelector('.answer'); if (old) old.remove();
-    var div = document.createElement('div'); div.className = 'answer qform';
-    div.innerHTML = need.questions.map(function (q, qi) {
-      var chips = (q.options || []).map(function (o, oi) {
-        var pick = oi === 0 && !q.noPick && !/\[\s*drops?\s*:/i.test(o);
-        var fx = (q.effects || [])[oi];
-        return '<label class="chip opt"><input type="' + (q.multi ? 'checkbox' : 'radio') + '" name="q' + qi + '" value="' + (oi + 1) + '"' + (pick ? ' checked' : '') + '> <span>' + esc(o) + (pick ? ' <small>(recommended)</small>' : '') + (fx ? '<small class="fx">' + esc(fx) + '</small>' : '') + '</span></label>';
-      }).join('');
-      return '<fieldset class="q"><legend>' + (qi + 1) + '. ' + (q.title ? '<b>' + esc(q.title) + '</b><br>' : '') + esc(q.question) + '</legend>' + (q.why ? '<div class="muted">Why I ask: ' + esc(q.why) + '</div>' : '') + chips +
-        '<input type="text" class="own" data-q="' + qi + '" placeholder="' + (chips ? 'Or write your own answer' : 'Your answer (empty = you decide)') + '"></fieldset>';
-    }).join('') + '<div class="row"><button class="btn sm primary" type="button" data-send="1">Send answers</button><button class="btn sm" type="button" data-cancel="1">Cancel</button></div>';
-    row.appendChild(div);
-    div.querySelector('[data-cancel]').addEventListener('click', function () { div.remove(); if (S.dirty) { S.dirty = false; render(); } });
-    div.querySelector('[data-send]').addEventListener('click', function (e) {
-      var answers = need.questions.map(function (q, qi) {
-        var own = div.querySelector('input.own[data-q="' + qi + '"]').value.trim();
-        if (own) return own;
-        return Array.prototype.map.call(div.querySelectorAll('input[name="q' + qi + '"]:checked'), function (r) { return r.value; }).join(', ');
-      });
-      var btn = e.currentTarget; btn.disabled = true;
-      api('POST', need.answerAll.path, Object.assign({}, need.answerAll.body, { answers: answers })).then(function (r) {
-        toast(r.message ? stripMd(r.message) : r.ok !== false ? 'Sent.' : 'That did not work.');
-        if (r.ok !== false) div.remove(); else btn.disabled = false;
-        scheduleRefresh(150);
-      }).catch(function (x) { toast(x.message); btn.disabled = false; });
     });
   }
 
@@ -579,7 +835,7 @@
     if (el) {
       var n = findNeed(el.getAttribute('data-need')); if (!n) return;
       var row = el.closest('.need');
-      if (el.getAttribute('data-i') === 'qs') { openQuestions(row, n); return; }
+      if (el.getAttribute('data-i') === 'qs') { var ff = formId(n.taskId, n.answerAll); S.formOpen[ff] = 1; render(); var fe = document.querySelector('#view [data-form="' + CSS.escape(ff) + '"] input, #view [data-form="' + CSS.escape(ff) + '"] textarea'); if (fe) fe.focus({ preventScroll: true }); return; }
       if (el.getAttribute('data-i') === 'free') { openAnswer(row, n, n.freeText); return; }
       var a = n.options[Number(el.getAttribute('data-i'))]; if (!a) return;
       if (a.local) { S.hidden[n.id] = 1; try { sessionStorage.setItem('aiw-later', JSON.stringify(S.hidden)); } catch (x) { /* ignore */ } toast(n.ref + ': I will keep it waiting.'); render(); return; }
@@ -592,8 +848,16 @@
     if (d && S.drawer) {
       var act = S.drawer.actions[Number(d.getAttribute('data-dact'))]; if (!act) return;
       if (!act.ask && !armed(d, act)) return;
-      if (act.ask) { var v = window.prompt(act.ask); if (v == null || !v.trim()) return; runAction(act, v.trim(), d).then(function () { loadDrawer(S.drawerId, true); }).catch(function () {}); }
+      if (act.ask) { S.askOpen = askKey(act); paintDrawer(); $('#drawer [data-asktext]').focus(); }
       else runAction(act, null, d).then(function () { setTimeout(function () { if (S.drawerId) loadDrawer(S.drawerId, true); }, 400); }).catch(function () {});
+      return;
+    }
+    if (e.target.closest('[data-askclose]')) { S.askOpen = null; paintDrawer(); return; }
+    var as = e.target.closest('[data-asksend]');
+    if (as && S.drawer) {
+      var aa = S.drawer.actions.filter(function (x) { return x.ask && askKey(x) === S.askOpen; })[0], tx = $('#drawer [data-asktext]'), av = tx ? tx.value.trim() : '';
+      if (!aa || !av) { if (tx) tx.focus(); return; }
+      runAction(aa, av, as).then(function (ok) { if (ok) { delete S.drafts[askKey(aa)]; saveDrafts(); S.askOpen = null; paintDrawer(); } else as.disabled = false; loadDrawer(S.drawerId, true); }).catch(function () { /* shown */ });
       return;
     }
     var o = e.target.closest('[data-open]'); if (o) { openTicket(o.getAttribute('data-open')); return; }
@@ -649,7 +913,7 @@
   function route() {
     var h = location.hash.slice(1);
     S.view = VIEWS.some(function (v) { return v[0] === h; }) ? h : 'overview';
-    closeDrawer(); if (S.view === 'agents') loadAgents(); if (S.view === 'memory') { S.memory = null; } render(); window.scrollTo(0, 0);
+    closeDrawer(); if (S.view === 'agents') loadAgents(); if (S.view === 'knowledge') loadKnowledge(); render(); window.scrollTo(0, 0);
   }
   window.addEventListener('hashchange', route);
 
@@ -683,7 +947,7 @@
   function endTour() {
     if (!tourOn) return; tourOn = false; $('#tour').hidden = true;
     var spots = document.querySelectorAll('.spot'); for (var i = 0; i < spots.length; i++) spots[i].classList.remove('spot');
-    store('aiw-tour-seen', '1'); if (S.dirty) { S.dirty = false; render(); }
+    store('aiw-tour-seen', '1'); if (S.stale) softRender();
   }
   $('#tourBtn').addEventListener('click', startTour);
 

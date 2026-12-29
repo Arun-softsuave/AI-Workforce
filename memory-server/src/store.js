@@ -189,7 +189,8 @@ export class Store {
     const removed = this.removed.filter((r) => (!project || r.project === project) && Date.parse(r.at) > s);
     // 3.9.4: while a write is in flight its notes carry an updated_at from its start but are indexed only after the git
     // commit – "now" must not pass that start, or a client syncing meanwhile would skip those notes for good
-    const now = this.writeStarted ? new Date(this.writeStarted - 1) : new Date();
+    // 3.11: always 1 ms back – the next queued write can start in this very millisecond, and its notes were skipped for good
+    const now = new Date((this.writeStarted || Date.now()) - 1);
     return { now: now.toISOString(), notes, removed };
   }
 

@@ -34,7 +34,7 @@ const NEEDS: NeedItem[] = [
 ];
 const OLD_CSS = ".need{grid-template-columns:auto minmax(0,1fr) auto!important}.need .acts{grid-column:auto!important}.opt{max-width:none!important}";
 const WIDTHS = [1600, 1309, 1101, 1000, 861, 600, 360];
-const VIEWS = ["overview", "tickets", "scopes", "agents", "background", "memory", "connections"];
+const VIEWS = ["overview", "tickets", "scopes", "agents", "background", "knowledge", "connections"];
 
 /** Runs in the browser: opens each page in a frame of each width and reports squeezed or overflowing texts. */
 const MEASURE = `

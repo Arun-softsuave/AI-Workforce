@@ -44,6 +44,7 @@ export class VaultStore {
   backlinks = new Map<string, Set<string>>();
   removed: { id: string; project?: string; at: string }[] = [];
   queue: Promise<unknown> = Promise.resolve();
+  /** When the running write started (0: none). */ writeStarted = 0;
 
   constructor(o: VaultOpts) { this.vault = o.vault; this.useGit = o.git !== false; this.log = o.log ?? (() => {}); }
 
@@ -114,10 +115,13 @@ export class VaultStore {
     const notes = [...this.notes.values()].filter((n) => (!o.project || n.project === o.project) && Date.parse(n.updated_at || "0") > s);
     notes.sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)));
     const removed = this.removed.filter((r) => (!o.project || r.project === o.project) && Date.parse(r.at) > s);
-    return { now: new Date().toISOString(), notes, removed };
+    // 3.11 (as the server): "now" stays before the running write and 1 ms back – notes are stamped at a write's start but
+    // listed only after its commit, so a sync in between moved past them and they were never fetched
+    return { now: new Date((this.writeStarted || Date.now()) - 1).toISOString(), notes, removed };
   }
 
-  enqueue<T>(fn: () => Promise<T>): Promise<T> {
+  enqueue<T>(fn0: () => Promise<T>): Promise<T> {
+    const fn = async () => { this.writeStarted = Date.now(); try { return await fn0(); } finally { this.writeStarted = 0; } };
     const p = this.queue.then(fn, fn);
     this.queue = p.catch(() => {});
     return p;

@@ -126,6 +126,14 @@ export const SECRET_PATTERNS: RegExp[] = [
   /aws_secret_access_key\s*[:=]/i,
 ];
 
+/** 3.11: "Password: must be …", "Token: JWT" – a label followed by ordinary words (or a type), not by a value. */
+export const PLAIN_LABEL = /\b(password|passwd|pwd|secret|api[_-]?key|token)\s*[:=]\s*(?=(?:[A-Za-z]{2,}[,;]?[ \t]+[A-Za-z(]|(?:string|text|jwt|bearer|required|optional|hidden|masked|none|null|true|false|number|yes|no)\b[.,;)]?\s*(?:\||$)))/gim;
+/** 3.11: the line of a text that looks like a password or key (its number only – the text itself is never repeated). */
+export function secretLine(text: string): number | undefined {
+  const i = String(text ?? "").replace(/\r/g, "").split("\n").findIndex((l) => textHasSecret(l.replace(PLAIN_LABEL, "$1 – ")));
+  return i < 0 ? undefined : i + 1;
+}
+
 export function textHasSecret(text: string): boolean { return SECRET_PATTERNS.some((re) => re.test(text)); }
 
 export function hasSecret(note: Partial<Note>): boolean {

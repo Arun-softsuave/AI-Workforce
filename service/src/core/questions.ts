@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+
 /**
  * Questions with options, shown in Teams the way Claude Code shows choices:
  *
@@ -187,21 +189,49 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
   return { ok: true, answer: `${qs.map((q) => q.question).join(" / ")} → ${text}` };
 }
 
+/** 3.11: one question's answer from the dashboard form: the chosen option numbers (1-based), own words or a note, or "you decide". */
+export interface FormAnswer { options?: number[]; text?: string; decide?: boolean }
+
+/** Which questions a form showed: an answer to other questions than the ones waiting now is refused. */
+export const questionsKey = (qs: Question[]): string =>
+  crypto.createHash("sha256").update(JSON.stringify(qs.map((q) => [q.question, q.options]))).digest("hex").slice(0, 16);
+
+/** The user's own words as one line that can never be read as an option's "[drops: …]" mark or as another "question → answer". */
+const ownWords = (x: unknown) => String(x ?? "").replace(/\s*\n\s*/g, " · ").replace(/\s+/g, " ").replace(/→/g, "->").replace(/\[(\s*drops?\s*:)/gi, "($1").trim();
+
+/** One form answer in words; undefined when it is empty. */
+function formAnswer(q: Question, a: FormAnswer): { ok: true; answer: string } | { ok: false; message: string } | undefined {
+  const nums = [...new Set((Array.isArray(a.options) ? a.options : []).map(Number))];
+  const text = ownWords(a.text);
+  if (nums.some((n) => !Number.isInteger(n) || n < 1 || n > q.options.length)) return { ok: false, message: `has ${q.options.length ? `options 1 to ${q.options.length}` : "no options – write your answer"}` };
+  if (nums.length > 1 && !q.multi) return { ok: false, message: "takes one option" };
+  const chosen = nums.sort((x, y) => x - y).map((n) => q.options[n - 1]).join(" + ");
+  if (chosen) return { ok: true, answer: text ? `${chosen} – note: ${text}` : chosen };
+  return text ? { ok: true, answer: text } : undefined;
+}
+
 /**
  * One answer per question (the dashboard's per-question boxes): each answer is an option number, an option's text or the
  * user's own words. An empty answer means "you decide" for that question (its recommended option, else the agent decides).
  */
-export function resolveEach(qs: Question[], answers: string[], fallback: string): { ok: true; answer: string } | { ok: false; message: string } {
+export function resolveEach(qs: Question[], answers: (string | FormAnswer)[], fallback: string): { ok: true; answer: string; /** the questions left to the plugin */ decided?: string[] } | { ok: false; message: string } {
   if (!qs.length) return { ok: false, message: "There is no question to answer." };
   if (answers.length !== qs.length) return { ok: false, message: `There are ${qs.length} questions – please answer each one.` };
-  const lines: string[] = [];
+  const lines: string[] = [], decided: string[] = [];
   for (const [i, q] of qs.entries()) {
-    const raw = plainNumbers(String(answers[i] ?? "")).trim();
+    const form = answers[i];
+    if (form && typeof form === "object" && !form.decide) {
+      const r = formAnswer(q, form);
+      if (!r) return { ok: false, message: `Question ${i + 1} has no answer yet.` };
+      if (!r.ok) return { ok: false, message: `Question ${i + 1} ${r.message}.` };
+      lines.push(`${q.question} → ${r.answer}`); continue;
+    }
+    const raw = form && typeof form === "object" ? "" : plainNumbers(String(answers[i] ?? "")).trim();
     if (!raw) {
       // 3.7 (G-10): an empty box is "you decide" – never an option that drops part of the ticket
       const keep = q.options.find((o) => !dropsOf(o).length);
       if (!keep && q.options.length) return { ok: false, message: `Question ${i + 1}: every option leaves out part of the ticket – only you can choose; please pick one.` };
-      lines.push(`${q.question} → ${keep ?? fallback}`); continue;
+      decided.push(q.question); lines.push(`${q.question} → ${keep ?? fallback}`); continue;
     }
     const many = q.multi && /^\d+(\s*,\s*\d+)+$/.test(raw) ? raw.split(",").map((x) => q.options[Number(x.trim()) - 1]) : undefined;
     if (many?.every(Boolean)) { lines.push(`${q.question} → ${many.join(" + ")}`); continue; }
@@ -213,7 +243,7 @@ export function resolveEach(qs: Question[], answers: string[], fallback: string)
       lines.push(`${q.question} → ${q.options.find((o) => o.toLowerCase() === raw.toLowerCase()) ?? raw}`);
     }
   }
-  return { ok: true, answer: lines.join("\n") };
+  return { ok: true, answer: lines.join("\n"), ...(decided.length ? { decided } : {}) };
 }
 
 /**

@@ -688,14 +688,14 @@ export async function main(argv: string[]): Promise<number> {
       if (sub === "confirm") { out({ confirmed: confirmBrain(id) }, json); return 0; }
       if (sub === "add-doc") {
         const file = a._[3];
-        if (!file) { out("Usage: aiw brain add-doc <project> <file.pdf|.docx|.md|.txt> [--title T] [--private]", json); return 1; }
+        if (!file) { out("Usage: aiw brain add-doc <project> <file.pdf|.docx|.md|.txt> [--title T] [--private] [--replaces <document id>]  (ids: aiw brain docs <project>)", json); return 1; }
         const p = getProject(id);
         if (!p) { out(`No project ${id}`, json); return 1; }
         const targets = p.group ? loadProjects().filter((x) => x.group === p.group).map((x) => x.id) : [id];
         const { addDocument } = await import("../brain/docs.js");
-        const res = await addDocument(targets, path.resolve(file), { title: str(a.title), private: !!a.private });
+        const res = await addDocument(targets, path.resolve(file), { title: str(a.title), private: !!a.private, replaces: str(a.replaces) });
         progress("documents", "done", `${res[0].title} → ${targets.join(", ")}`);
-        out(json ? res : res.map((r) => `Stored "${r.title}" for ${r.project}: ${r.sections} sections, ${r.chars.toLocaleString()} chars${r.facts ? `, ${r.facts} facts proposed` : ""}${r.private ? " (private – not in the repo)" : ""}\n  ${r.file}`).join("\n"), json);
+        out(json ? res : res.map((r) => `${r.unchanged ? "Already in use:" : r.version > 1 ? `Stored version ${r.version} of` : "Stored"} "${r.title}" for ${r.project}: ${r.sections} sections, ${r.chars.toLocaleString()} chars${r.facts ? `, ${r.facts} facts proposed` : ""}${r.private ? " (private – not in the repo)" : ""}\n  ${r.file}`).join("\n"), json);
         return 0;
       }
       if (sub === "docs") {

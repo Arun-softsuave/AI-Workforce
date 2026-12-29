@@ -20,7 +20,7 @@ import { activeFacts, readHandbook, type Fact, type HandbookDoc } from "../handb
 import { lessonsBlock, listLessons, type Lesson } from "../lessons.js";
 import { projectRulesBlock, readRules, type ProjectRule } from "../projectRules.js";
 import { findDecision, type Decision } from "../../knowledge/decisions.js";
-import { listDocuments } from "../docs.js";
+import { listDocuments, type DocRow } from "../docs.js";
 import { teamBlock } from "./brief.js";
 import { cacheNotes, readCache, searchCache } from "./cache.js";
 import { norm, tokens, type Note } from "./notes.js";
@@ -82,7 +82,7 @@ export function answer(itemId: string | undefined | null, question: string): Dec
   return gateRead(() => findDecision(itemId, question));
 }
 
-export function documents(projectId: string): { title: string; file: string; private: boolean; added?: string }[] { return gateRead(() => listDocuments(projectId)); }
+export function documents(projectId: string): DocRow[] { return gateRead(() => listDocuments(projectId)); }
 
 /** "What the team decided" for a ticket brief. */
 export function teamText(projectId: string, ticketText: string, budgetTokens?: number): string {

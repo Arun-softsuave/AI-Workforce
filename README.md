@@ -102,7 +102,7 @@ Restart Claude Code and run **`/ai-workforce:aiw-setup`**, or run `aiw setup` in
 | Teams (two-way bot) | `aiw connect teams-personal --bot` – sign in with a separate personal Microsoft account that acts as the bot |
 | Notifications | `aiw notify --primary teams-personal --fallback desktop,inbox` then `aiw notify test` |
 | Project | `aiw project add --id web-app --path D:/work/web-app --jira-keys KAN --group shop --figma <figma link>` (prints the quick readiness part) |
-| Product documents | `aiw brain add-doc web-app "D:/docs/PRD.pdf"` (.pdf .docx .md .txt, `--private` keeps it out of the repo) |
+| Product documents | `aiw brain add-doc web-app "D:/docs/PRD.pdf"` (.pdf .docx .md .txt, `--private` keeps it out of the repo, `--replaces <id>` makes it the new version of a document) – or **Add knowledge** in the dashboard |
 | Brain | `aiw brain onboard web-app` → review `.ai-workforce/knowledge/` → `aiw brain confirm web-app` |
 | Team and reviewers | `aiw team detect web-app` → `aiw team add --github LOGIN` → `aiw team reviewers web-app --codeowners` |
 | Preferences | `aiw prefs` (e.g. `--draft-pr no --auto-fix-ci yes --plan-approval ask`) |
