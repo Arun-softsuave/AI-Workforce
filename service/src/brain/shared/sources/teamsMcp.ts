@@ -10,7 +10,7 @@ import { getSecret, type SecretName } from "../../../core/secrets.js";
 import { loadSettings, pluginDefaults, v39On } from "../../../core/config.js";
 import { mcpAccessToken, type McpService } from "../../../connectors/mcpOAuth.js";
 import { brainOf } from "../backend.js";
-import { mcpSession, splitTools, readGuard } from "./toolPolicy.js";
+import { chatArgs, isReadTool, mcpSession, splitTools, readGuard } from "./toolPolicy.js";
 import type { SourceAdapter } from "./types.js";
 
 export const TEAMS_SERVER = "brain_teams";
@@ -49,6 +49,40 @@ let discover: Discover = askTools;
 /** For tests: replace tool discovery. */
 export function setTeamsDiscovery(f?: Discover): void { discover = f ?? askTools; }
 
+/** The time a message was posted, whatever the service calls it (undefined: not given or not a date). */
+const postedAt = (m: any): number | undefined => {
+  for (const k of ["time", "timestamp", "createdDateTime", "created_at", "createdAt", "sentAt", "date"]) { const v = Date.parse(String(m?.[k] ?? "")); if (!Number.isNaN(v)) return v; }
+  return undefined;
+};
+const messagesOf = (text: string): any[] | undefined => {
+  try { const j = JSON.parse(text); const a = Array.isArray(j) ? j : j?.messages ?? j?.items ?? j?.value; return Array.isArray(a) ? a : undefined; } catch { return undefined; }
+};
+
+/**
+ * 3.10.2: is it PROVEN that no chosen chat has a message newer than `sinceIso`? Asked without a model, so a quiet chat
+ * costs nothing. Proof per chat: its newest messages all carry a time and none is newer, and asking for newer ones gives
+ * an empty list. Anything else (another shape, an error, no fitting tool) is "not proven": the session reads as before.
+ */
+export async function nothingNew(url: string, headers: Record<string, string>, chats: string[], sinceIso: string): Promise<boolean> {
+  try {
+    const since = Date.parse(sinceIso);
+    if (!chats.length || Number.isNaN(since)) return false;
+    const s = await mcpSession(url, headers, fetch, 90_000);
+    const tool = (await s.listTools()).filter(isReadTool).find((t) => /(get|list|read|fetch)[_-]?(chat[_-]?)?messages$/i.test(t));
+    const p = tool ? s.params(tool) : [];
+    const chatKey = p.find((k) => chatArgs({ [k]: "x" }).length), sinceKey = p.find((k) => /^(since|after|from_?time|start_?time)$/i.test(k));
+    if (!tool || !chatKey || !sinceKey) return false;
+    const limit = p.includes("limit") ? { limit: 5 } : {};
+    for (const chat of chats) {
+      const newest = messagesOf(await s.callTool(tool, { [chatKey]: chat, ...limit }));
+      if (!newest?.length || !newest.every((m) => (postedAt(m) ?? Infinity) <= since)) return false;
+      const later = messagesOf(await s.callTool(tool, { [chatKey]: chat, [sinceKey]: sinceIso, ...limit }));
+      if (!later || later.some((m) => (postedAt(m) ?? Infinity) > since)) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 export const teamsSource: SourceAdapter = {
   id: "teams", kind: "teams",
   enabled: (projectId) => !brainOf(projectId).chatsPaused && (brainOf(projectId).teamsChats ?? []).length > 0 && !!teamsMcpUrl(projectId),
@@ -61,6 +95,7 @@ export const teamsSource: SourceAdapter = {
     const split = names ? splitTools(names.map(full)) : undefined;
     const sinceIso = since || new Date(Date.now() - 3 * 86400_000).toISOString();
     const now = new Date().toISOString();
+    if (v39On("brainTeamsPeek") && names && await nothingNew(url, h, chats, sinceIso)) return { items: [], cursor: now };
     return {
       items: [],
       cursor: now,

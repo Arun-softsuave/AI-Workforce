@@ -353,10 +353,12 @@ export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" 
   // 3.9.6: the read-only brain viewer on this computer (/brain, aiw brain view, /aiw-brain-view)
   | "brainView"
   // 3.9.7: the server decides which brain a project joins (brainJoin); browser sign-in for the Teams chats (brainTeamsLogin)
-  | "brainJoin" | "brainTeamsLogin";
+  | "brainJoin" | "brainTeamsLogin"
+  // 3.10.2: no model call when the chosen Teams chats have no new message
+  | "brainTeamsPeek";
 export const V393_BRAIN_KEYS: V39Key[] = ["brainWriteThrough", "brainCacheRead", "brainOnboardReuse", "brainMigrate", "brainGitShareServerOff", "brainLinks", "brainGraph", "brainVaultWatch"];
 export const V394_BRAIN_KEYS: V39Key[] = ["brainObsidian", "brainObsidianOpen", "brainReadableNotes", "brainObsidianEdits", "brainGateway", "brainViews", "brainBypassGuard", "brainFreshness", "brainLocalFallback", "brainBriefIds"];
-export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS, ...V394_BRAIN_KEYS, "brainChatsStep", "brainView", "brainJoin", "brainTeamsLogin"];
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS, ...V394_BRAIN_KEYS, "brainChatsStep", "brainView", "brainJoin", "brainTeamsLogin", "brainTeamsPeek"];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
   "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
