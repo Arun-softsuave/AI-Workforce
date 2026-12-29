@@ -473,6 +473,13 @@ export function noteRateLimited(source: "jira" | "github", e: any, now = Date.no
   return true;
 }
 
+/** 3.10.2: tickets built outside the plugin – every 10 minutes. */
+function outsideDue(now = Date.now()): boolean {
+  if (now - Number(getMeta("outside.checked") ?? 0) < 10 * 60_000) return false;
+  setMeta("outside.checked", String(now));
+  return true;
+}
+
 export async function pollAll(): Promise<{ items: number; tasks: number; errors: string[] }> {
   const errors: string[] = [];
   let items = 0, tasks = 0;
@@ -484,6 +491,7 @@ export async function pollAll(): Promise<{ items: number; tasks: number; errors:
     await runTimed("PR watcher", async () => {
       try { tasks += (await pollCi()).length; } catch (e: any) { noteRateLimited("github", e); errors.push(`github: ${e.message}`); logger.warn("ci poll failed", { error: e.message }); }
       if (backingOff("github")) return;
+      try { const { checkOutside } = await import("../engine/outsideWork.js"); if (outsideDue()) await runTimed("Work done outside", () => checkOutside()); } catch (e: any) { noteRateLimited("github", e); logger.warn("outside work check failed", { error: e.message }); }
       try { await noticeOutsidePrs(); } catch (e: any) { logger.warn("outside PR check failed", { error: e.message }); }
       try { await pollPrActivity(); } catch (e: any) { noteRateLimited("github", e); logger.warn("PR activity poll failed", { error: e.message }); }
       try { await pollReviewedPrs(); } catch (e: any) { noteRateLimited("github", e); logger.warn("reviewed PR poll failed", { error: e.message }); }

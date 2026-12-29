@@ -1,3 +1,5 @@
+import { notOutside } from "../engine/outside.js";
+import { getTask } from "../engine/tasks.js";
 import { db } from "../core/db.js";
 import { listConnections } from "../connectors/registry.js";
 import { mergeOrder } from "../kernel/items.js";
@@ -25,7 +27,7 @@ function rows(states: string[]): Row[] {
   // repository parts show through their lead; containers (epic/sprint/batch) show through their children; teammates' items are theirs
   return db().prepare(`SELECT id, source_ref, state, updated_at, level, owner, kind FROM tasks WHERE state IN (${states.map(() => "?").join(",")})
     AND kind != 'part' AND COALESCE(level,'ticket') NOT IN ('epic','sprint','batch') AND COALESCE(owner,'me')='me'
-    ORDER BY priority ASC, created_at ASC LIMIT 200`).all(...states) as unknown as Row[];
+    ORDER BY priority ASC, created_at ASC LIMIT 200`).all(...states).filter((r: any) => notOutside(getTask(r.id) ?? { data: {} })) as unknown as Row[];
 }
 
 const refs = (rs: Row[], max = Infinity) => {   // 2.6.2: every ticket named, no "+N more"

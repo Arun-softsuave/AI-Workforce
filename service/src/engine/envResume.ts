@@ -1,3 +1,4 @@
+import { notOutside } from "./outside.js";
 import { getProject } from "../core/config.js";
 import { logger } from "../core/log.js";
 import { listTasks, mergeData, type Task } from "./tasks.js";
@@ -14,7 +15,7 @@ import { verifyLessons } from "../brain/lessons.js";
  */
 export function environmentBlocked(): Task[] {
   // 21 Nov: the same tag every pause carries (data.blocked.waitsFor "env"; older rows: reason "environment")
-  return listTasks({ states: ["PAUSED"] }).filter((t) => waitsForOf(t) === "env");
+  return listTasks({ states: ["PAUSED"] }).filter((t) => waitsForOf(t) === "env" && notOutside(t));
 }
 
 /**
@@ -26,6 +27,7 @@ export function environmentBlocked(): Task[] {
 export function resumeRetryDueTasks(now = Date.now()): string[] {
   const refs: string[] = [];
   for (const t of listTasks({ states: ["PAUSED"] })) {
+    if (!notOutside(t)) continue;
     const b = t.data?.blocked;
     if (!b?.retryAfter || Number.isNaN(Date.parse(b.retryAfter)) || Date.parse(b.retryAfter) > now) continue;
     mergeData(t.id, { blocked: { ...b, retryAfter: null, retriedAt: new Date(now).toISOString() } });

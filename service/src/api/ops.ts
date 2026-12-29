@@ -1,3 +1,4 @@
+import { handledOutside, outsideLine } from "../engine/outside.js";
 import fs from "node:fs";
 import { db, getMeta } from "../core/db.js";
 import { loadProjects, loadSettings } from "../core/config.js";
@@ -73,6 +74,7 @@ export function workspaceLead(t: Pick<Task, "data">): Task | undefined {
 }
 
 export function taskNow(t: Task): { now: string; waitingFor?: string } {
+  if (handledOutside(t)) return { now: outsideLine(t) };
   let total = 0, name = "";
   try { const pb = getPlaybook(t.playbook ?? ""); total = pb.steps.length; name = pb.steps[t.step_index]?.name ?? ""; } catch { /* not triaged yet */ }
   // 2.6.6: plain words only – "(step 2 of 8)" was the plugin's internal counter (the whole lead session is ONE step)

@@ -1,3 +1,4 @@
+import { handledOutside, notOutside, outsideLine, outsideRefusal } from "../engine/outside.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -34,7 +35,7 @@ export const READ_TOOLS = new Set<string>(["find", "preview_scope", "status", "e
 export interface ToolArgs {
   ref?: string; refs?: string[]; text?: string; query?: string;
   /** decide */ decision?: "approve" | "reject" | "answer" | "approve_with_change"; delegated?: boolean;
-  /** control */ action?: "pause" | "resume" | "cancel" | "priority" | "takeover" | "handback" | "undo" | "revert"; until?: string; priority?: number | string; due?: string;
+  /** control */ action?: "pause" | "resume" | "cancel" | "priority" | "takeover" | "handback" | "undo" | "revert" | "done_outside"; until?: string; priority?: number | string; due?: string;
   /** set_directive */ scope?: "global" | "item" | "batch" | "epic" | "sprint"; rule?: string; value?: string;
   /** prefs */ key?: string; name?: string; github?: string;
   /** fix_pr */ mode?: "comments" | "ci" | "issues" | "rebase"; /** rebase: you told it to resolve the conflicts itself */ resolveAll?: boolean;
@@ -70,7 +71,7 @@ const asking = (question: string, more: Omit<ToolAsk, "question"> = {}): ToolRes
 export interface Pending { approvals: { task: Task; approval: Approval }[]; questions: Task[]; starts: Task[] }
 
 export function pendingItems(): Pending {
-  const mine = (t: Task) => t.kind !== "part";          // a repository part never waits for the user – its lead does
+  const mine = (t: Task) => t.kind !== "part" && notOutside(t);          // a repository part never waits for the user – its lead does
   const approvals = listTasks({ states: ["AWAITING_APPROVAL"] }).filter(mine)
     .map((task) => ({ task, approval: latestApproval(task.id)! }))
     .filter((x) => x.approval?.state === "pending");
@@ -155,6 +156,7 @@ async function startOne(key: string, args: ToolArgs, ctx: ToolCtx): Promise<Star
   // "start KAN-42@nue-backend": exactly that half of an older two-repository ticket, when it waits to start
   const exact = key.includes("@") ? getTask(key) : undefined;
   // several tickets side by side (21 Nov): each starts on its own – never paired into a batch with the one before it
+  if (exact && handledOutside(exact)) return { kind: "has_pr", ref: refOf(exact), detail: outsideRefusal(exact) };
   if (exact?.state === "AWAITING_START") { if (args.separately) startNow(exact); else startAwaiting(refOf(exact)); return { kind: "started", ref: refOf(exact), title: exact.title ?? "" }; }
   if (!k.startsWith("TASK-")) {
     const project = projectForKey(k);
@@ -172,6 +174,7 @@ async function startOne(key: string, args: ToolArgs, ctx: ToolCtx): Promise<Star
   const existing = itemForKey(k);
   if (existing && !args.again) {
     const ref = refOf(existing);
+    if (handledOutside(existing)) return { kind: "has_pr", ref: k, detail: outsideRefusal(existing) };
     if (existing.state === "AWAITING_START") { if (args.separately) startNow(existing); else startAwaiting(ref); return { kind: "started", ref, title: existing.title ?? "" }; }
     const pr = existing.data.pr?.url ?? existing.data.prs?.map((x: any) => x.url).join(" ");
     if (["PR_OPEN", "MERGED"].includes(existing.state) || (existing.state === "DONE" && pr)) {
@@ -694,6 +697,12 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
       const { takeOver } = await import("../engine/steps/adopt.js");
       return said(await takeOver(refOf(t), ctx.who));
     }
+    case "done_outside": {
+      if (!t) return said("Which ticket was done outside?", false);
+      const { markDoneOutside } = await import("../engine/outsideWork.js");
+      return markDoneOutside(t.id, ctx.who) ? said(`👍 ${refOf(t)} is marked as completed outside AI Workforce. Say "resume ${refOf(t)}" to undo it.`)
+        : said(`${refOf(t)} is being worked on here right now. Pause it first, then tell me again.`, false);
+    }
     case "handback": {
       // I4: your commits become the new base (uncommitted changes refuse it); the item resumes itself
       if (!t) return said("Which item should I continue?", false);
@@ -728,6 +737,11 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
 
 async function resumeOne(t: Task): Promise<ToolResult> {
   const ref = refOf(t);
+  if (handledOutside(t)) {
+    const was = outsideLine(t), r = resumeTask(t.id);
+    await tick();
+    return said(`▶️ ${ref} is back in AI Workforce (${was.replace(/\.$/, "")}). ${r?.state === "AWAITING_START" ? `Say "start ${ref}" to begin.` : r?.state === "NEEDS_INFO" ? "Its question waits for your answer again." : r?.state === "AWAITING_APPROVAL" ? "Its approval waits for you again." : "Continuing from where it stopped."}`);
+  }
   if (t.data.takenOver) mergeData(t.id, { takenOver: null, handedBack: { at: new Date().toISOString() } });
   const list = ["PAUSED", "FAILED", "STALE", "FAILED_PUBLISH", "NEEDS_INFO"].includes(t.state) ? [t] : tasksOfTicket(ref).filter((x) => ["PAUSED", "FAILED", "STALE", "FAILED_PUBLISH"].includes(x.state));
   if (!list.length) return said(`${ref} isn't paused – ${taskNow(t).now}.`);

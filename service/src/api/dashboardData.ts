@@ -1,3 +1,5 @@
+import { handledOutside, notOutside, outsideOf, OUTSIDE_LABEL } from "../engine/outside.js";
+import { outsideList } from "../engine/outsideWork.js";
 import { slotPlan } from "../kernel/slots.js";
 import { phaseCost } from "../engine/budget.js";
 import { db, getMeta } from "../core/db.js";
@@ -145,6 +147,7 @@ function steps(t: Task): string[] {
 const currentStep = (t: Task) => steps(t)[t.step_index];
 
 export function stateLabel(t: Pick<Task, "state" | "data"> & { playbook?: string | null }): string {
+  if (handledOutside(t)) return OUTSIDE_LABEL[outsideOf(t)?.status ?? "done"];
   const held = reviewHeld(t);
   if (held) return held;
   if (workspaceOnly({ state: t.state, playbook: t.playbook ?? null })) return "Workspace ready – the lead session is working";
@@ -176,7 +179,7 @@ const hasOpenPr = (t: Pick<Task, "data">) => prUrls(t).length > 0 && !t.data.mer
 /** Board stage of a task: where the work is, independent of who it waits for. */
 export function stageOf(t: Task): StageKey {
   if (t.state === "DONE") return hasOpenPr(t) ? "pr" : "done";
-  if (t.state === "CANCELLED") return "done";
+  if (t.state === "CANCELLED" || t.state === "CLOSED" || t.state === "MERGED") return "done";   // 3.10.2: a closed or merged PR waits for nothing
   if (["DETECTED", "TRIAGED", "AWAITING_START"].includes(t.state)) return "waiting";
   if (t.state === "PUBLISHING" || t.state === "FAILED_PUBLISH") return "pr";
   if (workspaceOnly(t)) { const lead = workspaceLead(t); return lead && lead.id !== t.id ? stageOf(lead) : "plan"; }   // 2.6.3: follows the lead session
@@ -230,6 +233,7 @@ const APPROVAL_TITLE: Record<string, string> = {
 export function needsYou(): NeedItem[] {
   const out: NeedItem[] = [];
   for (const t of listTasks({ states: ["NEEDS_INFO", "AWAITING_START", "AWAITING_APPROVAL", "STALE", "PAUSED", "FAILED", "FAILED_PUBLISH"], limit: 100 })) {
+    if (handledOutside(t)) continue;
     if (t.kind === "part" && t.state !== "NEEDS_INFO") continue;           // the lead carries approvals for its parts
     const ref = refOf(t);
     const base = { taskId: t.id, ref, at: t.updated_at };
@@ -245,6 +249,10 @@ export function needsYou(): NeedItem[] {
         questions: qs,
         answerAll: answerAllAction(t.id),
       });
+    } else if (t.state === "AWAITING_START" && ["left", "unclear"].includes(outsideOf(t)?.status ?? "") && !outsideOf(t)!.released) {
+      const o = outsideOf(t)!;
+      out.push({ ...base, id: `s:${t.id}`, kind: "start", title: o.status === "unclear" ? `Was "${short(t.title ?? ref, 80)}" done somewhere else?` : `Start the rest of "${short(t.title ?? ref, 80)}"?`,
+        detail: `${o.why}${o.left?.length ? ` Left: ${o.left.join("; ")}` : ""}`, options: actionsFor(t), recommended: 0 });
     } else if (t.state === "AWAITING_START") {
       out.push({
         ...base, id: `s:${t.id}`, kind: "start", title: `Start "${short(t.title ?? ref, 80)}"?${t.size ? ` (size ${t.size})` : ""}`,
@@ -410,9 +418,9 @@ function scopeOfCard(t: Task): Pick<BoardCard, "scope" | "wave" | "merge" | "sta
 /** The board: every lane with its cards. Finished work stays visible for `doneDays` days. Containers show in scopes(); a filter keeps one sprint / epic / batch / repo. */
 export function board(doneDays = 14, f: ScopeFilter = {}): { stages: { key: StageKey; label: string; items: BoardCard[] }[] } {
   const since = new Date(Date.now() - doneDays * 86_400_000).toISOString();
-  const rows = (db().prepare(`SELECT id FROM tasks WHERE kind != 'part' AND COALESCE(level,'ticket') NOT IN ('sprint','epic','batch') AND state != 'CANCELLED' AND (state NOT IN ('DONE') OR updated_at >= ?)
+  const rows = (db().prepare(`SELECT id FROM tasks WHERE kind != 'part' AND COALESCE(level,'ticket') NOT IN ('sprint','epic','batch') AND state != 'CANCELLED' AND (state NOT IN ('DONE','CLOSED') OR updated_at >= ?)
     ORDER BY priority ASC, created_at ASC LIMIT 300`).all(since) as { id: string }[]);
-  const cards = rows.map((r) => getTask(r.id)).filter((t): t is Task => !!t && inFilter(t, f)).map(boardCard);
+  const cards = rows.map((r) => getTask(r.id)).filter((t): t is Task => !!t && notOutside(t) && inFilter(t, f)).map(boardCard);
   return { stages: STAGES.map(([key, label]) => ({ key, label, items: cards.filter((c) => c.stage === key) })) };
 }
 
@@ -584,7 +592,7 @@ function inFilter(t: Task, f: ScopeFilter): boolean {
  */
 export function scopes(f: ScopeFilter = {}, doneDays = 14) {
   const since = new Date(Date.now() - doneDays * 86_400_000).toISOString();
-  const rows = db().prepare(`SELECT id FROM tasks WHERE level IN ('sprint','epic','batch') AND state != 'CANCELLED' AND (state NOT IN ('DONE') OR updated_at >= ?)
+  const rows = db().prepare(`SELECT id FROM tasks WHERE level IN ('sprint','epic','batch') AND state != 'CANCELLED' AND (state NOT IN ('DONE','CLOSED') OR updated_at >= ?)
     ORDER BY priority ASC, created_at DESC LIMIT 50`).all(since) as { id: string }[];
   const out = [];
   for (const r of rows) {
@@ -810,6 +818,8 @@ export function overview() {
   const b = board();
   const conns = connections();
   const counts = Object.fromEntries((db().prepare("SELECT state, COUNT(*) AS n FROM tasks WHERE kind != 'part' GROUP BY state").all() as any[]).map((r) => [r.state, r.n]));
+  // tickets handled outside are in their own list, not "in progress"
+  for (const r of db().prepare("SELECT id, state FROM tasks WHERE kind != 'part' AND json_extract(data,'$.outside.status') IS NOT NULL").all() as any[]) if (handledOutside(getTask(r.id))) counts[r.state]--;
   const n = (...st: string[]) => st.reduce((x, s) => x + (counts[s] ?? 0), 0);
   const s = loadSettings();
   const needConn = conns.filter((c) => c.tone !== "ok" && c.tone !== "wait");
@@ -828,7 +838,7 @@ export function overview() {
       connections: { ok: conns.filter((c) => c.tone === "ok").length, total: conns.length, toCheck: needConn.length },
       cost: costTile(),
     },
-    needs, working, board: b, feed: feed(), timers: timers(), connections: conns, scopes: scopes(), filters: scopeFilters(),
+    needs, working, outside: outsideList(), board: b, feed: feed(), timers: timers(), connections: conns, scopes: scopes(), filters: scopeFilters(),
   };
 }
 

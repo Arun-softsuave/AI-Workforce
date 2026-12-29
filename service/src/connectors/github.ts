@@ -35,6 +35,8 @@ export interface GitHubClient {
   createReview?(repo: string, num: number, r: { commitId: string; body: string; comments: ReviewComment[] }): Promise<{ id: number; url: string }>;
   /** PRs in these repositories that mention a text (a ticket key) in the title or description. */
   searchPrs?(repos: string[], text: string): Promise<PrRefInfo[]>;
+  /** Every PR of a repository (newest change first), or only those changed since `since`. */
+  prIndex?(repo: string, since?: string): Promise<{ repo: string; number: number; title: string; url: string; state: "open" | "merged" | "closed"; head: string; base: string; author: string; updated: string }[]>;
   /** Open PRs of one repository (for "Eric's PR"). */
   openPrs?(repo: string): Promise<PrRefInfo[]>;
   /** The review comment threads of a PR, with whether each is resolved. */
@@ -208,6 +210,18 @@ export function createGitHubClient(token?: string): GitHubClient | undefined {
         repo: String(i.repository_url ?? "").split("/repos/")[1] ?? "", number: i.number, title: i.title, url: i.html_url,
         author: i.user?.login ?? "", state: i.pull_request?.merged_at ? "merged" : i.state, updated: i.updated_at,
       }));
+    },
+    async prIndex(repo, since) {
+      const out: any[] = [], size = since ? 50 : 100;
+      for (let page = 1; page <= 30; page++) {
+        const path = `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=${size}${page > 1 ? `&page=${page}` : ""}`;
+        const list: any[] = since && page === 1 ? (await conditionalGet<any[]>(`${API}${path}`, headers)).data : await gh<any[]>(path);
+        const fresh = since ? list.filter((p) => p.updated_at >= since) : list;
+        out.push(...fresh);
+        if (list.length < size || fresh.length < list.length) break;
+      }
+      return out.map((p) => ({ repo, number: p.number, title: p.title ?? "", url: p.html_url, state: p.merged_at ? "merged" as const : p.state === "open" ? "open" as const : "closed" as const,
+        head: p.head?.ref ?? "", base: p.base?.ref ?? "", author: p.user?.login ?? "", updated: p.updated_at }));
     },
     async openPrs(repo) {
       const list = await gh<any[]>(`/repos/${repo}/pulls?state=open&per_page=100`);

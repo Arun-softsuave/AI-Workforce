@@ -1,3 +1,4 @@
+import { handledOutside } from "./outside.js";
 import { db, audit } from "../core/db.js";
 import { safeJson } from "../core/util.js";
 import { loadProjects } from "../core/config.js";
@@ -40,6 +41,7 @@ export function overlappingItem(task: { id: string; project_id: string; data: Re
   const parent = (db().prepare("SELECT parent_id FROM tasks WHERE id=?").get(task.id) as any)?.parent_id;
   for (const r of rows) {
     const d = safeJson<Record<string, any>>(r.data, {});
+    if (handledOutside({ data: d })) continue;                          // finished or reviewed elsewhere: nothing here changes those files
     if (family.has(r.id) || (d.leadId && family.has(d.leadId))) continue;
     if (parent && r.parent_id === parent) continue;                     // a scope's own children: the scope plan orders them
     if (d.pr && (d.pr.merged || d.pr.state === "closed")) continue;
@@ -112,6 +114,7 @@ export function relatedAcross(task: { id: string; project_id: string; source_ref
   const out: RelatedHit[] = [];
   for (const r of rows) {
     const d = safeJson<Record<string, any>>(r.data, {});
+    if (handledOutside({ data: d })) continue;                          // finished or reviewed elsewhere: nothing here changes those files
     if (family.has(r.id) || (d.leadId && family.has(d.leadId))) continue;
     const key = keyOfRow(r, d);
     if (!key || key === myKey) continue;                                 // the same ticket's own parts

@@ -1,3 +1,4 @@
+import { handledOutside, notOutside, outsideRefusal, releaseOutside } from "./outside.js";
 import fs from "node:fs";
 import path from "node:path";
 import { paths } from "../core/paths.js";
@@ -91,6 +92,12 @@ export async function triageTask(t: Task): Promise<Task> {
   if (!project) return transition(t.id, "CANCELLED", "project no longer configured");
   if (t.kind === "request") return startRequest(t);
   if (waitsForStart(t)) return holdForStart(t);
+  // 3.10.2: built by someone meanwhile? Then it is not planned again – it goes back to waiting, marked, and you are told
+  if (!t.data.bench) {
+    const { builtBeforeStart } = await import("./outsideWork.js");
+    if (await builtBeforeStart(t)) { mergeData(t.id, { untriagedStart: true, userStarted: null, heldForOrder: null }); return transition(t.id, "AWAITING_START", "already handled outside"); }
+    t = getTask(t.id)!;
+  }
   // M2: ticket text that tries to give the plugin orders is only ever data – and you are told once
   try {
     const { detectInjection } = await import("../policy/untrusted.js");
@@ -487,7 +494,7 @@ export const DELEGATED_ANSWER = "The user left this decision to you: investigate
 export async function answerTask(ref: string | undefined, answer: string, by: string, channel = "claude-code", opts: { delegated?: boolean; perQuestion?: string[] } = {}): Promise<{ ok: boolean; message: string }> {
   const refused = decisionRefused(channel);
   if (refused) return { ok: false, message: refused };
-  const waiting = listTasks({ states: ["NEEDS_INFO"] });
+  const waiting = listTasks({ states: ["NEEDS_INFO"] }).filter(notOutside);
   // engine v2: a job beside an item (a comment fix on a ticket's open PR…) asks without moving the item to NEEDS_INFO
   const jobAsking = waitingJobQuestions();
   let t = ref ? getTask(ref) : waiting.length === 1 && !jobAsking.length ? waiting[0] : undefined;
@@ -496,6 +503,7 @@ export async function answerTask(ref: string | undefined, answer: string, by: st
     const all = [...waiting.map((x) => x.source_ref ?? x.id), ...jobAsking.map((id) => getTask(id)?.source_ref ?? id)];
     return { ok: false, message: ref ? `No task ${ref}.` : all.length ? `Several tasks need information: ${all.join(", ")}. Say which one: answer <task> "…"` : "No task is waiting for information." };
   }
+  if (handledOutside(t)) return { ok: false, message: outsideRefusal(t) };
   if (!answer.trim() && !opts.delegated) return { ok: false, message: "Please include your answer." };
   if (t.state !== "NEEDS_INFO") {
     const { answerJob } = await import("./prFix.js");
@@ -588,6 +596,8 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
     const other = await notAChange(ref, reason, approver, channel);
     if (other) return other;
   }
+  { const p = findPending(ref), pt = p && getTask(p.task_id);
+    if (p?.state === "pending" && pt && handledOutside(pt)) return { ok: false, message: outsideRefusal(pt) }; }
   const d = decide(ref, decision, approver, channel, reason);
   if (!d.ok) return { ok: false, message: d.message };
   await applyDecision(d.approval);
@@ -745,8 +755,8 @@ export async function applyDecision(a: Approval): Promise<void> {
 }
 
 export function startAwaiting(ref: string | "all" | string[]): number {
-  const list = ref === "all" ? listTasks({ states: ["AWAITING_START"] })
-    : (Array.isArray(ref) ? ref : [ref]).map((r) => getTask(r)).filter((t): t is Task => !!t && t.state === "AWAITING_START");
+  const list = ref === "all" ? listTasks({ states: ["AWAITING_START"] }).filter(notOutside)
+    : (Array.isArray(ref) ? ref : [ref]).map((r) => getTask(r)).filter((t): t is Task => !!t && t.state === "AWAITING_START" && notOutside(t));
   // 19 Nov: several tickets started together are built in an ORDER the plugin works out first (dependencies, shared
   // files, backend before frontend) – one batch plan, then the tickets in that order. One ticket starts at once as before;
   // a second one started while an earlier one has not begun coding yet joins it in one planned batch.
@@ -786,7 +796,7 @@ export function startReply(n: number): string {
 /** Start one waiting ticket now (the old path, and the fallback when no order can be planned). */
 export function startNow(t: Task, note = "started by user"): void {
   const cur = getTask(t.id);
-  if (!cur || cur.state !== "AWAITING_START") return;
+  if (!cur || cur.state !== "AWAITING_START" || handledOutside(cur)) return;
   mergeData(t.id, { userStarted: true, heldForOrder: null });
   // never triaged (it waited before triage): triage it now – it then goes straight on, without asking again
   if (!cur.playbook) { mergeData(t.id, { untriagedStart: null }); transition(t.id, "DETECTED", `${note} – triage`); }
@@ -868,8 +878,14 @@ export async function cancelTask(ref: string, reason = "cancelled by user"): Pro
 
 /** Resume PAUSED / FAILED / STALE / FAILED_PUBLISH / NEEDS_INFO tasks. Budget pauses get one more budget unit. */
 export function resumeTask(ref: string): Task | undefined {
-  const t = getTask(ref);
+  let t = getTask(ref);
   if (!t) return undefined;
+  // 3.10.2: handled outside, and you want it here anyway: it is back where it was (a question or a start waits for you again)
+  if (handledOutside(t)) {
+    const lead = t.data.outside ? t : getTask(t.data.leadId);
+    t = (lead && releaseOutside(lead.id, "you") && getTask(t.id)) ?? t;
+    if (["NEEDS_INFO", "AWAITING_START", "AWAITING_APPROVAL"].includes(t.state)) return t;
+  }
   if (t.state === "STALE" || t.state === "FAILED_PUBLISH") return refreshTask(ref);
   // D6: paused because the code changed after your approval – re-check and ask again (resuming at publish would only
   // fail the same check and pause again)

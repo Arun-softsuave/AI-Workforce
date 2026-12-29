@@ -1,3 +1,4 @@
+import { handledOutside } from "./outside.js";
 import { audit, db } from "../core/db.js";
 import { logger } from "../core/log.js";
 import { listTasks, partsOf, getTask, mergeData, type Task } from "./tasks.js";
@@ -106,6 +107,7 @@ export function clearedBecause(t: Task, kind: WaitsFor = waitsForOf(t), now = Da
 export function resumeWhenCleared(trigger: "tick" | "parts" = "tick", now = Date.now()): Task[] {
   const out: Task[] = [];
   for (const t of listTasks({ states: ["PAUSED"] })) {
+    if (handledOutside(t)) continue;
     const kind = waitsForOf(t);
     if (trigger === "parts" && kind !== "part_ready") continue;
     let why: string | undefined;

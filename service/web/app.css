@@ -98,8 +98,10 @@ main{min-width:0;padding-block:20px 48px;padding-left:max(16px,env(safe-area-ins
 .needs{background:var(--you-bg);border:1px solid var(--you-line);border-radius:12px;padding:6px}
 /* the buttons sit UNDER the text: an answer can be a whole sentence, and beside the text it squeezed the text to one letter per line */
 .need{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 14px;align-items:start;background:var(--surface);border-radius:9px;padding:12px 14px}
+.needs.calm{background:transparent;border-color:var(--line)}
 .need+.need{margin-top:6px}
 .need .ic{width:34px;height:34px;border-radius:9px;background:var(--you-bg);color:var(--you);display:grid;place-items:center}
+.needs.calm .ic{background:var(--line);color:var(--muted)}
 .need .ic svg{width:18px;height:18px}
 .need .t{font-weight:600;overflow-wrap:anywhere}
 .need .d{color:var(--muted);font-size:13px;overflow-wrap:anywhere}

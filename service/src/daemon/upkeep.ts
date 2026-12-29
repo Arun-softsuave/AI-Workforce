@@ -1,3 +1,4 @@
+import { notOutside } from "../engine/outside.js";
 import { getMeta, setMeta, audit } from "../core/db.js";
 import { loadProjects, getProject } from "../core/config.js";
 import { listTasks } from "../engine/tasks.js";
@@ -62,7 +63,7 @@ export async function catchUp(offSince: number, recovered: number, now = Date.no
   if (!offSince || now - offSince < 20 * 60_000) return false;
   const mins = Math.round((now - offSince) / 60_000);
   const off = mins >= 120 ? `${Math.round(mins / 60)} hours` : `${mins} minutes`;
-  const waiting = listTasks({ states: ["AWAITING_APPROVAL", "NEEDS_INFO", "AWAITING_START"] }).filter((t) => t.kind !== "part");
+  const waiting = listTasks({ states: ["AWAITING_APPROVAL", "NEEDS_INFO", "AWAITING_START"] }).filter((t) => t.kind !== "part" && notOutside(t));
   const running = listTasks({ states: ["QUEUED", "RUNNING", "PR_OPEN"] }).filter((t) => t.kind !== "part").length;
   const lines = [
     recovered ? `- ${recovered} piece${recovered === 1 ? "" : "s"} of work picked up again where ${recovered === 1 ? "it" : "they"} stopped` : "",

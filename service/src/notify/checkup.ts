@@ -1,3 +1,4 @@
+import { notOutside } from "../engine/outside.js";
 import { db, getMeta, setMeta } from "../core/db.js";
 import { loadSettings } from "../core/config.js";
 import { localHourMinute } from "../core/util.js";
@@ -27,7 +28,7 @@ const ago = (iso: string, now: Date) => {
 };
 
 export function buildCheckup(now = new Date()): { title: string; body: string } {
-  const notPart = (t: Task) => t.kind !== "part";       // a repository part is shown through its lead
+  const notPart = (t: Task) => t.kind !== "part" && notOutside(t);       // a repository part is shown through its lead
   const waiting = listTasks({ states: ["AWAITING_APPROVAL", "NEEDS_INFO"] }).filter(notPart);
   const toStart = listTasks({ states: ["AWAITING_START"] }).filter(notPart);
   const running = listTasks({ states: ["QUEUED", "RUNNING", "PUBLISHING", "DETECTED", "TRIAGED", "WAITING_PARTS"] }).filter(notPart);

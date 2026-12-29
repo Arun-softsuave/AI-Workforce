@@ -6,16 +6,28 @@
 import { listTasks, mergeData, type Task } from "./tasks.js";
 import { loadSettings, v38On, v38Num } from "../core/config.js";
 import { inTimeWindow } from "../core/util.js";
+import { db } from "../core/db.js";
+import { handledOutside } from "./outside.js";
 
 export interface Waiting { taskId: string; ref: string; title: string; kind: "question" | "approval" | "blocked"; since: string; hours: number; what: string }
 
 const WAIT_STATES = ["NEEDS_INFO", "AWAITING_APPROVAL", "BLOCKED"] as const;
 
+/**
+ * When this wait began: the moment the ticket entered its state. 3.10.2: not updated_at – every saved detail moves that,
+ * also the note "reminded", so one question was sent again every few hours for days.
+ */
+export function waitingSince(t: Task): string {
+  const r = db().prepare("SELECT ts FROM audit_log WHERE action='task.transition' AND target=? AND json_extract(details,'$.to')=? AND COALESCE(json_extract(details,'$.from'),'')<>? ORDER BY id DESC LIMIT 1")
+    .get(t.id, t.state, t.state) as { ts: string } | undefined;
+  return r?.ts ?? t.created_at;
+}
+
 export function waitingOnYou(now = Date.now()): Waiting[] {
   const out: Waiting[] = [];
   for (const t of listTasks({ states: [...WAIT_STATES] as any, limit: 500 })) {
-    if (t.kind === "part") continue;
-    const since = t.updated_at;
+    if (t.kind === "part" || handledOutside(t)) continue;
+    const since = waitingSince(t);
     const hours = Math.max(0, (now - Date.parse(since)) / 3_600_000);
     const kind = t.state === "NEEDS_INFO" ? "question" : t.state === "AWAITING_APPROVAL" ? "approval" : "blocked";
     const qs = Array.isArray(t.data.questions) ? t.data.questions : [];
@@ -42,8 +54,8 @@ export async function remindWaiting(now = new Date(), send?: (w: Waiting) => Pro
   for (const w of waitingOnYou(now.getTime())) {
     if (w.hours < after) continue;
     const t = (await import("./tasks.js")).getTask(w.taskId) as Task | undefined;
-    if (!t || t.data.waitReminded === w.since) continue;
-    mergeData(t.id, { waitReminded: w.since });
+    if (!t || String(t.data.waitReminded ?? "") >= w.since) continue;
+    mergeData(t.id, { waitReminded: now.toISOString() });
     if (send) await send(w);
     else {
       const { notify } = await import("../notify/router.js");

@@ -189,6 +189,7 @@ function registerTimers(s: ReturnType<typeof loadSettings>): void {
     registerTimer("PR watcher", s.limits.pollMinutes * 60_000, "CI results, review comments and merges on your pull requests");
     if (s.engine?.version === "v2") registerTimer("GitHub events", s.limits.pollMinutes * 60_000, "Pull request events (CI, comments, reviews, conflicts, merges, mentions)");
     registerTimer("CI watch", s.limits.pollMinutes * 60_000, "Pull requests waiting for their checks after a fix");
+    registerTimer("Work done outside", 10 * 60_000, "Tickets that were built or merged outside AI Workforce");
     registerTimer("Ticket index", "every 15 min", "Open tickets by name, for Teams messages");
     registerTimer("Teams inbox", 10_000, "Your messages to the bot");
     registerTimer("Scheduler", 15_000, "Starts queued work");

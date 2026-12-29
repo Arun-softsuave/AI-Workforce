@@ -387,8 +387,10 @@ export function v39List(key: string, s?: { workflow?: { v39?: Record<string, unk
  */
 export type V310Key = "control" | "scout" | "builder" | "driver" | "askGate" | "questionFormat" | "toolMenu" | "contextView"
   // 3.10.1: the ticket's design is searched by number, name and picture; asked or waited for, never skipped silently
-  | "designFinder";
-export const V310_KEYS: V310Key[] = ["control", "scout", "builder", "driver", "askGate", "questionFormat", "toolMenu", "contextView", "designFinder"];
+  | "designFinder"
+  // 3.10.2: tickets built outside the plugin are noticed (Jira + GitHub), shown as such, and never asked about or built again
+  | "outsideWork";
+export const V310_KEYS: V310Key[] = ["control", "scout", "builder", "driver", "askGate", "questionFormat", "toolMenu", "contextView", "designFinder", "outsideWork"];
 export function v310On(key: V310Key, s?: { workflow?: { v310?: Record<string, unknown> } }): boolean {
   if ((process.env.AIW_V310_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
   let w = s?.workflow;

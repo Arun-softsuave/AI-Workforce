@@ -321,6 +321,22 @@
     store('aiw-filter', JSON.stringify(S.filter)); render();
   });
 
+  // 3.10.2: tickets people finished (or are finishing) outside the plugin – never in "Needs you" or on the board
+  function outsideHtml() {
+    var list = S.data.outside || [];
+    if (!list.length) return '';
+    return '<section id="outsideSec"><div class="sec-h"><h2>Handled outside AIW</h2><p>Found in Jira and GitHub. Nothing is asked or built for these.</p></div><div class="needs calm">' + list.map(function (o) {
+      var prs = (o.prs || []).map(function (p) {
+        var name = String(p.repo).split('/').pop() + ' #' + p.number, u = safeUrl(p.url);
+        return (u ? '<a href="' + esc(u) + '" target="_blank" rel="noopener">' + esc(name) + '</a>' : esc(name)) + ' <span class="muted">' + esc(p.state) + '</span>';
+      }).join(' · ');
+      return '<div class="need outside"><div class="ic">' + svg(o.status === 'done' ? 'check' : 'pr', 18) + '</div>' +
+        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(o.id) + '">' + esc(o.ref) + '</button> · ' + esc(o.title) + ' <span class="chip ' + (o.status === 'done' ? 'ok' : 'wait') + '">' + esc(o.label) + '</span></div>' +
+        '<div class="d">' + esc(o.why) + (o.jira ? ' Jira: ' + esc(o.jira) + '.' : '') + '</div>' + (prs ? '<div class="d">' + prs + '</div>' : '') + '</div>' +
+        '<div class="acts"><button class="opt" type="button" data-outside="' + esc(o.id) + '">Continue in AIW</button></div></div>';
+    }).join('') + '</div></section>';
+  }
+
   function feedHtml() {
     var f = S.data.feed || [];
     return '<section class="panel" id="feedPanel"><div class="panel-h"><h2>Activity</h2><span class="sp"></span><span class="live' + (S.live ? '' : ' off') + '"><span class="dot ok pulse"></span><span>' + (S.live ? 'Live' : 'Reconnecting') + '</span></span></div>' +
@@ -396,7 +412,7 @@
         '<div class="grid"><div class="col">' +
         '<section id="needsSec"><div class="sec-h"><h2>Needs you</h2><p>Decide here or reply in Teams. Both work.</p></div>' + needsHtml() + '</section>' +
         '<section id="agentsSec"><div class="sec-h"><h2>Working now</h2><p>Click a card to see the ticket.</p><span class="sp"></span><button class="link" type="button" data-go="agents">All agents</button></div>' + workingHtml() + '</section>' +
-        '<section id="boardSec"><div class="sec-h"><h2>Ticket progress</h2><p>Each ticket moves left to right.</p></div>' + boardHtml() + '</section>' +
+        '<section id="boardSec"><div class="sec-h"><h2>Ticket progress</h2><p>Each ticket moves left to right.</p></div>' + boardHtml() + '</section>' + outsideHtml() +
         '</div><div class="col">' + feedHtml() + jobsHtml(false) + '</div></div></div>';
     } else if (S.view === 'tickets') {
       V.innerHTML = '<div class="col"><div class="banner">' + svg('board') + '<span><b>Tip:</b> click any ticket to see every step, who did it, and what it cost.</span></div>' + filtersHtml() + boardHtml(true) + ticketsTable() + '</div>';
@@ -557,6 +573,8 @@
   }
 
   document.addEventListener('click', function (e) {
+    var ob = e.target.closest('[data-outside]');
+    if (ob) { runAction({ method: 'POST', path: '/api/act', body: { id: ob.getAttribute('data-outside'), action: 'take_back' } }, null, ob).catch(function () { /* shown */ }); return; }
     var el = e.target.closest('[data-need]');
     if (el) {
       var n = findNeed(el.getAttribute('data-need')); if (!n) return;

@@ -15,6 +15,7 @@
  * Off unless settings.operator.enabled (or AIW_OPERATOR=1); the old chain (Ask desk → ticket session → Conductor) runs
  * when it is off or fails.
  */
+import { notOutside } from "../engine/outside.js";
 import { z } from "zod";
 import { audit, getMeta, setMeta } from "../core/db.js";
 import { loadSettings, type Settings } from "../core/config.js";
@@ -84,7 +85,7 @@ The owner's request done (or exactly one short question when it is truly unclear
 /** One line per paused / waiting item, with the reason – what "ok" or "go on" most likely means. */
 export function operatorContext(ctx: TurnContext): string {
   const items = listTasks({ states: ["PAUSED", "AWAITING_APPROVAL", "NEEDS_INFO", "AWAITING_START", "RUNNING", "QUEUED", "PR_OPEN", "WAITING_PARTS", "BLOCKED"], limit: 300 })
-    .filter((t) => t.kind !== "part" || t.state === "PAUSED");
+    .filter((t) => (t.kind !== "part" || t.state === "PAUSED") && notOutside(t));
   const why = (t: Task) => truncate(String(t.data?.blocked?.why ?? t.data?.blocked?.reason ?? t.error ?? ""), 220).replace(/\s+/g, " ");
   const waiting = items.filter((t) => ["PAUSED", "AWAITING_APPROVAL", "NEEDS_INFO", "AWAITING_START"].includes(t.state));
   const working = items.filter((t) => !waiting.includes(t));

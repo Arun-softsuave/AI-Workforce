@@ -352,7 +352,8 @@ test("F4: what waits on you is listed with its age; one reminder per wait", asyn
   for (const s of ["TRIAGED", "QUEUED", "RUNNING"] as const) transition(t.id, s, "test");
   transition(t.id, "NEEDS_INFO", "q");
   mergeData(t.id, { questions: [{ question: "Hide archived?", options: [] }] });
-  db().prepare("UPDATE tasks SET updated_at=? WHERE id=?").run(new Date(Date.now() - 6 * 3_600_000).toISOString(), t.id);
+  // 3.10.2: the wait starts when the ticket entered its state – not when something was last saved on it
+  db().prepare("UPDATE audit_log SET ts=? WHERE target=? AND action='task.transition'").run(new Date(Date.now() - 6 * 3_600_000).toISOString(), t.id);
   const w = waitingOnYou().find((x) => x.taskId === t.id)!;
   assert.ok(w.hours >= 5.9);
   assert.equal(w.kind, "question");

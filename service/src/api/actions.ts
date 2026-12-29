@@ -5,6 +5,7 @@
  * the item remembers it (data.lastAction): a late "1" in Teams for something already decided on the dashboard is
  * answered with one line instead of acting twice.
  */
+import { handledOutside, outsideOf, releaseOutside } from "../engine/outside.js";
 import { getTask, mergeData, type Task } from "../engine/tasks.js";
 import { latestApproval } from "../approvals/approvals.js";
 import { normaliseQuestions, approvalChoices } from "../core/questions.js";
@@ -17,7 +18,7 @@ import type { Action } from "./dashboardData.js";
 
 export type ActionKey =
   | "start" | "answer" | "answers" | "option" | "you_decide" | "approve" | "change" | "resume" | "refresh" | "takeover" | "handback"
-  | "cancel" | "pause" | "fix_ci" | "resolve_comments" | "rebase" | "resolve_conflicts" | "review";
+  | "take_back" | "done_outside" | "cancel" | "pause" | "fix_ci" | "resolve_comments" | "rebase" | "resolve_conflicts" | "review";
 
 const WAITING = new Set(["NEEDS_INFO", "AWAITING_APPROVAL", "AWAITING_START"]);
 const STOPPED = new Set(["PAUSED", "FAILED", "STALE", "FAILED_PUBLISH", "BLOCKED"]);
@@ -56,8 +57,10 @@ export function prParts(t: Task): Task[] {
 export function actionsFor(t: Task): (Action & { confirm?: string })[] {
   const out: (Action & { confirm?: string })[] = [];
   const ref = refOf(t);
+  if (handledOutside(t)) return t.kind === "part" ? [] : [act(t, "take_back", "Continue in AIW")];
   if (t.state === "AWAITING_START") {
-    out.push(act(t, "start", "Start", { primary: true }));
+    if (outsideOf(t)?.status === "unclear" && !outsideOf(t)?.released) out.push(act(t, "done_outside", "Yes, done outside", { primary: true }));
+    out.push(act(t, "start", "Start", { primary: !out.length }));
     out.push(act(t, "cancel", "Cancel", { confirm: `Cancel ${ref}? Nothing was published for it.` }));
   } else if (t.state === "NEEDS_INFO") {
     const qs = normaliseQuestions(t.data.questions, 10);
@@ -108,6 +111,7 @@ export interface ActionResult { ok: boolean; message: string }
 const WHAT: Record<ActionKey, string> = {
   start: "started", answer: "answered", answers: "answered", option: "answered", you_decide: "left it to the plugin", approve: "approved", change: "asked for a change",
   resume: "resumed", refresh: "refreshed", takeover: "took it over", handback: "handed it back", cancel: "cancelled", pause: "paused",
+  take_back: "took it back into AI Workforce", done_outside: "marked it as done outside",
   fix_ci: "asked to fix the failing CI", resolve_comments: "asked to resolve the review comments", rebase: "asked to bring the base branch in",
   resolve_conflicts: "asked to resolve the conflicts", review: "asked for a review",
 };
@@ -165,6 +169,12 @@ export async function runDashboardAction(o: { id: string; action: ActionKey; tex
       res = { ok: r.ok, message: r.message };
       break;
     }
+    case "take_back": {
+      if (!handledOutside(t)) return { ok: false, message: `${ref} is already back in AI Workforce.` };
+      releaseOutside(t.id, o.who);
+      res = { ok: true, message: `${ref} is back where it was in AI Workforce.` }; break;
+    }
+    case "done_outside": res = await tool({ tool: "control", args: { action: "done_outside", ref } } as any); break;
     case "resume": case "refresh": res = await tool({ tool: "control", args: { action: "resume", ref } } as any); break;
     case "takeover": res = await tool({ tool: "control", args: { action: "takeover", ref } } as any); break;
     case "handback": res = await tool({ tool: "control", args: { action: "handback", ref } } as any); break;

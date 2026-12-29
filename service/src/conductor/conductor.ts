@@ -1,3 +1,4 @@
+import { handledOutside } from "../engine/outside.js";
 import { getMeta, setMeta, audit } from "../core/db.js";
 import { loadSettings, loadProjects } from "../core/config.js";
 import { logger } from "../core/log.js";
@@ -31,7 +32,7 @@ const ARGS_SCHEMA = {
   properties: {
     ref: { type: "string" }, refs: { type: "array", items: { type: "string" } }, text: { type: "string" }, query: { type: "string" },
     decision: { type: "string", enum: ["approve", "reject", "answer", "approve_with_change"] }, delegated: { type: "boolean" },
-    action: { type: "string", enum: ["pause", "resume", "cancel", "priority", "takeover", "handback", "undo", "revert"] },
+    action: { type: "string", enum: ["pause", "resume", "cancel", "priority", "takeover", "handback", "undo", "revert", "done_outside"] },
     until: { type: "string" }, priority: { type: "number" }, due: { type: "string" },
     scope: { type: "string", enum: ["global", "item", "batch", "epic", "sprint"] }, rule: { type: "string" }, value: { type: "string" },
     key: { type: "string" }, name: { type: "string" }, github: { type: "string" },
@@ -62,7 +63,7 @@ const TOOL_DOC = [
   "- decide [decision, ref, text, delegated]: approve | reject (text = what to change) | answer (text = their answer in full; delegated=true for \"you decide\", \"your call\", \"check the code and choose\") | approve_with_change (\"yes but skip the email part\": text = the change). ref \"all\" with approve = approve everything waiting.",
   "- set_directive [rule, value, scope, ref]: a standing instruction. rules: plan_approval / pr_approval / start_approval / create_issues / create_tickets (value skip | ask), auto_fix_ci / auto_resolve / post_review / no_questions / auto_mode (value true | false), only / dont_touch (value = the area, e.g. \"backend\", \"tests\"), budget_tokens (number). scope item (with ref) for \"this ticket\", global for \"from now on\" / \"always\".",
   "- prefs [key, value | name, github]: settings: limits.maxParallel (1-16, 'use 4 slots'), jira.moveOnMerge (a Jira status name or off – 'move tickets to Done when merged'), pr.draft, pr.autoFixCi, pr.autoReview, pr.autoPostReview, pr.autoQaIssues, workflow.planApproval (always|autonomy|skip), workflow.prApproval (ask|skip), workflow.mode (auto|normal – auto mode on/off for everything; for one ticket use set_directive auto_mode with scope item), workflow.qaAfterFix, workflow.ticketReport, notifications.quietHours (\"22:00-07:00\" or off), notifications.digestTime, profile.workingHours; team.add / team.remove (name, github); project.add (name, github owner/repo) – a new repository of the product (\"add the admin-panel repo, github acme/admin-panel\").",
-  "- control [action, ref, until, priority, due]: pause | resume | cancel | priority (priority 1 = first; due = ISO date) | takeover (\"stop, I'll do it\") | handback (\"continue KAN-45\") | undo (the last action, or an item's last local step when ref is given). No ref = everything.",
+  "- control [action, ref, until, priority, due]: pause | resume | cancel | priority (priority 1 = first; due = ISO date) | takeover (\"stop, I'll do it\") | handback (\"continue KAN-45\") | done_outside (\"KAN-45 was done outside / by hand / by someone else\") – a ticket shown as \"… outside AIW\" that they want here anyway: resume | undo (the last action, or an item's last local step when ref is given). No ref = everything.",
   "- fix_pr [ref | text, mode]: fix your own PR: mode comments (review comments), ci (failing checks), issues (QA issues), rebase (conflicts / bring the base branch in). text = the message (it holds the PR link or number).",
   "- review [ref | text]: review a PR (yours or a teammate's); also old or merged work, a branch (\"review branch feat/x\"), a commit range, \"is the X epic complete\" and \"QA the X feature KAN-n\" (an audit: one verdict, then \"issues AUDIT-KAN-n\" files follow-ups). qa [ref | text]: run QA on a PR. adopt [ref | text]: finish your own branch (\"finish my branch feat/x\").",
   "- status [ref | query]: where an item, or everything, stands (every active item with its name); query 'sprint' (or 'sprint 14') = every ticket of the current (or that) Jira sprint with its name, Jira status and where the plugin is with it – use it for \"which tickets are not started / left / in this sprint\"; query 'conflicts' = also the open PR conflicts; query 'cost' (or 'cost today' / 'cost month') = what was spent by project and day (a ticket's own cost: status with its ref). explain [ref, query]: why something was done (plan, decisions, history). lookup [query, ref]: a question about the code, a ticket or the product (read-only assistant). plugin_help [query]: how AI Workforce ITSELF works – its steps, modes (auto mode), commands, Teams phrases, settings and what changed in which version (from the plugin handbook).",
@@ -147,6 +148,7 @@ export function workingSet(max = 40): string {
   const line = (t: Task) => {
     const ref = t.source_ref ?? t.id;
     let what = taskNow(t).now;
+    if (handledOutside(t)) return `- ${ref}${ref === focus ? " (FOCUS)" : ""} [${truncate(what, 160)}] ${truncate(t.title ?? "", 70)}`;
     if (t.state === "AWAITING_APPROVAL") { const a = latestApproval(t.id); if (a?.state === "pending") what = `waiting for you: ${approvalWhat(a)}`; }
     if (t.state === "NEEDS_INFO") what = `waiting for your answer: ${truncate(normaliseQuestions(t.data.questions, 1)[0]?.question ?? "", 90)}`;
     return `- ${ref}${ref === focus ? " (FOCUS)" : ""} [${truncate(what, 110)}] ${truncate(t.title ?? "", 70)}`;

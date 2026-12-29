@@ -16,6 +16,7 @@
  * each pull-request fix job starts its own fresh session too (resumed only for that job's follow-up rounds). Answers,
  * plan feedback and Teams chat still resume the current session. "single" keeps one session for the whole ticket.
  */
+import { outsideBlock } from "../outsideWork.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -816,6 +817,7 @@ export function briefOf(lead: Task, parts: Task[], context: string): string {
     `# Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}`,
     // 3.9 (T5): what the owner sent in Teams – the top section, required sources, never cut by the size limit
     UI_inputsBlock(lead),
+    outsideBlock(lead).trim(),
     context,
     `## Repositories (your folders – work only here)\n${reposBlock(lead, parts)}`,
     codeStartBlock(lead.data),
