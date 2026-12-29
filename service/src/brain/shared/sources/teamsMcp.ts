@@ -31,7 +31,7 @@ export function setTeamsDiscovery(f?: typeof discoverTools): void { discover = f
 
 export const teamsSource: SourceAdapter = {
   id: "teams", kind: "teams",
-  enabled: (projectId) => (brainOf(projectId).teamsChats ?? []).length > 0 && !!teamsMcpUrl(projectId),
+  enabled: (projectId) => !brainOf(projectId).chatsPaused && (brainOf(projectId).teamsChats ?? []).length > 0 && !!teamsMcpUrl(projectId),
   async listNew(projectId, since) {
     const url = teamsMcpUrl(projectId)!;
     const chats = brainOf(projectId).teamsChats ?? [];

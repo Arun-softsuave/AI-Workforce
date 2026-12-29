@@ -79,4 +79,4 @@ export async function kick(): Promise<void> {
   try { await api("POST", "/api/kick", {}, 3000); } catch { /* best effort */ }
 }
 
-export const VERSION = "3.9.4";
+export const VERSION = "3.9.5";

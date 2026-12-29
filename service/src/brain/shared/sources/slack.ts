@@ -23,7 +23,7 @@ export function setSlackFetch(f?: typeof fetch): void { fetcher = f; }
 
 export const slackSource: SourceAdapter = {
   id: "slack", kind: "slack",
-  enabled: (projectId) => (brainOf(projectId).slackChannels ?? []).length > 0,
+  enabled: (projectId) => !brainOf(projectId).chatsPaused && (brainOf(projectId).slackChannels ?? []).length > 0,
   async listNew(projectId, since) {
     const chans = brainOf(projectId).slackChannels ?? [];
     const cur: Record<string, string> = since ? JSON.parse(since) : {};

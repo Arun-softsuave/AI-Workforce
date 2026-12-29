@@ -1,6 +1,6 @@
 ---
 name: aiw-onboarding
-description: Guide the user through AI Workforce first-run setup (service, model access, roles, connectors with Figma token first, notifications incl. two-way Teams bot, projects, team and reviewers, product documents, Brain, preferences, ready check, environment doctor, dashboard, go live). Use when the user runs /aiw-setup, asks to set up or configure AI Workforce, or the SessionStart context says the plugin is not set up yet.
+description: Guide the user through AI Workforce first-run setup (service, model access, roles, connectors with Figma token first, notifications incl. two-way Teams bot, team chats, projects, team and reviewers, product documents, Brain, preferences, ready check, environment doctor, dashboard, go live). Use when the user runs /aiw-setup, asks to set up or configure AI Workforce, or the SessionStart context says the plugin is not set up yet.
 ---
 
 # AI Workforce onboarding
@@ -95,6 +95,16 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
    and commands: help, inbox, status, approve <task>, reject <task> "reason", run <KEY>, new. Only the user's own messages are accepted.
    Note: personal Teams only (work/school Teams is not supported for two-way); it uses Teams' unofficial web APIs.
    Finish with `aiw notify test`.
+
+7a. **Team chats** – one sentence: the brain can read the team's chosen Teams group chats (and Slack channels) so the AI
+   knows what the team decided; read-only, only the chosen chats, notes saved automatically.
+   `aiw chats check --json`: `disabled` → say it is switched off and go on (the step is skipped by itself);
+   `configured` → say "Your team's chats are already being read into the brain" (the step is done).
+   Otherwise options: *Choose chats now (Recommended)* · *Skip for now*.
+   - Choose → follow the aiw-chats skill's picker for each project in `missing` (Teams chats from the Teams Personal MCP;
+     Slack channels too when `slackConnected`), then `aiw chats add <project> --teams-chats … [--slack-channels …]`
+     saves them, starts the reader and reads once. With no project yet: `aiw setup skip chats --reason "no project yet"`, then offer the picker again right after step 8.
+   - Skip → `aiw setup skip chats`, and tell the user they can do it later with `/aiw-chats`.
 
 8. **Projects** – discover and OFFER options:
    - Jira projects (list them via the Jira connection) and GitHub repos (`gh repo list` / the GitHub connection), and local clones found on disk.

@@ -29,6 +29,17 @@ export async function listTeamsChats(url: string, f: typeof fetch = fetch): Prom
   return parseChatList(await s.callTool(tool, {}));
 }
 
+/** The chat picker (setup and `aiw chats add`): list the chats the MCP returns, the user types the numbers to read. */
+export async function pickTeamsChats(url: string, io: SetupIo, current: string[], f: typeof fetch = fetch): Promise<string[]> {
+  try {
+    const chats = await listTeamsChats(url, f);
+    if (!chats.length) { io.say("The Teams MCP returned no chats – sign in to it first, or give chat ids with --teams-chats."); return current; }
+    io.say(chats.slice(0, 50).map((c, i) => `${i + 1}. ${c.title} (${c.id})`).join("\n"));
+    const ans = (await io.ask("Numbers of the chats to read, comma-separated (Enter keeps the current choice): ")).trim();
+    return ans ? ans.split(",").map((x) => chats[Number(x.trim()) - 1]?.id).filter((x): x is string => !!x) : current;
+  } catch (e: any) { io.say(`Could not list chats (${String(e?.message ?? e).slice(0, 120)}) – give chat ids with --teams-chats.`); return current; }
+}
+
 export async function sharedSetup(projectId: string, flags: Record<string, unknown>, io: SetupIo, f: typeof fetch = fetch): Promise<{ ok: boolean; brain?: ProjectBrain; message: string }> {
   if (!v39On("brainSetup")) return { ok: false, message: "Shared brain setup is switched off (workflow.v39.brainSetup)." };
   const p = getProject(projectId);
@@ -67,21 +78,13 @@ export async function sharedSetup(projectId: string, flags: Record<string, unkno
   // sources
   const teamsMcpUrl = (await pick("teams-mcp-url", "Teams Personal MCP URL (empty = no Teams source)", cur.teamsMcpUrl ?? "")) || undefined;
   let teamsChats = list(flags["teams-chats"]) ?? cur.teamsChats ?? [];
-  if (teamsMcpUrl && !list(flags["teams-chats"]) && !flags.yes) {
-    try {
-      const chats = await listTeamsChats(teamsMcpUrl, f);
-      if (chats.length) {
-        io.say(chats.slice(0, 50).map((c, i) => `${i + 1}. ${c.title} (${c.id})`).join("\n"));
-        const ans = (await io.ask("Numbers of the chats to read, comma-separated (Enter keeps the current choice): ")).trim();
-        if (ans) teamsChats = ans.split(",").map((x) => chats[Number(x.trim()) - 1]?.id).filter((x): x is string => !!x);
-      } else io.say("The Teams MCP returned no chats – sign in to it first, or give chat ids with --teams-chats.");
-    } catch (e: any) { io.say(`Could not list chats (${String(e?.message ?? e).slice(0, 120)}) – give chat ids with --teams-chats.`); }
-  }
+  if (teamsMcpUrl && !list(flags["teams-chats"]) && !flags.yes) teamsChats = await pickTeamsChats(teamsMcpUrl, io, teamsChats, f);
   const slackChannels = list(flags["slack-channels"]) ?? (flags.yes ? cur.slackChannels ?? [] : list(await io.ask(`Slack channel ids to read, comma-separated [${(cur.slackChannels ?? []).join(",")}]: `)) ?? cur.slackChannels ?? []);
   const gs = typeof flags["git-share"] === "string" ? String(flags["git-share"]).toLowerCase() : flags.yes ? "" : (await io.ask("Share confirmed code knowledge in .claude/aiw/ with ticket PRs (changes .gitignore)? yes/no/later: ")).trim().toLowerCase();
   // 3.9.2: a hand-made setup is an override – auto-connect (GitHub sign-in) leaves it alone from now on
   const brain: ProjectBrain = { backend, manual: true, ...(backend === "server" ? { auth: "key" as const } : {}), ...(url && backend !== "local" ? { url } : {}), ...(keyRef ? { keyRef } : {}),
     ...(cfAccessClientId ? { cfAccessClientId } : {}), ...(cfAccessSecretRef ? { cfAccessSecretRef } : {}), teamsChats, slackChannels,
+    ...(cur.chatsPaused ? { chatsPaused: true } : {}),
     ...(teamsMcpUrl ? { teamsMcpUrl } : {}), ...(gs === "yes" || gs === "y" ? { gitShare: true } : gs === "no" || gs === "n" ? { gitShare: false } : typeof cur.gitShare === "boolean" ? { gitShare: cur.gitShare } : {}) };
   upsertProject({ ...p, brain });
   if (brain.gitShare === true) { const GL = await import("./gitLayer.js"); GL.setGitShare(projectId, true); }

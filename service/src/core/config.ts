@@ -242,6 +242,8 @@ export interface ProjectBrain {
   space?: string;
   /** 3.9.2: set by `aiw brain shared setup` – auto-connect leaves a hand-made setup alone. */
   manual?: boolean;
+  /** 3.9.5: `aiw chats pause <project>` – the chosen Teams chats and Slack channels are kept but not read until resumed. */
+  chatsPaused?: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -343,10 +345,12 @@ export type V39Key = "understand" | "safety" | "inputCheck" | "store" | "brief" 
   // client's header stripping), Obsidian edits O5 (server side, --no-watch); one read gateway B1, local files as views of
   // the cache B2, bypass guard B3, freshness label B4, local-backend fallback B5, brief note ids B6
   | "brainObsidian" | "brainObsidianOpen" | "brainReadableNotes" | "brainObsidianEdits"
-  | "brainGateway" | "brainViews" | "brainBypassGuard" | "brainFreshness" | "brainLocalFallback" | "brainBriefIds";
+  | "brainGateway" | "brainViews" | "brainBypassGuard" | "brainFreshness" | "brainLocalFallback" | "brainBriefIds"
+  // 3.9.5: the "chats" onboarding step and /aiw-chats (choose which team chats the shared-brain reader reads)
+  | "brainChatsStep";
 export const V393_BRAIN_KEYS: V39Key[] = ["brainWriteThrough", "brainCacheRead", "brainOnboardReuse", "brainMigrate", "brainGitShareServerOff", "brainLinks", "brainGraph", "brainVaultWatch"];
 export const V394_BRAIN_KEYS: V39Key[] = ["brainObsidian", "brainObsidianOpen", "brainReadableNotes", "brainObsidianEdits", "brainGateway", "brainViews", "brainBypassGuard", "brainFreshness", "brainLocalFallback", "brainBriefIds"];
-export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS, ...V394_BRAIN_KEYS];
+export const V39_BRAIN_KEYS: V39Key[] = ["brainClient", "brainTickets", "brainSources", "brainReader", "brainTimer", "brainUpload", "brainGit", "brainControls", "brainSetup", "brainAutoConnect", ...V393_BRAIN_KEYS, ...V394_BRAIN_KEYS, "brainChatsStep"];
 export const V39_KEYS: V39Key[] = ["understand", "safety", "inputCheck", "store", "brief", "live", "keep", "helpers", "visible",
   "modelKeys", "autoSwitch", "modelView", "keyEnv", "costGuard", ...V39_BRAIN_KEYS];
 export function v39On(key: V39Key, s?: { workflow?: { v39?: Record<string, unknown> } }): boolean {
@@ -448,6 +452,7 @@ function normaliseBrain(b: any): ProjectBrain {
     ...(b.auth === "github" || b.auth === "key" ? { auth: b.auth } : {}),
     ...(b.space ? { space: String(b.space) } : {}),
     ...(b.manual === true ? { manual: true } : {}),
+    ...(b.chatsPaused === true ? { chatsPaused: true } : {}),
   };
 }
 

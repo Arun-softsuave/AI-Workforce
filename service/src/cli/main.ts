@@ -107,7 +107,7 @@ async function readStdin(prompt = "Paste the secret and press Enter (input is hi
   return d.trim();
 }
 
-const SETUP_STEPS = ["prereqs", "service", "model", "profile", "connectors", "notifications", "project", "team", "documents", "brain", "preferences", "ready", "live"] as const;
+const SETUP_STEPS = ["prereqs", "service", "model", "profile", "connectors", "notifications", "chats", "project", "team", "documents", "brain", "preferences", "ready", "live"] as const;
 
 export { HELP };
 
@@ -131,9 +131,20 @@ export async function main(argv: string[]): Promise<number> {
 
     // ------------------------------------------------------------ setup
     case "setup": {
-      if (sub === "skip" && third) { progress(third, "skipped", str(a.reason) ?? "skipped by user"); out(`Skipped ${third}.`, json); return 0; }
+      if (sub === "skip" && third) {
+        progress(third, "skipped", str(a.reason) ?? "skipped by user");
+        const later = third === "chats" ? ` ${(await import("../brain/shared/chats.js")).CHATS_LATER}` : "";
+        out(`Skipped ${third}.${later}`, json); return 0;
+      }
       const rows = db().prepare("SELECT step, status, detail FROM setup_progress").all() as any[];
       const map = new Map(rows.map((r) => [r.step, r]));
+      // 3.9.5: the chats step is skipped when switched off and done when the project's space already has chosen chats
+      if (!["done", "skipped"].includes(map.get("chats")?.status)) {
+        const Ch = await import("../brain/shared/chats.js");
+        const c = Ch.chatsCheck();
+        if (c.disabled) map.set("chats", { step: "chats", status: "skipped", detail: "switched off (workflow.v39.brainChatsStep)" });
+        else if (c.configured) map.set("chats", { step: "chats", status: "done", detail: Ch.CHATS_ALREADY });
+      }
       // Connectors can be added from the CLI or the browser page – always show the live list.
       const live = listConnections().filter((c) => c.status === "connected" || c.status === "pending-admin");
       if (live.length) map.set("connectors", { step: "connectors", status: "done", detail: live.map((c) => c.provider).join(", ") });
@@ -521,6 +532,68 @@ export async function main(argv: string[]): Promise<number> {
         out(json ? c : C.conventionsSummary(c), json); return 0;
       }
       out(json ? getProject(id)?.conventions : C.conventionsSummary(getProject(id)?.conventions), json); return 0;
+    }
+
+    // 3.9.5: aiw chats [check] | add <project> | remove <project> <chat> | pause|resume <project> – which team chats the
+    // shared-brain reader reads (the reader itself is unchanged: read-only, only the chosen chats, saved without prompts)
+    case "chats": {
+      const Ch = await import("../brain/shared/chats.js");
+      const verb = sub ?? "list";
+      if (!Ch.chatsOn()) {
+        if (verb === "check") progress("chats", "skipped", "switched off (workflow.v39.brainChatsStep)");
+        out(json ? { disabled: true, message: Ch.CHATS_OFF } : Ch.CHATS_OFF, json); return verb === "list" || verb === "check" ? 0 : 1;
+      }
+      if (verb === "list") { const rows = Ch.chatsList(); out(json ? rows : Ch.formatChats(rows), json); return 0; }
+      if (verb === "check") {
+        const c = Ch.chatsCheck();
+        if (c.configured) progress("chats", "done", Ch.CHATS_ALREADY);
+        const slack = listConnections().some((x) => x.provider === "slack" && x.status === "connected");
+        out(json ? { ...c, slackConnected: slack } : c.message, json); return 0;
+      }
+      const pid = third;
+      if (!pid || !getProject(pid)) { out(pid ? `No project ${pid}.` : "Usage: aiw chats [check] | add <project> [--list] [--teams-mcp-url U] [--teams-chats a,b] [--slack-channels c1,c2] [--no-read] | remove <project> <chat> | pause|resume <project>", json); return 1; }
+      if (verb === "pause" || verb === "resume") {
+        Ch.setChatsPaused(pid, verb === "pause");
+        out(verb === "pause" ? `Paused reading the chats of ${pid} (the choice is kept; aiw chats resume ${pid}).` : `Reading the chats of ${pid} again.`, json); return 0;
+      }
+      if (verb === "remove") {
+        const chat = a._[3];
+        if (!chat) { out("Usage: aiw chats remove <project> <chat>", json); return 1; }
+        const r = Ch.removeChat(pid, chat);
+        out(r.removed ? `${pid} no longer reads ${chat}.` : `${pid} does not read ${chat} (see aiw chats).`, json); return r.removed ? 0 : 1;
+      }
+      if (verb === "add") {
+        const S = await import("../brain/shared/setup.js");
+        const { teamsMcpUrl } = await import("../brain/shared/sources/teamsMcp.js");
+        const url = str(a["teams-mcp-url"]) ?? teamsMcpUrl(pid);
+        if (a.list) {
+          if (!url) { out("No Teams Personal MCP address yet – add --teams-mcp-url <https://…> (sign in to the MCP first).", json); return 1; }
+          try { const chats = await S.listTeamsChats(url); out(json ? chats : chats.map((c, i) => `${i + 1}. ${c.title} (${c.id})`).join("\n") || "The Teams MCP returned no chats – sign in to it first.", json); return 0; }
+          catch (e: any) { out(`Could not list chats: ${String(e?.message ?? e).slice(0, 160)}`, json); return 1; }
+        }
+        let teams = list(a["teams-chats"]);
+        const slack = list(a["slack-channels"]);
+        if (!teams.length && !slack.length) {
+          if (!url || !process.stdin.isTTY) { out("Choose chats with --teams-chats <ids> (list them with: aiw chats add <project> --list) and/or --slack-channels <ids>.", json); return 1; }
+          const rl = await import("node:readline/promises");
+          const ask = async (q: string) => { const i = rl.createInterface({ input: process.stdin, output: process.stdout }); try { return await i.question(q); } finally { i.close(); } };
+          teams = await S.pickTeamsChats(url, { ask, askHidden: (q) => readStdin(q), say: (t) => console.log(t) }, []);
+          if (!teams.length) { out("No chats chosen.", json); return 1; }
+        }
+        const brain = Ch.addChats(pid, { teams, slack, ...(str(a["teams-mcp-url"]) ? { teamsMcpUrl: str(a["teams-mcp-url"]) } : {}) });
+        progress("chats", "done", `${pid}: Teams ${brain.teamsChats?.length ?? 0} chat(s), Slack ${brain.slackChannels?.length ?? 0} channel(s)`);
+        const lines = [`${pid} now reads Teams ${brain.teamsChats?.length ?? 0} chat(s) and Slack ${brain.slackChannels?.length ?? 0} channel(s) into the brain (read-only; notes are saved automatically).`];
+        if (brain.teamsChats?.length && !url) lines.push("No Teams Personal MCP address is set – add it with --teams-mcp-url so the Teams chats can be read.");
+        if (brain.chatsPaused) lines.push(`Reading is paused – aiw chats resume ${pid}.`);
+        else if (!a["no-read"]) {
+          // one read now; after that the service's brain timer keeps reading
+          const { runReader } = await import("../brain/shared/reader.js");
+          const runs = await runReader(pid).catch((e: any) => [{ source: "*", status: "failed", detail: String(e?.message ?? e) }]);
+          lines.push(...runs.filter((r) => r.source === "teams" || r.source === "slack" || r.source === "*").map((r) => `First read – ${r.source}: ${r.status}${r.detail ? ` (${r.detail})` : ""}`));
+        }
+        out(json ? { ok: true, project: pid, brain: { teamsChats: brain.teamsChats, slackChannels: brain.slackChannels, paused: !!brain.chatsPaused }, message: lines.join("\n") } : lines.join("\n"), json); return 0;
+      }
+      out("Usage: aiw chats [check] | add <project> | remove <project> <chat> | pause|resume <project>", json); return 1;
     }
 
     case "brain": {
