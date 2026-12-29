@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { serviceRoot } from "../core/paths.js";
+import { v39On } from "../core/config.js";
 
 /**
  * Static files of the live dashboard (service/web/, module 5.27): index.html, app.js, app.css.
@@ -22,11 +23,11 @@ export function webDir(): string {
 
 const escAttr = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 
-/** The dashboard page with the session token filled in, or undefined when service/web is missing. */
-export function webPage(token: string): string | undefined {
+/** A page (the dashboard, or 3.9.6 the brain viewer) with the session token filled in, or undefined when service/web is missing. */
+export function webPage(token: string, file: "index.html" | "brain.html" = "index.html"): string | undefined {
   try {
-    const html = fs.readFileSync(path.join(webDir(), "index.html"), "utf8");
-    return html.replace(/__AIW_TOKEN__/g, escAttr(token));
+    const html = fs.readFileSync(path.join(webDir(), file), "utf8");
+    return html.replace(/__AIW_TOKEN__/g, () => escAttr(token)).replace(/ data-brain-link/g, v39On("brainView") ? "" : " hidden");
   } catch { return undefined; }
 }
 

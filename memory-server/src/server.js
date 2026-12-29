@@ -9,6 +9,7 @@ import { GitHubAuth, githubToken } from "./github.js";
 import { spaceRepos, planRegister, recordSpace, loadSpaces } from "./spaces.js";
 import { issueViewToken, checkViewToken } from "./viewtoken.js";
 import { GRAPH_HTML } from "./graphPage.js";
+import { homeHtml, HOME_CSP } from "./homePage.js";
 
 export class Locks {
   constructor() { /** @type {Map<string, {holder: string, expires: number}>} */ this.map = new Map(); }
@@ -37,9 +38,9 @@ function send(res, status, body) {
   res.end(s);
 }
 
-function sendHtml(res, html) {
+function sendHtml(res, html, csp = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'") {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(html), "cache-control": "no-store",
-    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'", "referrer-policy": "no-referrer" });
+    "content-security-policy": csp, "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
   res.end(html);
 }
 
@@ -82,6 +83,8 @@ export async function createMemoryServer(opts) {
       const path = url.pathname.replace(/\/+$/, "") || "/";
       const q = Object.fromEntries(url.searchParams);
       if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, notes: store.notes.size });
+      // 3.9.6: the public front page – no project data in it (switch: AIW_MEMORY_HOME=0)
+      if (req.method === "GET" && path === "/" && process.env.AIW_MEMORY_HOME !== "0") return sendHtml(res, homeHtml(store.notes.size), HOME_CSP);
       // 3.9.3 (G7): the web graph with a signed view token (read-only, one space, ≤ 12 h) – browsers cannot send GitHub tokens
       const viewPaths = path === "/graph" || path === "/graph.json" || path.startsWith("/note/");
       if (req.method === "GET" && viewPaths && q.vt) {

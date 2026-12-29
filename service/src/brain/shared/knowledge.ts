@@ -10,7 +10,7 @@
  * finds nothing; briefs say when the brain last synced (and that it is stale when unreachable for long).
  * Visibility (B6): the note ids that went into a brief are recorded per ticket (aiw explain --context).
  */
-import { v39On, v39Num, getProject, type ProjectConfig } from "../../core/config.js";
+import { v39On, v39Num, getProject, loadProjects, type ProjectConfig } from "../../core/config.js";
 import { gateRead, setBypassLogger } from "./gate.js";
 import { logger } from "../../core/log.js";
 
@@ -24,7 +24,9 @@ import { listDocuments } from "../docs.js";
 import { teamBlock } from "./brief.js";
 import { cacheNotes, readCache, searchCache } from "./cache.js";
 import { norm, tokens, type Note } from "./notes.js";
-import { isDown, brainSearch } from "./index.js";
+import { isDown, isDenied, brainSearch } from "./index.js";
+import { brainOf, spaceOf } from "./backend.js";
+import { buildGraph, buildNote, buildSearch, friendly, type ViewGraph, type ViewNode } from "./view.js";
 
 // ---------------------------------------------------------------------------- B6: which brain notes were served
 
@@ -129,6 +131,46 @@ export function getKnowledge(projectId: string, o: { kinds?: string[]; query?: s
   record(projectId, out.map((n) => n.id));
   return out;
 }
+
+// ---------------------------------------------------------------------------- 3.9.6: the brain viewer (read-only)
+// Never calls record(): what a person looks at is not "used in a ticket brief".
+
+export interface ViewSpace { space: string; name: string; projects: string[]; notes: number; syncedAt?: string; state: "online" | "offline" | "denied" | "local" }
+
+/** Every brain of this computer's projects: one entry per space (repositories of one group share theirs). */
+export function viewSpaces(): ViewSpace[] {
+  const bySpace = new Map<string, ProjectConfig[]>();
+  for (const p of loadProjects()) { const s = spaceOf(p.id); bySpace.set(s, [...(bySpace.get(s) ?? []), p]); }
+  const out = [...bySpace].map(([space, ps]): ViewSpace => {
+    const c = readCache(ps[0].id);
+    const server = ps.some((p) => brainOf(p.id).backend === "server");
+    const state = isDenied(space) ? "denied" : !server ? "local" : ps.some((p) => isDown(p.id, "server")) ? "offline" : "online";
+    // the group's name only when the group really shares this brain (local brains are one per project)
+    const label = (server && ps[0].group) || (server && ps[0].github?.repo?.split("/").pop()) || ps[0].id;
+    return { space, name: friendly(label), projects: ps.map((p) => p.id), notes: state === "denied" ? 0 : Object.keys(c.notes).length, syncedAt: c.syncedAt, state };
+  });
+  // two brains with the same label: add the space so they can be told apart
+  for (const s of out) if (out.filter((x) => x.name === s.name).length > 1) s.name = `${s.name} (${s.space})`;
+  return out;
+}
+
+/** A space by its name, one of its project ids or its group. */
+export function findSpace(ref: string): ViewSpace | undefined {
+  const all = viewSpaces();
+  const r = ref.toLowerCase();
+  return all.find((s) => s.space.toLowerCase() === r) ?? all.find((s) => s.projects.some((p) => p.toLowerCase() === r))
+    ?? all.find((s) => s.name.toLowerCase() === friendly(ref).toLowerCase());
+}
+
+/** The notes of one space (undefined: no such space here; none when the access was removed). */
+function spaceNotes(space: string): Note[] | undefined {
+  const s = viewSpaces().find((x) => x.space === space);
+  if (!s) return undefined;
+  return s.state === "denied" ? [] : cacheNotes(s.projects[0]);
+}
+export function viewGraph(space: string): ViewGraph | undefined { const n = spaceNotes(space); return n && buildGraph(n); }
+export function viewNote(space: string, id: string): ReturnType<typeof buildNote> { const n = spaceNotes(space); return n && buildNote(n, id); }
+export function viewSearch(space: string, q: string, o: { kind?: string; status?: string; limit?: number } = {}): ViewNode[] | undefined { const n = spaceNotes(space); return n && buildSearch(n, q, o); }
 
 // ---------------------------------------------------------------------------- B4: freshness label
 

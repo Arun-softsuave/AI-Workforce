@@ -47,6 +47,22 @@ test("auth rejects missing and invalid key, and revoked key", async () => {
   assert.equal((await call("GET", "/search?q=x", undefined, k2)).status, 401);
 });
 
+test("3.9.6: the front page is public, shows no project data, and opens nothing else", async () => {
+  const s = await save([note({ project: "acme__shop", subject: "zebra topic", claim: "Zebra claim only for members", said_by: "quentin" })]);
+  assert.equal(s.status, 200);
+  const r = await fetch(`${base}/`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("content-type"), /text\/html/);
+  assert.match(r.headers.get("content-security-policy"), /default-src 'none'/);
+  const html = await r.text();
+  assert.match(html, /aiw-brain-view/);
+  assert.match(html, /holding \d+ notes/);
+  for (const secret of ["acme", "zebra", "quentin", "p1", s.body.results[0].id]) assert.ok(!html.toLowerCase().includes(secret), secret);
+  for (const p of ["/search?q=zebra&project=acme__shop", "/changes?project=acme__shop", "/spaces/acme__shop", `/note/${s.body.results[0].id}`, "/graph", "/nope"]) assert.equal((await call("GET", p, undefined, null)).status, 401, p);
+  process.env.AIW_MEMORY_HOME = "0";
+  try { assert.equal((await fetch(`${base}/`)).status, 401); } finally { delete process.env.AIW_MEMORY_HOME; }
+});
+
 test("save creates, dedupes, replaces, and commits", async () => {
   const a = await save([note({ subject: "login method", claim: "Use email OTP for login" })]);
   assert.equal(a.status, 200);

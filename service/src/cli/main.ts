@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { paths, ensureBaseDirs } from "../core/paths.js";
 import { db, audit } from "../core/db.js";
-import { loadSettings, saveSettings, updateSettings, loadProjects, upsertProject, removeProject, getProject, normaliseProject, type Channel } from "../core/config.js";
+import { loadSettings, saveSettings, updateSettings, loadProjects, upsertProject, removeProject, getProject, normaliseProject, v39On, type Channel } from "../core/config.js";
 import { setSecret, deleteSecret, ALL_SECRETS } from "../core/secrets.js";
 import { ROLES, recommendConnectors } from "../core/roles.js";
 import { nowIso } from "../core/util.js";
@@ -625,6 +625,21 @@ export async function main(argv: string[]): Promise<number> {
           return 0;
         } catch (e: any) { out(`Obsidian: ${e?.message ?? e}`, json); return 1; }
       }
+      // 3.9.6: aiw brain view [project|group|space] [--no-open] – the whole brain in the browser, from this computer's copy
+      if (sub === "view") {
+        if (!v39On("brainView")) { out("The brain view is switched off (workflow.v39.brainView).", json); return 1; }
+        const Knowledge = await import("../brain/shared/knowledge.js");
+        const s = third ? Knowledge.findSpace(third) : Knowledge.viewSpaces()[0];
+        if (!s) { out(third ? `No brain for "${third}" on this computer. Yours: ${Knowledge.viewSpaces().map((x) => x.projects.join(" / ")).join(", ") || "none"}.` : "No project yet – run /aiw-setup or: aiw project add", json); return 1; }
+        const rt = readRuntime();
+        if (!rt || !pidAlive(rt.pid)) { out("Service is not running – start it with `aiw service start`.", json); return 1; }
+        const at = `http://127.0.0.1:${rt.port}/brain`;
+        const hash = `#${encodeURIComponent(s.space)}`;
+        if (!a["no-open"]) openUrl(`${at}?t=${encodeURIComponent(rt.token)}${hash}`);          // the token is never printed
+        const facts = `${s.notes} notes, ${s.syncedAt ? `last synced ${new Date(s.syncedAt).toLocaleString()}` : "not synced yet"}`;
+        out(json ? { ...s, url: at + hash } : `${a["no-open"] ? "Brain" : "Opened the brain"} of ${s.name} (${s.projects.join(" + ")}): ${facts}\n${at}${hash}\n(Only on this computer; read-only.${a["no-open"] ? " If the browser asks to sign in, run this without --no-open once." : ""})`, json);
+        return 0;
+      }
       // 3.9.3 (G7): aiw brain graph [project] [--check] – opens the team's web graph with a 12 h view token
       if (sub === "graph") {
         const P = await import("../brain/shared/project.js");
@@ -646,7 +661,7 @@ export async function main(argv: string[]): Promise<number> {
         } catch (e: any) { out(`Graph: ${e?.message ?? e}`, json); return 1; }
       }
       const id = third;
-      if (!id && sub !== "list") { out("Usage: aiw brain onboard|confirm|show|ask|rebuild|graph <project>", json); return 1; }
+      if (!id && sub !== "list") { out("Usage: aiw brain onboard|confirm|show|ask|rebuild|graph|view <project>", json); return 1; }
       if (sub === "onboard") {
         const viaService = await api("POST", `/api/brain/${id}/onboard`, { ai: !a["no-ai"], full: !!a.full }, 30 * 60_000).catch(() => undefined);
         const r = viaService ?? await onboardProject(id, { useAi: !a["no-ai"], full: !!a.full }).then((x) => ({ files: x.map.files.length, facts: x.facts, tokens: x.tokens, mode: x.mode }));

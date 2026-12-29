@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="aiw-token" content="__AIW_TOKEN__">
+<link rel="icon" href="data:,">
+<title>Brain – AI Workforce</title>
+<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/brain.css">
+<script src="/web/brain-md.js" defer></script>
+<script src="/web/brain-graph.js" defer></script>
+<script src="/web/brain.js" defer></script>
+</head>
+<body class="brain">
+<header class="bbar">
+  <button class="btn sm list-btn" id="listBtn" type="button" aria-expanded="false" aria-controls="list">Notes</button>
+  <h1 id="name">Brain</h1>
+  <label class="sr-only" for="space">Project</label>
+  <select id="space" hidden></select>
+  <span class="sync" id="sync" aria-live="polite"></span>
+  <span class="sp"></span>
+  <div class="seg" role="group" aria-label="View"><button id="toGraph" type="button" aria-pressed="true">Graph</button><button id="toNote" type="button" aria-pressed="false" disabled>Note</button></div>
+  <button class="btn sm" id="syncBtn" type="button">Sync now</button>
+  <button class="btn sm" id="themeBtn" type="button">Theme</button>
+  <a class="btn sm" href="/">Dashboard</a>
+</header>
+<div id="msg" class="msg" role="status" hidden></div>
+<div class="cols">
+  <aside id="list" class="list" aria-label="Notes">
+    <div class="find">
+      <label class="sr-only" for="q">Search notes</label>
+      <input id="q" type="search" placeholder="Search notes (press /)" autocomplete="off">
+      <label class="stat-l" for="status">Show <select id="status"><option value="live">current notes</option><option value="replaced">replaced notes</option><option value="wrong">notes marked wrong</option><option value="all">all notes</option></select></label>
+    </div>
+    <div id="groups" class="groups"></div>
+  </aside>
+  <main id="graphView" class="graph">
+    <canvas id="graph" aria-label="Graph of the project's notes. Every note is also in the list."></canvas>
+    <div class="zoom"><button class="btn sm" id="zin" type="button" aria-label="Zoom in">+</button><button class="btn sm" id="zout" type="button" aria-label="Zoom out">−</button><button class="btn sm" id="zfit" type="button">Fit</button></div>
+    <div id="empty" class="empty-g" hidden></div>
+  </main>
+  <main id="noteView" class="note" hidden tabindex="-1">
+    <article id="note"></article>
+    <aside id="side" class="rel" aria-label="Linked notes"><h2>Around this note</h2><canvas id="local" aria-hidden="true"></canvas><div id="rel"></div></aside>
+  </main>
+</div>
+</body>
+</html>

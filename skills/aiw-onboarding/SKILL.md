@@ -211,7 +211,8 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
 
 10g. **Dashboard** – `aiw dashboard`. One sentence each: it is the live view of the work (what each agent is doing, ticket progress,
     what needs the user, background timers, connections and cost); the link works only on this computer; actions there (answer,
-    approve, pause, reconnect) pass the same checks as Teams. Mention `/ai-workforce:aiw-dashboard` opens it later.
+    approve, pause, reconnect) pass the same checks as Teams. Mention `/ai-workforce:aiw-dashboard` opens it later,
+    and `/ai-workforce:aiw-brain-view` shows the project's whole brain (graph, notes, search) – no login, this computer only.
 
 11. **Go live** – options: *Go live now (Recommended)* · *Not yet*.
     `aiw resume-all` then `aiw live`. Explain: tickets assigned to the user (updated in the last 24 h) are picked up; older ones via `aiw run <KEY>`;

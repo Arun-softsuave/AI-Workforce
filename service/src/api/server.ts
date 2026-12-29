@@ -1,6 +1,6 @@
 import http from "node:http";
 import { URL } from "node:url";
-import { loadSettings } from "../core/config.js";
+import { loadSettings, v39On } from "../core/config.js";
 import { logger } from "../core/log.js";
 import { audit } from "../core/db.js";
 import { getSecret, setSecret } from "../core/secrets.js";
@@ -126,6 +126,18 @@ r("POST", /^\/api\/brain\/shared\/read$/, async (_m, b) => {
   return { runs: b.project ? await R.runReader(String(b.project)) : await R.readAllProjects() };
 });
 r("POST", /^\/api\/brain\/shared\/command$/, async (_m, b) => ({ reply: (await (await import("../brain/shared/controls.js")).brainCommand(String(b.text ?? ""), "dashboard")) ?? "Not a brain command." }));
+// 3.9.6: the read-only brain viewer – this computer's synced copy, through the read gateway (before the generic routes)
+r("GET", /^\/api\/brain\/view\/(spaces|graph|note|search)$/, async (m, _b, u) => {
+  if (!v39On("brainView")) throw new HttpErr(403, BRAIN_VIEW_OFF);
+  const Knowledge = await import("../brain/shared/knowledge.js");
+  if (m[1] === "spaces") return { spaces: Knowledge.viewSpaces() };
+  const q = (k: string) => u.searchParams.get(k) ?? "";
+  const res = m[1] === "graph" ? Knowledge.viewGraph(q("space"))
+    : m[1] === "note" ? Knowledge.viewNote(q("space"), q("id"))
+    : Knowledge.viewSearch(q("space"), q("q"), { kind: q("kind"), status: q("status") });
+  if (!res) throw new HttpErr(404, m[1] === "note" ? "no such note in this brain" : "no such brain on this computer");
+  return m[1] === "search" ? { notes: res } : res;
+});
 r("GET", /^\/api\/brain\/([^/]+)$/, (m) => ({ summary: brainSummary(m[1]) }));
 r("POST", /^\/api\/brain\/([^/]+)\/ask$/, (m, b) => ({ answer: askBrain(m[1], String(b.q ?? "")) }));
 r("POST", /^\/api\/brain\/([^/]+)\/rebuild$/, (m) => { refreshProject(m[1]); return { ok: true }; });
@@ -148,6 +160,8 @@ r("GET", /^\/api\/projects\/([^/]+)\/env$/, async (m, _b, u) => {
 });
 // Live dashboard data (read-only): overview, needs, working, board, timeline, agents, timers, connections, feed
 for (const [m, re, h] of dashboardRoutes) r(m, re, h);
+
+export const BRAIN_VIEW_OFF = "The brain view is switched off (workflow.v39.brainView).";
 
 class HttpErr extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
@@ -192,7 +206,7 @@ export function startApiServer(port: number, token: string): Promise<{ server: h
     try {
       // Pages: the token comes once in the query string ("aiw dashboard"); 21 Nov: it is then kept in a cookie (HttpOnly,
       // SameSite=Strict, this computer only) and the address loses it – http://127.0.0.1:<port>/ is the one link to keep.
-      if (req.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/connect/"))) {
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/brain" || url.pathname.startsWith("/connect/"))) {
         const host = String(req.headers.host ?? "");
         if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return send(403, "<h1>Open the dashboard on this computer</h1>", "text/html");   // DNS-rebinding guard
         const given = url.searchParams.get("t");
@@ -206,6 +220,13 @@ export function startApiServer(port: number, token: string): Promise<{ server: h
         if (url.pathname === "/") {
           const html = webPage(token);                         // the live dashboard (service/web); old page if it is missing
           if (!html) return send(200, dashboardHtml(token), "text/html");
+          res.writeHead(200, webHeaders("text/html; charset=utf-8"));
+          return res.end(html);
+        }
+        if (url.pathname === "/brain") {                       // 3.9.6: the brain viewer
+          if (!v39On("brainView")) return send(403, `<h1>${BRAIN_VIEW_OFF}</h1>`, "text/html");
+          const html = webPage(token, "brain.html");
+          if (!html) return send(404, "<h1>The brain view is missing from this install</h1>", "text/html");
           res.writeHead(200, webHeaders("text/html; charset=utf-8"));
           return res.end(html);
         }

@@ -87,7 +87,9 @@ export async function syncProject(projectId: string, be: BrainBackend = backendF
     if (r.error) throw new Error(r.error);
     // drop the pending placeholders: the real notes arrive through the changes feed
     if (!r.left) dropPending(projectId);
-    const s = await syncCache(projectId, be);
+    // 3.9.6: remember when the server says this person may no longer read the space (the viewer then hides its notes)
+    const s = await syncCache(projectId, be).catch((e: any) => { if (e?.status === 403) setDenied(projectId, true); throw e; });
+    setDenied(projectId, false);
     upAgain(projectId, "server");
     // 3.9.3 (G2): the local knowledge files become views of the shared brain
     // 3.9.4 (B2): with brainViews the files are regenerated from the WHOLE cache on every sync (not only what changed)
@@ -111,6 +113,13 @@ export async function brainSearch(projectId: string, q: string, limit = 8): Prom
 const downKey = (projectId: string, what: string) => `brain.down.${projectId}.${what}`;
 
 export function isDown(projectId: string, what: string): string | undefined { try { return getMeta(downKey(projectId, what)) ?? undefined; } catch { return undefined; } }
+
+const deniedKey = (space: string) => `brain.denied.${space}`;
+/** 3.9.6: did the server refuse reading this space (403) at the last sync? A network failure is not a refusal. */
+export function isDenied(space: string): boolean { try { return !!getMeta(deniedKey(space)); } catch { return false; } }
+function setDenied(projectId: string, on: boolean): void {
+  try { const k = deniedKey(spaceOf(projectId)); if (on) setMeta(k, new Date().toISOString()); else if (getMeta(k)) delMeta(k); } catch { /* no db */ }
+}
 
 /** Tell the user once that the server (or a source) is down; the outbox keeps the data. */
 export async function alertDown(projectId: string, what: string, error: string): Promise<boolean> {
