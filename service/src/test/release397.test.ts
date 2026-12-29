@@ -280,3 +280,16 @@ test("Teams service unreachable: a failure, never 'nothing new'; Slack says why 
   finally { setSlackFetch(); deleteSecret("slack.botToken"); }
   for (const k of ["brainJoin", "brainTeamsLogin"] as const) { assert.ok(V39_BRAIN_KEYS.includes(k)); assert.equal(v39On(k), true); }
 });
+
+test("3.10.2: the chat list is given time – a service that needs 40 s for its first list is not cut off", async () => {
+  const { listTeamsChats, LIST_TIMEOUT_MS } = await import("../brain/shared/setup.js");
+  assert.ok(LIST_TIMEOUT_MS >= 60_000);
+  const waits: number[] = []; const real = globalThis.setTimeout;
+  (globalThis as any).setTimeout = (fn: any, ms?: number, ...a: any[]) => { waits.push(ms ?? 0); return real(fn, ms, ...a); };
+  try {
+    const f = (async (_u: any, o: any) => { const b = JSON.parse(o.body); const result = b.method === "tools/list" ? { tools: [{ name: "list_chats", inputSchema: { properties: {} } }] } : b.method === "tools/call" ? { content: [{ type: "text", text: '[{"id":"19:a@thread.v2","title":"A"}]' }] } : {};
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result }), { status: 200, headers: { "content-type": "application/json" } }); }) as typeof fetch;
+    assert.equal((await listTeamsChats("http://127.0.0.1:9/mcp", f)).length, 1);
+  } finally { globalThis.setTimeout = real; }
+  assert.ok(waits.filter((w) => w === LIST_TIMEOUT_MS).length >= 3, "every request of the list gets the longer time");
+});

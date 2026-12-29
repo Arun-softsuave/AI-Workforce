@@ -21,11 +21,14 @@ export interface SetupIo {
 
 const list = (v: unknown) => (typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
 
+/** 3.10.2: the first list after a sign-in can take a service 40 s and more (it loads every chat); 10 s cut it off. */
+export const LIST_TIMEOUT_MS = 90_000;
+
 /** List the user's chats through the MCP's list/search tool (read-only by name). */
 export async function listTeamsChats(url: string, f: typeof fetch = fetch): Promise<{ id: string; title: string }[]> {
   // 3.9.7: signed in like the reader (before, every listing was refused by a server that needs a sign-in)
   let s: Awaited<ReturnType<typeof mcpSession>>;
-  try { s = await mcpSession(url, await teamsHeaders(url), f); }
+  try { s = await mcpSession(url, await teamsHeaders(url), f, LIST_TIMEOUT_MS); }
   catch (e: any) { throw e?.status === 401 || e?.status === 403 ? Object.assign(new Error(TEAMS_SIGN_IN), { signIn: true }) : e; }
   const tools = (await s.listTools()).filter(isReadTool);
   const tool = tools.find((t) => /list.*chat|chats|get.*chats|conversations/i.test(t)) ?? tools.find((t) => /list/i.test(t));
