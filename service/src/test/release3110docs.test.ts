@@ -160,3 +160,8 @@ test("a note saved in the same millisecond as a sync is still fetched", async ()
   await syncCache(b, be); await syncCache(b, be);
   assert.ok(readCache(b).notes.late);
 });
+
+test("the service says the version of the plugin it runs from", async () => {
+  const { VERSION } = await import("../core/runtime.js");
+  assert.equal(VERSION, JSON.parse(fs.readFileSync(new URL("../../../.claude-plugin/plugin.json", import.meta.url), "utf8")).version);
+});

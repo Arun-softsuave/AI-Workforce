@@ -79,4 +79,7 @@ export async function kick(): Promise<void> {
   try { await api("POST", "/api/kick", {}, 3000); } catch { /* best effort */ }
 }
 
-export const VERSION = "3.9.7";
+/** The plugin's own version, from its manifest (before 3.11 a second number here had to be changed by hand, and was forgotten). */
+export const VERSION: string = (() => {
+  try { return String(JSON.parse(fs.readFileSync(new URL("../../../.claude-plugin/plugin.json", import.meta.url), "utf8")).version || "unknown"); } catch { return "unknown"; }
+})();
