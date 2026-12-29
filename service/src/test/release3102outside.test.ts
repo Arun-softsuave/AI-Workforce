@@ -1,4 +1,7 @@
 import { makeRepo } from "./helpers.js";
+import fs from "node:fs";
+import path from "node:path";
+import { webDir } from "../api/web.js";
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { db, setMeta } from "../core/db.js";
@@ -198,4 +201,9 @@ test("3.10.2: the Teams message stays short however many tickets there are", () 
 test("3.10.2: a PR closed without merging is not shown as waiting", () => {
   const t = mk("PR_OPEN", { pr: { number: 1 } }); transition(t.id, "CLOSED");
   assert.equal(board().stages.find((s) => s.items.some((c) => c.id === t.id))?.key, "done");
+});
+
+test("3.10.2: tickets handled outside are listed on both pages that show the board", () => {
+  const js = fs.readFileSync(path.join(webDir(), "app.js"), "utf8");
+  assert.match(js, /boardHtml\(\) \+ '<\/section>' \+ outsideHtml\(\)/); assert.match(js, /boardHtml\(true\) \+ outsideHtml\(\)/);
 });

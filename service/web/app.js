@@ -415,7 +415,7 @@
         '<section id="boardSec"><div class="sec-h"><h2>Ticket progress</h2><p>Each ticket moves left to right.</p></div>' + boardHtml() + '</section>' + outsideHtml() +
         '</div><div class="col">' + feedHtml() + jobsHtml(false) + '</div></div></div>';
     } else if (S.view === 'tickets') {
-      V.innerHTML = '<div class="col"><div class="banner">' + svg('board') + '<span><b>Tip:</b> click any ticket to see every step, who did it, and what it cost.</span></div>' + filtersHtml() + boardHtml(true) + ticketsTable() + '</div>';
+      V.innerHTML = '<div class="col"><div class="banner">' + svg('board') + '<span><b>Tip:</b> click any ticket to see every step, who did it, and what it cost.</span></div>' + filtersHtml() + boardHtml(true) + outsideHtml() + ticketsTable() + '</div>';
     } else if (S.view === 'scopes') {
       V.innerHTML = scopesView();
     } else if (S.view === 'agents') {
