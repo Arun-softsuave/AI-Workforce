@@ -85,6 +85,30 @@ export function judgePrompt(o: { ticket: string; rounds: { round: number; findin
   ].filter(Boolean).join("\n\n");
 }
 
+/**
+ * 3.10: fix rounds are used up – a fresh judge reads the situation instead of a fixed question. Undefined when it may not
+ * or could not judge (switch off, no model, its extra rounds are used): the caller asks the user as before.
+ */
+export async function judgeStuck(ctx: import("./steps.js").StepCtx, o: { used: number; max: number; rounds: number; cwd: string; dirs: string[]; findings: RoundFinding[]; ci?: string }): Promise<JudgeResult | undefined> {
+  const { gateOn } = await import("./askGate.js");
+  if (!gateOn(ctx) || o.used >= o.max || !o.findings.length) return undefined;
+  try {
+    const S = await import("./steps.js");
+    const r = await ctx.agent("verify-judge", `${judgePrompt({ ticket: S.ticketBlock(ctx.task), rounds: [{ round: o.rounds, findings: o.findings }], reopened: [], ci: o.ci ?? "" })}\n\nThe usual ${o.rounds} fix rounds did not solve this. Answer "fix" only when you see a concrete way that was not tried – say exactly what to change (file and place). Otherwise "wrong" (with proof) or "human".`,
+      { cwd: o.cwd, dirs: o.dirs, tools: ["Read", "Grep", "Glob"], maxTurns: 30, softMaxTurns: true });
+    if (!r.ok) return undefined;
+    const j = cleanJudge(r.data);
+    recordEvent(ctx.task.id, "judge", { ref: j.verdict, detail: j.why.slice(0, 400) });
+    return j;
+  } catch (e: any) { if (e?.name === "UsageLimit") throw e; return undefined; }
+}
+
+/** 3.10: a "finding" that only says the checker could not check (no tool, no time) is about the checker, not the code. */
+export function couldNotCheck(description: string): boolean {
+  return /\b(checker could not finish|could not (be )?(check|verif|run|execut|confirm)\w*|cannot (check|verify|run|execute|confirm)|unable to (check|verify|run|execute|confirm)|no (tool|way|means|ability) to (run|execute|check|verify)|(tests?|suite) (was|were|is|are) not (run|executed)( by me| here)?)\b/i.test(description)
+    && !/\b(fails|failing|missing|wrong|incorrect|never|does not|doesn't|broken|instead of)\b/i.test(description);
+}
+
 export function cleanJudge(data: any): JudgeResult {
   const v: JudgeVerdict = ["fix", "wrong", "human"].includes(data?.verdict) ? data.verdict : "human";
   return {

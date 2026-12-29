@@ -160,7 +160,7 @@ function timeline(lead: Task, parts: Task[]): { at: string; label: string; kind:
     const what = a.action === "implement_plan" ? "plan" : a.action === "create_pr" ? "PR" : a.action.replace(/_/g, " ");
     ev.push({ at: a.decided_at, label: `You ${a.state === "approved" ? "approved" : "asked to change"} the ${what}`, kind: "you" });
   }
-  for (const c of lead.data.clarifications ?? []) if (c.at) ev.push({ at: c.at, label: c.delegated ? "You left a decision to the agent" : `You answered: ${cut(answerOf(c), 70)}`, kind: "you" });
+  for (const c of lead.data.clarifications ?? []) if (c.at) ev.push({ at: c.at, label: c.gate ? `Settled without asking: ${cut(String(c.questions?.[0] ?? ""), 70)}` : c.delegated ? "You left a decision to the agent" : `You answered: ${cut(answerOf(c), 70)}`, kind: "you" });
   return ev.sort((a, b) => a.at.localeCompare(b.at)).slice(0, 45);
 }
 
@@ -194,7 +194,7 @@ export function reportHtml(lead: Task, w: any, parts: Task[]): string {
   const usd = lead.cost_usd + parts.reduce((n, p) => n + p.cost_usd, 0);
   const tokens = lead.tokens_used + parts.reduce((n, p) => n + p.tokens_used, 0);
   const decisions: string[] = [
-    ...(d.clarifications ?? []).map((c: any) => (c.delegated ? "You left this decision to the agent – its choice is listed below" : `Your answer: ${answerOf(c)}`)),
+    ...(d.clarifications ?? []).map((c: any) => (c.gate ? `Settled without asking: ${cut(String(c.questions?.[0] ?? ""), 160)} → ${cut(String(c.answer ?? ""), 240)}` : c.delegated ? "You left this decision to the agent – its choice is listed below" : `Your answer: ${answerOf(c)}`)),
     ...(d.understanding?.decisions ?? []),
     ...(d.assumptions ?? []).map((a: string) => `Assumed: ${a}`),
   ];

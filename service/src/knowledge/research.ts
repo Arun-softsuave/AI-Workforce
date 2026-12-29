@@ -20,7 +20,7 @@ export function recordLookup(itemId: string | undefined, tool: string, args: any
   try {
     const t = getTask(itemId);
     if (!t) return;
-    const key = String(args?.key ?? args?.query ?? args?.frame ?? args?.url ?? args?.page ?? "").trim().slice(0, 160);
+    const key = String(args?.key ?? args?.ticket ?? args?.query ?? args?.q ?? args?.frame ?? args?.url ?? args?.heading ?? args?.page ?? args?.path ?? args?.symbol ?? "").trim().slice(0, 160);
     const entry = `${tool}:${key}`.toLowerCase();
     const have: string[] = Array.isArray(t.data.lookups) ? t.data.lookups : [];
     if (have.includes(entry)) return;

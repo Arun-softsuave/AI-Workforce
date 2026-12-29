@@ -311,6 +311,9 @@ export async function takeOver(ref: string, who: string): Promise<string> {
   if (["DONE", "CANCELLED", "MERGED"].includes(t.state)) return `${r} is already ${t.state.toLowerCase()} – nothing to take over.`;
   const { stopItemJobs } = await import("../../kernel/runner.js");
   stopItemJobs(t.id, "taken over by you");
+  // 3.10: "stop, I'll do it" also ends the running session and the checks in its folders – two never edit the same files
+  const SW = await import("../stopWork.js");
+  if (SW.fullStopOn()) await SW.stopWork([t], `user:${who}`);
   if (t.state !== "PAUSED" && canTransition(t, "PAUSED")) transition(t.id, "PAUSED", "taken over by you");
   const notices = cancelPendingNotices(t.id);
   const wt = t.worktree && fs.existsSync(t.worktree) ? t.worktree : undefined;

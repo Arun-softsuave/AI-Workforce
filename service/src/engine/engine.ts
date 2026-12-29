@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { paths } from "../core/paths.js";
-import { loadSettings, getProject, loadProjects, requiredDecisionChannel, engineVersion, type ProjectConfig } from "../core/config.js";
+import { loadSettings, getProject, loadProjects, requiredDecisionChannel, engineVersion, v310On, type ProjectConfig } from "../core/config.js";
 import { normaliseQuestions, questionTexts, resolveReply, resolveEach, recommendedAnswer, dropsOf, optionText, type Question } from "../core/questions.js";
 import { db, getMeta, setMeta, delMeta, audit } from "../core/db.js";
 import { logger } from "../core/log.js";
@@ -21,7 +21,7 @@ import {
   getTask, listTasks, transition, mergeData, updateTask, addUsage, startStep, endStep, usageOf, canTransition, jiraKey, partsOf, type Task,
 } from "./tasks.js";
 import { notify, markInboxRead } from "../notify/router.js";
-import { expireApprovals, decide, latestApproval, type Approval } from "../approvals/approvals.js";
+import { expireApprovals, decide, findPending, latestApproval, type Approval } from "../approvals/approvals.js";
 import { removeWorktree } from "../git/git.js";
 import { clients } from "../connectors/registry.js";
 import { clearActivity } from "../live/activity.js";
@@ -129,7 +129,11 @@ export async function triageTask(t: Task): Promise<Task> {
     if (allQs.length > 3) mergeData(t.id, { laterQuestions: allQs.slice(3).map((q) => q.question) });
     if (t.data.agreedRequirements) { clear = true; questions = []; }   // the requester already answered everything in the interview
     // The lead reads the code before asking anything, so it asks better questions than triage (which only sees the ticket).
-    if (multi) { clear = true; questions = []; }
+    // 3.10: they are kept as open points for the lead, never dropped – it settles them from the code or asks through the gate
+    if (multi || (v310On("askGate") && t.kind === "assigned" && (await import("./steps/claudeLead.js")).claudeOrchestrator())) {
+      if (v310On("askGate") && allQs.length && !t.data.agreedRequirements) mergeData(t.id, { laterQuestions: allQs.map((q) => q.question) });
+      clear = true; questions = [];
+    }
     mergeData(t.id, { triage: r.data });
   }
   if (multi) {
@@ -576,9 +580,14 @@ function waitingJobQuestions(): string[] {
 }
 
 /** Apply a human decision coming from Claude Code, the dashboard or Slack. */
-export async function decideAndApply(ref: string, decision: "approved" | "rejected", approver: string, channel: string, reason?: string): Promise<{ ok: boolean; message: string }> {
+export async function decideAndApply(ref: string, decision: "approved" | "rejected", approver: string, channel: string, reason?: string,
+  opts: { /** the words were already read as a change */ understood?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
   const refused = decisionRefused(channel);
   if (refused) return { ok: false, message: refused };
+  if (decision === "rejected" && reason?.trim() && !opts.understood) {
+    const other = await notAChange(ref, reason, approver, channel);
+    if (other) return other;
+  }
   const d = decide(ref, decision, approver, channel, reason);
   if (!d.ok) return { ok: false, message: d.message };
   await applyDecision(d.approval);
@@ -614,6 +623,35 @@ export async function decideAndApply(ref: string, decision: "approved" | "reject
   };
   const action = d.approval.action;
   return { ok: true, message: decision === "approved" ? approvedText[action] ?? `Approved ${r} – publishing now.` : rejectedText[action] ?? `Rejected ${r} – will re-run with your feedback.` };
+}
+
+/**
+ * 3.10 (part 1): a reply to "What should I change?" is understood before it is stored. Undefined = it is a change.
+ * Stop / later / a question / unclear never become change feedback; the approval stays open.
+ */
+async function notAChange(ref: string, reason: string, who: string, channel: string): Promise<{ ok: boolean; message: string } | undefined> {
+  if (!v310On("control")) return undefined;
+  const a = findPending(ref);
+  if (!a || a.state !== "pending") return undefined;
+  const t = getTask(a.task_id);
+  if (!t) return undefined;
+  const { readChangeReply } = await import("../approvals/changeReply.js");
+  const kind = await readChangeReply(reason, a.action.replace(/_/g, " "));
+  if (kind === "change") return undefined;
+  const r = t.source_ref ?? t.id;
+  audit(`user:${who}`, "approval.reply_read", t.id, { kind });
+  if (kind === "stop") {
+    const { stopWork } = await import("./stopWork.js");
+    await stopWork([t], `user:${who}`);
+    if (/^teams/.test(channel)) { const { setAwaiting } = await import("../conductor/state.js"); setAwaiting({ type: "confirm_cancel", ref: r, at: Date.now() }); }
+    return { ok: true, message: `⏹️ ${r} is stopped – nothing is changed, built or published. Cancel it completely? Reply "yes" to cancel; otherwise it stays here for your decision.` };
+  }
+  if (kind === "later") return { ok: true, message: `👍 OK – ${r} waits for your decision. Nothing happens until then.` };
+  if (kind === "question") {
+    try { const { answerQuestion } = await import("../chat/assistant.js"); return { ok: true, message: `${await answerQuestion(reason, who, { task: t })}\n\n(${r} still waits for your decision – nothing was changed.)` }; }
+    catch { return { ok: false, message: `That reads like a question, so nothing was changed. ${r} still waits for your decision.` }; }
+  }
+  return { ok: false, message: `I'm not sure what you want for ${r}, so nothing was changed. Tell me what should be different, or reply "stop" or "approve".` };
 }
 
 export async function applyDecision(a: Approval): Promise<void> {
@@ -810,7 +848,9 @@ export async function cancelTask(ref: string, reason = "cancelled by user"): Pro
   if (!t || !canTransition(t, "CANCELLED")) return t;
   const c = transition(t.id, "CANCELLED", reason);
   stopItemJobs(t.id, reason);                          // engine v2: its jobs stop too (none on v1)
-  try { const { abortLead } = await import("./steps/claudeLead.js"); abortLead(t.id); } catch { /* no lead session */ }
+  { const SW = await import("./stopWork.js");
+    if (SW.fullStopOn()) await SW.stopWork([t], "service");
+    else try { const { abortLead } = await import("./steps/claudeLead.js"); abortLead(t.id); } catch { /* no lead session */ } }
   mergeData(t.id, { cleanupAfter: new Date(Date.now() + 7 * 86_400_000).toISOString() });
   markInboxRead(t.id);
   // a dropped ticket leaves no screenshot branch behind (its own, and its parts')

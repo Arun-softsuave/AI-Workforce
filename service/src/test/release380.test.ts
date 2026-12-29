@@ -16,6 +16,7 @@ import { leadToolHandlers, type LeadHolder } from "../agents/tools/leadTools.js"
 import { recordEvent, eventsOf, skillsLoaded, contextAudit, savePrompt } from "../engine/sessionEvents.js";
 import { phaseOf, phaseBlock, missingSkills, PHASES } from "../agents/phaseSkills.js";
 import { requiredSources, sourceGate, skippedSources } from "../engine/sourceLedger.js";
+import { recordLookup } from "../knowledge/research.js";
 import { ladderGate, splitAnswered, rungs, saveProjectAnswer, rememberProjectAnswers } from "../engine/askLadder.js";
 import { fitBudget, splitBlocks, leadPrompt } from "../engine/briefBudget.js";
 import { altitude, LEAD_SYSTEM, helperAgents, HELPER_REPORT_RULE } from "../engine/steps/claudeLead.js";
@@ -92,11 +93,12 @@ test("A1: the lead hooks record a Skill call as skill_loaded (plugin prefix remo
 
 test("A2: linked tickets and Figma frames are required sources; the gate names the unread ones; source_skip waives with a reason", async () => {
   const t = lead("ZQ-3", { ticket: { title: "x", linkedIssues: [{ key: "ZQ-90", how: "blocks" }] }, framePointers: [{ name: "Cart", fileKey: "F1", nodeId: "1:2", link: "https://figma.com/design/F1?node-id=1-2" }] });
+  recordLookup(t.id, "brain_search", { q: "cart" });       // 3.10: the team's notes are searched for every ticket
   const req = await requiredSources(t);
   assert.ok(req.some((s) => s.id === "ticket:ZQ-90"), "linked ticket");
   const gate = await sourceGate(t.id);
   assert.match(gate ?? "", /ZQ-90/);
-  mergeData(t.id, { lookups: ["jira_get_issue:zq-90"] });
+  mergeData(t.id, { lookups: ["jira_get_issue:zq-90", "brain_search:cart"] });
   const after = await sourceGate(t.id);
   assert.doesNotMatch(after ?? "", /ZQ-90/, "a recorded lookup counts as read");
   const h = leadToolHandlers({ taskId: t.id, itemId: t.id, holder: {} });
@@ -152,7 +154,7 @@ test("A5: an oversized brief is cut from the lowest priority; the ticket is neve
   assert.equal(fitBudget("# Ticket small", 7000).cut.length, 0);
   const t = lead("ZQ-5");
   const out = leadPrompt(t.id, "plan", brief, { first: true });
-  assert.match(out, /^<phase_instructions>/);
+  assert.match(out, /^Why you get this message: [^\n]+\n\n<phase_instructions>/);   // 3.10: the reason comes first
 });
 
 // ------------------------------------------------------------------ B1 / B2 / B3 / B4

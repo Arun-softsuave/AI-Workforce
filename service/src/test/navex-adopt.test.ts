@@ -202,6 +202,7 @@ test("handoff gate: with one session per phase the plan and the finish wait for 
     const { recordEvent } = await import("../engine/sessionEvents.js");
     const { PHASES } = await import("../agents/phaseSkills.js");
     for (const s of [...PHASES.plan.required, ...PHASES.build.required]) recordEvent(t.id, "skill_loaded", { ref: s });
+    (await import("../knowledge/research.js")).recordLookup(t.id, "brain_search", { q: "notes" });   // 3.10: the team's notes are searched first
     assert.match(text(await h.request_plan_approval({ summary: "s", plan: "1. Add a notes column" })), /Plan sent for approval/);
     // build phase: finish waits for the build note
     mergeData(t.id, { lead: { phase: "build" } });

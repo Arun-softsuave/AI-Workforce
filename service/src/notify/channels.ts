@@ -6,7 +6,7 @@ import { connectionMeta, isConnected } from "../connectors/registry.js";
 import { teamsPersonal, NOTES_CHAT, AIW_PREFIX, type TpSent } from "../connectors/teamsPersonal.js";
 import { recordSent } from "../intake/teamsMessage.js";
 import { db } from "../core/db.js";
-import type { Channel } from "../core/config.js";
+import { v310On, type Channel } from "../core/config.js";
 import { formatQuestions, formatChoices, type Question } from "../core/questions.js";
 
 export interface Notice {
@@ -81,6 +81,8 @@ export function chatText(n: Notice): string {
  * exactly as before (the reply parser depends on them). Falls back to chatText() when the writer is off or fails.
  */
 export async function writtenChatText(n: Notice): Promise<string> {
+  // 3.10: a question is shown once, in its own words – no rewritten copy above it
+  if (n.questions?.length && !n.approvalId && v310On("questionFormat")) return chatText(n);
   const reply = replyBlock(n);
   const full = (n as Notice & { details?: string }).details;
   const facts = [

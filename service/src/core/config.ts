@@ -89,6 +89,8 @@ export interface Settings {
     v37?: Partial<Record<V37Key, boolean>>;
     /** 3.8: "works like a human" items (all default on) plus numbers: briefTokens, remindAfterH, maxCheckerRounds. */
     v38?: Partial<Record<V38Key, boolean>> & { briefTokens?: number; remindAfterH?: number; maxCheckerRounds?: number };
+    /** 3.10: one switch per part, all on by default */
+    v310?: Partial<Record<V310Key, boolean>>;
     /** 3.9: Teams understanding switches (all on by default), plus inputRoots (extra folders a local path may be in). */
     v39?: Partial<Record<V39Key, boolean>> & { inputRoots?: string[]; limitFallback?: "api-key" | "pause"; keyDailyCapUsd?: number;
       /** 3.9.2: the team memory server every project connects to (default: the plugin's defaults.json); projects.<id>.brain.url overrides. */
@@ -376,6 +378,20 @@ export function v39List(key: string, s?: { workflow?: { v39?: Record<string, unk
   if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
   const v = w?.v39?.[key];
   return Array.isArray(v) ? v.map(String).filter(Boolean) : [];
+}
+
+/**
+ * 3.10: "works like a skilled person using Claude" (workflow.v310.<key>, default true; AIW_V310_OFF=key1,key2 turns some off).
+ * control: stop / change replies / cost; scout: what a ticket depends on; builder: messages from blocks, nothing sent twice;
+ * driver: the next message fits the situation; askGate: a question only when a person is needed; questionFormat; toolMenu; contextView.
+ */
+export type V310Key = "control" | "scout" | "builder" | "driver" | "askGate" | "questionFormat" | "toolMenu" | "contextView";
+export const V310_KEYS: V310Key[] = ["control", "scout", "builder", "driver", "askGate", "questionFormat", "toolMenu", "contextView"];
+export function v310On(key: V310Key, s?: { workflow?: { v310?: Record<string, unknown> } }): boolean {
+  if ((process.env.AIW_V310_OFF ?? "").split(",").map((x) => x.trim()).includes(key)) return false;
+  let w = s?.workflow;
+  if (!w) { try { w = loadSettings().workflow as any; } catch { w = undefined; } }
+  return w?.v310?.[key] !== false;
 }
 
 /** 3.5: "quick" (default) or "full" – see workflow.localCi. */

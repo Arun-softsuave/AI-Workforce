@@ -96,16 +96,19 @@ main{min-width:0;padding-block:20px 48px;padding-left:max(16px,env(safe-area-ins
 
 /* Needs you */
 .needs{background:var(--you-bg);border:1px solid var(--you-line);border-radius:12px;padding:6px}
-.need{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;background:var(--surface);border-radius:9px;padding:12px 14px}
+/* the buttons sit UNDER the text: an answer can be a whole sentence, and beside the text it squeezed the text to one letter per line */
+.need{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 14px;align-items:start;background:var(--surface);border-radius:9px;padding:12px 14px}
 .need+.need{margin-top:6px}
 .need .ic{width:34px;height:34px;border-radius:9px;background:var(--you-bg);color:var(--you);display:grid;place-items:center}
 .need .ic svg{width:18px;height:18px}
 .need .t{font-weight:600;overflow-wrap:anywhere}
 .need .d{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
-.need .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.need .more summary{color:var(--accent);font-weight:500;font-size:13px;cursor:pointer}
+.need .more>div{margin-top:6px;font-weight:400;font-size:13.5px;white-space:pre-line}
+.need .acts{grid-column:2;display:flex;gap:6px;flex-wrap:wrap;min-width:0}
 .need .answer{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap}
 .need .answer textarea{flex:1 1 240px;min-height:38px;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--fg);resize:vertical}
-.opt{border:1px solid var(--line);background:var(--surface);border-radius:7px;padding:4px 10px;font-size:13px;text-align:left}
+.opt{max-width:100%;overflow-wrap:anywhere;border:1px solid var(--line);background:var(--surface);border-radius:7px;padding:4px 10px;font-size:13px;text-align:left}
 .opt.rec{border-color:var(--you);color:var(--you);font-weight:600}
 .opt:hover{background:var(--surface-2)}
 .empty{padding:18px;text-align:center;color:var(--muted);background:var(--surface);border-radius:9px}
@@ -261,8 +264,7 @@ td .sub{display:block;color:var(--muted);font-size:12.5px}
   .mobile-only{display:inline-flex!important}
   .strip{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stat{border-bottom:1px solid var(--line)}
-  .need{grid-template-columns:auto minmax(0,1fr)}
-  .need .acts{grid-column:1/-1;justify-content:flex-start}
+  .need .acts{grid-column:1/-1}
   .kv{grid-template-columns:1fr 1fr}
   .top h1{font-size:20px}
 }
@@ -289,5 +291,9 @@ td .sub{display:block;color:var(--muted);font-size:12.5px}
 .need .qform legend{font-weight:600;padding:0 4px;font-size:13px}
 .need .qform .chip{display:inline-flex;gap:5px;align-items:center;font-size:13px;cursor:pointer}
 .need .qform .chip small{color:var(--muted,#888)}
+.need .qform .chip.opt{flex:1 1 100%;white-space:normal;align-items:flex-start}
+.need .qform .chip .fx{display:block}
 .need .qform input.own{flex:1 1 100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
 .need .qform .row{display:flex;gap:6px}
+
+.ctxsteps{list-style:none;padding:0;margin:4px 0}.ctxsteps summary{cursor:pointer;padding:3px 0}.ctxline{overflow-wrap:anywhere;margin:2px 0 2px 16px;white-space:pre-wrap}

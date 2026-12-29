@@ -184,6 +184,16 @@
     return '<div class="stat"><span class="k">Knowledge page</span><span class="v"><span class="dot ' + (k.upToDate ? 'ok' : 'you') + '"></span>' + (k.upToDate ? 'Published' : 'Changed') + '</span><span class="s">' + sub + '</span></div>';
   }
 
+  /** A long question: its start, and the whole text behind "Show all" (stays open over live updates), so the next cards stay in sight. */
+  S.moreOpen = {};
+  function longText(key, text) {
+    var t = String(text || '');
+    if (t.length <= 360) return esc(t);
+    var cut = t.slice(0, 280).replace(/\s+\S*$/, '');
+    return esc(cut) + '… <details class="more" data-more="' + esc(key) + '"' + (S.moreOpen[key] ? ' open' : '') + '><summary>Show all</summary><div>' + esc(t) + '</div></details>';
+  }
+  document.addEventListener('toggle', function (e) { var k = e.target.getAttribute && e.target.getAttribute('data-more'); if (k) S.moreOpen[k] = e.target.open; }, true);
+
   function needsHtml() {
     var list = needs();
     if (!list.length) return '<div class="needs"><div class="empty">Nothing needs you right now. Agents will ask here and in Teams.</div></div>';
@@ -194,10 +204,12 @@
       }).join('');
       if (n.freeText) opts += '<button class="opt" type="button" data-need="' + esc(n.id) + '" data-i="free">' + (n.options && n.options.length ? 'Something else' : 'Answer') + '</button>';
       // several questions: one answer per question, each with its own options (same answer path as Teams)
+      var one = n.questions && n.questions.length === 1 ? n.questions[0] : null;
+      if (one && n.answerAll && (one.multi || (one.effects && one.effects.length))) opts = '<button class="opt rec" type="button" data-need="' + esc(n.id) + '" data-i="qs">See the ' + one.options.length + ' options</button>' + (n.options || []).slice(one.options.length).map(function (o, i) { return '<button class="opt" type="button" data-need="' + esc(n.id) + '" data-i="' + (i + one.options.length) + '">' + esc(o.label) + '</button>'; }).join('');
       if (n.answerAll && n.questions && n.questions.length > 1) opts = '<button class="opt rec" type="button" data-need="' + esc(n.id) + '" data-i="qs">Answer the ' + n.questions.length + ' questions</button>' + opts.replace(/<button[^>]*data-i="\d+"[^>]*>Answer the questions<\/button>/, '');
-      var qlist = n.questions && n.questions.length > 1 ? '<ol class="qlist">' + n.questions.map(function (q) { return '<li>' + esc(q.question) + '</li>'; }).join('') + '</ol>' : '';
+      var qlist = n.questions && n.questions.length > 1 ? '<ol class="qlist">' + n.questions.map(function (q, i) { return '<li>' + longText(n.id + '#' + i, q.question) + '</li>'; }).join('') + '</ol>' : '';
       return '<div class="need" data-need-row="' + esc(n.id) + '"><div class="ic">' + svg(icon, 18) + '</div>' +
-        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button> · ' + esc(n.title) + '</div><div class="d">' + esc(n.detail) + '</div>' + qlist + '</div>' +
+        '<div style="min-width:0"><div class="t"><button class="link mono" type="button" data-open="' + esc(n.taskId) + '">' + esc(n.ref) + '</button> · ' + longText(n.id, n.title) + '</div><div class="d">' + esc(n.detail) + '</div>' + qlist + '</div>' +
         '<div class="acts">' + opts + '</div></div>';
     }).join('') + '</div>';
   }
@@ -450,7 +462,10 @@
     var led = (c.ledger || []).slice(0, 15).map(function (l) { return '<li>' + esc(l.target) + ' ' + esc(l.action) + ' <span class="mono">' + esc(l.ref || '') + '</span> – ' + esc(l.result) + '</li>'; }).join('');
     // 3.9 (T9): what you sent in Teams for this ticket, and whether the session read it
     var ins = (c.userInputs || []).map(function (x) { return '<li>' + (x.kind === 'text_note' ? '• ' : x.state === 'read' ? '✓ ' : x.state === 'skipped' ? '↷ ' : '✗ ') + esc(x.label) + (x.kind !== 'text_note' && x.target ? ' <span class="mono">' + esc(x.target) + '</span>' : '') + (x.why ? ' <span class="muted">– skipped: ' + esc(x.why) + '</span>' : '') + (x.check && !x.check.ok ? ' <span class="muted">– ⚠️ ' + esc(x.check.detail) + '</span>' : '') + '</li>'; }).join('');
+    // 3.10: what Claude was told and why, in order
+    var tl = (c.timeline || []).map(function (r) { return '<li><details><summary>' + esc(hhmm(r.at)) + ' · ' + esc(r.title) + (r.tokens ? ' <span class="muted">~' + Number(r.tokens) + ' tokens</span>' : '') + '</summary>' + (r.detail || []).map(function (x) { return '<div class="muted ctxline">' + esc(x) + '</div>'; }).join('') + (r.file ? '<div class="mono ctxline">context/prompts/' + esc(r.file) + '</div>' : '') + '</details></li>'; }).join('');
     return '<div><div class="lbl">Context given to Claude</div>' +
+      (tl ? '<div class="muted">Step by step (open a line for its content)</div><ul class="ctxsteps">' + tl + '</ul>' : '') +
       (ins ? '<div class="muted">Your inputs (from Teams)</div><ul>' + ins + '</ul>' : '') +
       (src ? '<div class="muted">Required sources</div><ul>' + src + '</ul>' : '<div class="muted">No required sources recorded.</div>') +
       '<div class="muted">Skills per phase</div><ul>' + ph + '</ul>' +
@@ -517,9 +532,11 @@
     var div = document.createElement('div'); div.className = 'answer qform';
     div.innerHTML = need.questions.map(function (q, qi) {
       var chips = (q.options || []).map(function (o, oi) {
-        return '<label class="chip"><input type="radio" name="q' + qi + '" value="' + (oi + 1) + '"' + (oi === 0 ? ' checked' : '') + '> ' + esc(o) + (oi === 0 ? ' <small>(recommended)</small>' : '') + '</label>';
+        var pick = oi === 0 && !q.noPick && !/\[\s*drops?\s*:/i.test(o);
+        var fx = (q.effects || [])[oi];
+        return '<label class="chip opt"><input type="' + (q.multi ? 'checkbox' : 'radio') + '" name="q' + qi + '" value="' + (oi + 1) + '"' + (pick ? ' checked' : '') + '> <span>' + esc(o) + (pick ? ' <small>(recommended)</small>' : '') + (fx ? '<small class="fx">' + esc(fx) + '</small>' : '') + '</span></label>';
       }).join('');
-      return '<fieldset class="q"><legend>' + (qi + 1) + '. ' + esc(q.question) + '</legend>' + chips +
+      return '<fieldset class="q"><legend>' + (qi + 1) + '. ' + (q.title ? '<b>' + esc(q.title) + '</b><br>' : '') + esc(q.question) + '</legend>' + (q.why ? '<div class="muted">Why I ask: ' + esc(q.why) + '</div>' : '') + chips +
         '<input type="text" class="own" data-q="' + qi + '" placeholder="' + (chips ? 'Or write your own answer' : 'Your answer (empty = you decide)') + '"></fieldset>';
     }).join('') + '<div class="row"><button class="btn sm primary" type="button" data-send="1">Send answers</button><button class="btn sm" type="button" data-cancel="1">Cancel</button></div>';
     row.appendChild(div);
@@ -528,8 +545,7 @@
       var answers = need.questions.map(function (q, qi) {
         var own = div.querySelector('input.own[data-q="' + qi + '"]').value.trim();
         if (own) return own;
-        var r = div.querySelector('input[name="q' + qi + '"]:checked');
-        return r ? r.value : '';
+        return Array.prototype.map.call(div.querySelectorAll('input[name="q' + qi + '"]:checked'), function (r) { return r.value; }).join(', ');
       });
       var btn = e.currentTarget; btn.disabled = true;
       api('POST', need.answerAll.path, Object.assign({}, need.answerAll.body, { answers: answers })).then(function (r) {

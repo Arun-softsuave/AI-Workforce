@@ -173,7 +173,7 @@ export async function claudeFix(ctx: StepCtx): Promise<StepResult | null> {
   const o = r.outcome;
   if (o?.kind === "ask" && (o.questions ?? []).length) {
     ctx.save({ claudeFix: { ...(d.claudeFix ?? {}), lead: lead.id, part: part.id, partHead: G.headSha(pwt), asked: o.questions } });
-    return { status: "need_info", questions: (o.questions as string[]).map((q) => ({ question: q, options: [] })), context: `While fixing PR #${d.fix?.num}` };
+    return { status: "need_info", questions: (o.questions as any[]).map((q) => (typeof q === "string" ? { question: q, options: [] } : { ...q, options: q.options ?? [] })), context: `While fixing PR #${d.fix?.num}` };
   }
   if (!r.ok || o?.kind !== "finish") return fallback(r.error ? `the session's fix turn failed: ${truncate(r.error, 160)}` : "the session ended without finishing");
 

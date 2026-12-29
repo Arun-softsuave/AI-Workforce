@@ -3,6 +3,7 @@ import { newId, nowIso, safeJson, sha256 } from "../core/util.js";
 import { chainOf, precedenceOf, type DirectiveScope } from "../policy/directives.js";
 import { fireShare } from "../brain/shared/hook.js";
 import { noteRead } from "../brain/shared/gate.js";
+import { v310On } from "../core/config.js";
 
 /**
  * The decision log (W11 step 1, O4): every question that was answered – by you, by the knowledge agent with
@@ -105,6 +106,8 @@ export function findDecision(itemId: string | undefined | null, question: string
   }
   // O4: the same question in other words ("Show cancelled orders?" / "Should cancelled orders be shown in the list?") –
   // most of its meaningful words in common with an answered one in the same scopes (no model call)
+  // 3.10: a merely similar question is a hint for the question gate (similarDecisions), never an answer
+  if (v310On("askGate")) return sharedAnswer(itemId, question, key);
   const mine = keyWords(question);
   if (mine.size < 2) return undefined;
   for (const s of scopesOf(itemId)) {
@@ -120,6 +123,17 @@ export function findDecision(itemId: string | undefined | null, question: string
     if (best) return row2d(best.r);
   }
   return sharedAnswer(itemId, question, key);
+}
+
+/** 3.10: earlier decisions in the item's scopes that share most of their words with this question – hints, not answers. */
+export function similarDecisions(itemId: string | undefined | null, question: string, max = 3): Decision[] {
+  const mine = keyWords(question);
+  if (mine.size < 2) return [];
+  return decisionsFor(itemId).map((d) => {
+    const theirs = keyWords(d.question);
+    const common = [...mine].filter((w) => theirs.has(w)).length;
+    return { d, score: common >= 2 ? common / Math.max(mine.size, theirs.size) : 0 };
+  }).filter((x) => x.score >= 0.4).sort((a, b) => b.score - a.score).slice(0, max).map((x) => x.d);
 }
 
 /**

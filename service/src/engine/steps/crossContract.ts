@@ -313,7 +313,7 @@ async function askTheirSide(ctx: StepCtx, t: Task, theirs: (SideIssue & { with: 
       } else if (!asked && S.clarifyRoundsLeft(t, ctx.settings) > 0) {
         ctx.save({ crossContract: { ...state, asked: { ...(state.asked ?? {}), [otherId]: { at: new Date().toISOString() } } } });
         return { status: "need_info", context: `Checking this change against ${xs[0].with} (a teammate's ticket in ${other?.project_id ?? "another repository"})`,
-          questions: [{ question: `${xs[0].with} does not match this change: ${truncate(text.join(" · "), 500)}. What now?`, options: [`Wait for ${xs[0].with} to change it`, "Change it on our side", "Accept it as it is"] }] };
+          questions: [{ mustAsk: true, question: `${xs[0].with} does not match this change: ${truncate(text.join(" · "), 500)}. What now?`, options: [`Wait for ${xs[0].with} to change it`, "Change it on our side", "Accept it as it is"] }] };
       }
     } else if (!sent.includes(sig)) {
       // the plugin's own ticket: its PR gets a fix with the request (like a fix in another repository, prFix.ts); else its next build reads it

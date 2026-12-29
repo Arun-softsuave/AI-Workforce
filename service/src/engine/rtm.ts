@@ -19,6 +19,8 @@ export interface RtmRow {
   kind: RtmKind;
   /** the acceptance criteria that prove this row (their exact text) */
   criteria: string[];
+  /** 3.10: ids of the sources that decided this row (scout / required sources) */
+  sources?: string[];
   /** the lead proposes to leave it out – only the user can accept that */
   outOfScope?: boolean;
   why?: string;
@@ -41,7 +43,7 @@ export function cleanRtm(raw: unknown): { rows: RtmRow[]; errors: string[] } {
     seen.add(id);
     const k = String((r as any)?.kind ?? "other").trim() as RtmKind;
     const criteria = (Array.isArray((r as any)?.criteria) ? (r as any).criteria : []).map((c: unknown) => String(c ?? "").trim()).filter(Boolean);
-    rows.push({ id, text, kind: KINDS.includes(k) ? k : "other", criteria, ...((r as any)?.out_of_scope || (r as any)?.outOfScope ? { outOfScope: true } : {}), ...((r as any)?.why ? { why: String((r as any).why).trim() } : {}) });
+    rows.push({ id, text, kind: KINDS.includes(k) ? k : "other", criteria, ...(Array.isArray((r as any)?.sources) && (r as any).sources.length ? { sources: (r as any).sources.map((x: unknown) => String(x ?? "").trim()).filter(Boolean).slice(0, 12) } : {}), ...((r as any)?.out_of_scope || (r as any)?.outOfScope ? { outOfScope: true } : {}), ...((r as any)?.why ? { why: String((r as any).why).trim() } : {}) });
   }
   return { rows, errors };
 }

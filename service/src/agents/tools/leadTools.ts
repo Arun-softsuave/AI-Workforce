@@ -5,7 +5,8 @@ import { outlineText, section as mdSection } from "../../knowledge/outline.js";
 import { latestHandoff, writeHandoff, HANDOFF_MAX_CHARS, type HandoffPhase } from "../../knowledge/handoff.js";
 import { getTask, mergeData, type Task } from "../../engine/tasks.js";
 import { truncate } from "../../core/util.js";
-import { loadSettings, judgmentOn, getProject, v37On, v38On, v39On, type Settings } from "../../core/config.js";
+import { loadSettings, judgmentOn, getProject, v37On, v38On, v39On, v310On, type Settings } from "../../core/config.js";
+import { normaliseQuestions } from "../../core/questions.js";
 import { diskWatch } from "../../engine/preflight.js";
 import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engine/rtm.js";
 
@@ -18,9 +19,11 @@ import { rtmGaps as rtmGapsSync, cleanRtm, saveRtm, rtmBlock } from "../../engin
 export const LEAD_SERVER = "aiw_lead";
 
 export interface LeadOutcome {
-  kind: "ask" | "plan" | "finish";
+  kind: "ask" | "plan" | "finish" | "wait" | "stuck";
+  /** wait / stuck: what is in the way */
+  reason?: string;
   /** Each question with its options (the recommended one first); options may be empty. */
-  questions?: { question: string; options: string[]; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" }[];
+  questions?: { question: string; options: string[]; title?: string; effects?: string[]; multi?: boolean; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" }[];
   summary?: string;
   plan?: string;
   criteria?: { criterion: string; evidence: string }[];
@@ -55,7 +58,7 @@ export interface LeadToolsOpts {
 /** The design document section the plan is written into (the document has no "Plan" section; "Approach" is it). */
 export const PLAN_SECTION = "Approach";
 
-const TOOL_NAMES = ["source_skip", "ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation", "brain_search"] as const;
+const TOOL_NAMES = ["source_skip", "ask_user", "requirements_map", "request_plan_approval", "goldfish_review", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_read", "design_doc_update", "handoff_note", "brain_note", "save_code_note", "finish", "send_teams", "queue_change", "ci_checks", "ci_checks_result", "accept_failures", "request_info", "flag_situation", "brain_search", "need_source"] as const;
 
 /** 3.1: request_info needs judgment.missingInfo, flag_situation judgment.situations (false = the tool is not offered). */
 function toolOn(name: string, s: Settings = loadSettings()): boolean {
@@ -65,6 +68,7 @@ function toolOn(name: string, s: Settings = loadSettings()): boolean {
   if (name === "request_info") return judgmentOn("missingInfo", s);
   if (name === "flag_situation") return judgmentOn("situations", s);
   if (name === "brain_search") return v39On("brainTickets", s);
+  if (name === "need_source") return v310On("scout", s);
   return true;
 }
 
@@ -185,12 +189,15 @@ export async function skillGate(taskId: string, phase: import("../phaseSkills.js
   return P.skillGateText(phase, P.missingSkills(phase, E.skillsLoaded(taskId)));
 }
 
-export function cleanQuestions(xs: unknown): { question: string; options: string[] }[] {
+export function cleanQuestions(xs: unknown): import("../../engine/askLadder.js").AskQ[] {
   if (!Array.isArray(xs)) return [];
   return xs.map((x: any) => {
     if (typeof x === "string") return { question: x.trim(), options: [] };
-    const options = Array.isArray(x?.options) ? x.options.map((o: unknown) => String(o ?? "").trim()).filter(Boolean).slice(0, 4) : [];
-    const q: { question: string; options: string[]; why?: string; checked?: string[]; recommendation?: string; scope?: "ticket" | "project" } = { question: String(x?.question ?? "").trim(), options };
+    const n = normaliseQuestions([{ ...x, question: String(x?.question ?? "") }])[0];
+    const q: import("../../engine/askLadder.js").AskQ = { question: String(x?.question ?? "").trim(), options: n?.options ?? [] };
+    if (n?.title) q.title = n.title;
+    if (n?.effects) q.effects = n.effects;
+    if (n?.multi) q.multi = true;
     if (typeof x?.why_it_matters === "string" && x.why_it_matters.trim()) q.why = x.why_it_matters.trim();
     if (Array.isArray(x?.checked)) q.checked = x.checked.map((c: unknown) => String(c ?? "").trim()).filter(Boolean).slice(0, 10);
     if (typeof x?.recommendation === "string" && x.recommendation.trim()) q.recommendation = x.recommendation.trim();
@@ -279,6 +286,12 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const id = String(args?.id ?? "").trim();
       const why = String(args?.why ?? "").trim();
       if (!id || !why) return reply("source_skip needs the source id and why.");
+      // 3.10: a service that is down is waited for – never planned around
+      if (o.phase?.() === "plan") {
+        const t0 = getTask(itemId);
+        const down = t0 ? (await (await import("../../engine/sourceLedger.js")).sourcesDown(t0).catch(() => [])) : [];
+        if (down.length) { o.holder.outcome = { kind: "wait", reason: `${[...new Set(down.map((d) => d.provider))].join(" and ")} cannot be reached; the plan needs ${down.map((d) => d.label).join(", ")}` }; return reply("That source cannot be opened because its service is down. The ticket waits for it and you are resumed then. End your turn now."); }
+      }
       const E = await import("../../engine/sessionEvents.js");
       E.recordEvent(itemId, "source_skip", { ref: id, detail: why.slice(0, 300), phase: o.phase?.() });
       return reply(`Skipped ${id}: ${why}. It is listed in the plan message.`);
@@ -287,6 +300,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
     async ask_user(args: any) {
       const questions = cleanQuestions(args?.questions);
       if (!questions.length) return reply("ask_user needs at least one question. Nothing was recorded.");
+      if (v310On("questionFormat") && questions.length > 4) return reply("ask_user takes at most 4 questions at a time. Keep the ones where a wrong guess costs most; decide the small ones yourself (say so in the design document's Decisions). Nothing was recorded.");
       if (questions.length > 8) return reply("ask_user takes at most 8 questions – merge or drop some. Nothing was recorded.");
       // 3.8 (C1): the ask ladder – a question says what was already checked, why it matters and what you recommend
       const A = await import("../../engine/askLadder.js");
@@ -406,6 +420,7 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
       const t = getTask(taskId);
       if (!t) return reply("No ticket.");
       const { partsOf } = await import("../../engine/tasks.js");
+      (await import("../../knowledge/research.js")).recordLookup(itemId, "brain_search", { q });
       const projects = [...new Set([t.project_id, ...partsOf(t.id).map((p) => p.project_id)])];
       const K = await import("../../brain/shared/knowledge.js");      // 3.9.4 (B1): the one read gateway
       const { formatNotes } = await import("../../brain/shared/reader.js");
@@ -415,6 +430,13 @@ export function leadToolHandlers(o: LeadToolsOpts): Record<string, (args: any) =
         if (notes.length) out.push(`${projects.length > 1 ? `${pid}:\n` : ""}${formatNotes(notes)}`);
       }
       return reply(out.length ? `${out.join("\n\n")}\n("(not agreed)" = still open in the team; ask before relying on it.)` : `Nothing in the team's notes about "${q}".`);
+    },
+
+    /** 3.10: the session found something else this ticket depends on – it joins the must-open list. */
+    async need_source(args: any) {
+      const what = String(args?.what ?? "").trim(), why = String(args?.why ?? "").trim();
+      if (!what || !why) return reply("need_source needs what (a ticket key, a Figma link, document#heading or a file) and why.");
+      return reply((await import("../../engine/contextNeeds.js")).addNeed(itemId, what, why));
     },
 
     async brain_note(args: any) {
@@ -677,17 +699,22 @@ function withInbox(taskId: string, r: Reply): Reply {
   return { content: [...r.content.slice(0, -1), { type: "text", text: `${r.content[r.content.length - 1]?.text ?? ""}${extra}` }] };
 }
 
+/** 3.10 (part 6): the tools every ticket uses, there from the first call; the others are found by tool search when needed. */
+export const ALWAYS_LOADED = new Set(["ask_user", "request_plan_approval", "finish", "requirements_map", "goldfish_review", "design_doc_outline", "design_doc_section", "design_doc_update", "handoff_note", "brain_search", "source_skip", "need_source", "ci_checks", "report_progress", "send_teams"]);
+
 /** In-process MCP server (Claude Agent SDK) with the lead tools for one ticket session. */
 export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   const h = leadToolHandlers(o);
   return createSdkMcpServer({
     name: LEAD_SERVER, version: "1.0.0",
-    tools: [
-      tool("ask_user", "Ask the user questions only they can answer (1-8), all at once. Then END YOUR TURN; you are resumed with the answers.",
+    tools: ([
+      tool("ask_user", "Ask the user questions only they can answer (1-4), all at once. Not for facts you can look up, broken tools (they are repaired for you) or small choices you can change later (decide and note them). Then END YOUR TURN; you are resumed with the answers.",
         { questions: z.array(z.object({
             question: z.string().describe("One short, self-contained question"),
-            options: z.array(z.string()).max(4).optional().describe("2-4 answers to choose from, your recommended one FIRST"),
+            title: z.string().optional().describe("3-6 words"),
+            options: z.array(z.union([z.string(), z.object({ label: z.string(), effect: z.string().describe("What happens when this is chosen") })])).max(4).optional().describe("2-4 answers to choose from, your recommended one FIRST, each with what it leads to"),
+            multi: z.boolean().optional().describe("true when several options can be chosen together"),
           why_it_matters: z.string().optional().describe("What a wrong guess would cost (skill aiw-ask)"),
           checked: z.array(z.string()).optional().describe("Where you already looked: ticket, linked tickets, product document, Figma, code, git history, Brain, sibling tickets - at least two"),
           recommendation: z.string().optional().describe("Your pick and why, in one line"),
@@ -701,6 +728,7 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
             text: z.string().describe("The ticket's own words for this line"),
             kind: z.enum(["use_case", "ui", "edge_case", "rule", "design", "data", "other"]).describe("What kind of line it is"),
             criteria: z.array(z.string()).describe("The acceptance criteria that prove it (exact text; the same criterion may serve several rows)"),
+            sources: z.array(z.string()).optional().describe("Ids of the sources that decided this row (from Must open / Required sources), e.g. past:ABC-1"),
             out_of_scope: z.boolean().optional().describe("true = you propose to leave it out (needs the user's acceptance)"),
             why: z.string().optional().describe("Why it is left out"),
           })).min(1) }, h.requirements_map),
@@ -713,6 +741,8 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         {}, h.goldfish_review),
       tool("brain_note", "Save one durable project fact or lesson to the repository's Brain (unverified until the team confirms). Not for ticket-only details.",
         { kind: z.enum(["overview", "architecture", "standards", "decisions", "glossary", "lesson"]), text: z.string().describe("One or two sentences"), repository: z.string().optional().describe("The repository it is about (needed when the ticket has several)") }, h.brain_note),
+      ...(toolOn("need_source") ? [tool("need_source", "You found something else this ticket depends on (another ticket, a design frame, a document section, a file): it joins the must-open list, so it cannot be forgotten.",
+        { what: z.string().describe("A ticket key, a Figma link, document#heading, or a file path"), why: z.string().describe("What it decides for this ticket, in one line") }, h.need_source)] : []),
       ...(toolOn("brain_search") ? [tool("brain_search", "Search what the team decided (shared brain: Teams, Slack, call transcripts, earlier tickets) - decisions, requirements, answers, owners, dates. Check it before ask_user.",
         { q: z.string().describe("Words to search for, e.g. 'refund limit'") }, h.brain_search, { annotations: { readOnlyHint: true } })] : []),
       tool("save_code_note", "Save what is known about the relevant code of one repository (files, lines, how it works). Later turns and fixes start from it; files that change are flagged.",
@@ -755,6 +785,6 @@ export async function createLeadToolsServer(o: LeadToolsOpts): Promise<any> {
         { repo: z.string().describe("Repository name"),
           tests: z.array(z.string()).describe("The failing test ids the user accepted (as ci_checks listed them)"),
           reason: z.string().describe("Why, in the user's terms (e.g. 'fails only with this computer's test database; GitHub CI uses its own')") }, h.accept_failures)] : []),
-    ],
+    ] as any[]).map((t: any) => (ALWAYS_LOADED.has(t.name) ? { ...t, _meta: { ...(t._meta ?? {}), "anthropic/alwaysLoad": true } } : t)),
   });
 }

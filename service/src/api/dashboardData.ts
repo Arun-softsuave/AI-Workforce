@@ -1,7 +1,7 @@
 import { slotPlan } from "../kernel/slots.js";
 import { phaseCost } from "../engine/budget.js";
 import { db, getMeta } from "../core/db.js";
-import { loadSettings } from "../core/config.js";
+import { loadSettings, v310On } from "../core/config.js";
 import { safeJson } from "../core/util.js";
 import { readRuntime, VERSION } from "../core/runtime.js";
 import { pageState } from "../knowledge/pageState.js";
@@ -210,7 +210,7 @@ export interface NeedItem {
   id: string; kind: "question" | "start" | "approval" | "problem"; taskId: string; ref: string; title: string; detail: string;
   options: Action[]; recommended?: number; freeText?: Action; at: string;
   /** Every question with its own options (the dashboard shows one answer box per question; the first option is recommended). */
-  questions?: { question: string; options: string[] }[];
+  questions?: import("../core/questions.js").Question[];
   /** Posting {answers: string[]} here answers every question at once – the same path as a Teams reply. */
   answerAll?: Action;
 }
@@ -238,11 +238,11 @@ export function needsYou(): NeedItem[] {
       const one = qs.length === 1 ? qs[0] : undefined;
       out.push({
         ...base, id: `q:${t.id}`, kind: "question",
-        title: one ? one.question : qs.length ? `${qs.length} questions` : "A question for you",
-        detail: one ? short(t.title ?? "") : short(qs.map((q, i) => `${i + 1}. ${q.question}`).join("  ")),
+        title: one ? (one.title ? `${one.title} – ${one.question}` : one.question) : qs.length ? `${qs.length} questions` : "A question for you",
+        detail: one ? short(one.why ? `Why: ${one.why}` : t.title ?? "", one.why ? 400 : undefined) : short(qs.map((q, i) => `${i + 1}. ${q.question}`).join("  ")),
         options: actionsFor(t),
-        recommended: one?.options.length ? 0 : undefined,
-        questions: qs.map((q) => ({ question: q.question, options: q.options })),
+        recommended: one?.options.length && !one.noPick ? 0 : undefined,
+        questions: qs,
         answerAll: answerAllAction(t.id),
       });
     } else if (t.state === "AWAITING_START") {
@@ -278,7 +278,7 @@ export function needsYou(): NeedItem[] {
     out.push({
       taskId: t.id, ref: refOf(t), at: j.at, id: `jq:${j.jobId}`, kind: "question",
       title: qs.length === 1 ? qs[0].question : `${qs.length} questions`, detail: short(`${j.type.replace(/_/g, " ")} on ${refOf(t)}`),
-      options: [], questions: qs.map((q) => ({ question: q.question, options: q.options })), answerAll: answerAllAction(t.id),
+      options: [], questions: qs, answerAll: answerAllAction(t.id),
     });
   }
   // the assistant's open choice in Teams ("together or side by side?") – answered here like a reply in Teams
@@ -891,6 +891,8 @@ export async function itemContext(id: string) {
   return {
     sources: required.map((r) => ({ id: r.id, label: r.label, state: skipped.has(r.id) ? "skipped" : unread.has(r.id) ? "missing" : "read", why: skipped.get(r.id) })),
     phases: (["plan", "build", "fix"] as const).map((ph) => ({ phase: ph, required: P.PHASES[ph].required, loaded: P.PHASES[ph].required.filter((x) => loaded.has(x)) })),
+    // 3.10 (part 7): in order – every message with its reason and blocks, the driver's choices, the questions that were stopped
+    timeline: v310On("contextView") ? E.contextTimeline(t.id) : [],
     skills: a.skills, prompts: a.prompts, compactions: a.compactions, cleared: a.cleared, helperReports: a.helperReports, reopened: a.reopened,
     // 3.9.4 (B6): the brain notes each brief was built from
     brainNotes: a.brainNotes,

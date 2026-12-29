@@ -145,7 +145,8 @@ export class KeySpendMeter {
   private seenIds = new Set<string>();
   stopped = false;
   private readonly base: number;
-  constructor(private price: (model: string, usage: Record<string, number>) => number | undefined, private model: string, now = new Date(), private s?: S) {
+  constructor(private price: (model: string, usage: Record<string, number>) => number | undefined, private model: string, now = new Date(), private s?: S,
+    /** 3.10: what a resumed session had already cost – its result messages report the running total */ private before = 0) {
     this.base = spendToday(now);
   }
   /** This run's cost so far (USD). */
@@ -158,7 +159,7 @@ export class KeySpendMeter {
         this.est += this.price(String(m.message.model || this.model), m.message.usage) ?? 0;
       }
     }
-    if (m?.type === "result" && typeof m.total_cost_usd === "number") this.total = Math.max(this.total, m.total_cost_usd);
+    if (m?.type === "result" && typeof m.total_cost_usd === "number") this.total = Math.max(this.total, m.total_cost_usd - this.before);
     if (!this.stopped && v39On("costGuard", this.s) && this.base + this.costUsd >= keyDailyCap(this.s)) this.stopped = true;
     return this.stopped;
   }

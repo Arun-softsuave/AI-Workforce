@@ -14,7 +14,7 @@ import { parseUntil, untilLabel } from "../core/until.js";
 import { areasFromFiles, overlappingItem, setAreas } from "../engine/overlap.js";
 import "../engine/steps.js";
 import { STEPS, makeAgentCaller, type StepCtx } from "../engine/steps.js";
-import { recordDecision, findDecision } from "../knowledge/decisions.js";
+import { recordDecision, findDecision, similarDecisions } from "../knowledge/decisions.js";
 import { adaptTicket, ADAPT } from "../engine/adapt.js";
 import { runTool, toolPrefs } from "../conductor/tools.js";
 import { ruleIntent } from "../intake/teamsIntent.js";
@@ -122,7 +122,11 @@ test("L2 / B8: a ticket that changes the same files as one being built waits for
 test("O4: a re-worded question that was answered before is not asked again", () => {
   const t = item();
   recordDecision({ scope: "item", scopeId: t.id, question: "Should cancelled orders be shown in the orders list?", answer: "Hide them", source: "user" });
-  assert.equal(findDecision(t.id, "Show cancelled orders in the list?")?.answer, "Hide them");
+  // 3.10: with the question gate a merely similar question is a hint for it, never an answer; without it, as before
+  assert.equal(findDecision(t.id, "Show cancelled orders in the list?"), undefined);
+  assert.equal(similarDecisions(t.id, "Show cancelled orders in the list?")[0]?.answer, "Hide them");
+  process.env.AIW_V310_OFF = "askGate";
+  try { assert.equal(findDecision(t.id, "Show cancelled orders in the list?")?.answer, "Hide them"); } finally { delete process.env.AIW_V310_OFF; }
   assert.equal(findDecision(t.id, "Which currency should refunds use?"), undefined);
 });
 

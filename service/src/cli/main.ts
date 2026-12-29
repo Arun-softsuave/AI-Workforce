@@ -986,6 +986,8 @@ export async function main(argv: string[]): Promise<number> {
             `Context of ${d?.ref ?? sub}`,
             // 3.9 (T9): what you sent in Teams, and whether the session read it
             ...((c.userInputs ?? []).length ? ["Your inputs (from Teams):", ...c.userInputs.map((x: any) => `  ${x.kind === "text_note" ? "•" : x.state === "read" ? "✓" : x.state === "skipped" ? "↷" : "✗"} ${x.label}${x.kind === "text_note" ? "" : ` – ${x.target}`}${x.why ? ` – skipped: ${x.why}` : ""}${x.check && !x.check.ok ? ` – ⚠️ ${x.check.detail}` : ""}`)] : []),
+            // 3.10: what Claude was told and why, in order
+            ...(c.timeline.length ? ["Step by step:", ...c.timeline.flatMap((r: any) => [`  ${r.at.slice(0, 16)} ${r.title}${r.tokens ? ` (~${r.tokens} tokens)` : ""}`, ...r.detail.map((x: string) => `      ${x.replace(/\s+/g, " ").slice(0, 300)}`)])] : []),
             "Required sources:", ...(c.sources.length ? c.sources.map((x: any) => `  ${x.state === "read" ? "✓" : x.state === "skipped" ? "↷" : "✗"} ${x.label}${x.why ? ` – ${x.why}` : ""}`) : ["  (none recorded)"]),
             "Skills per phase:", ...c.phases.map((p: any) => `  ${p.phase}: ${p.required.map((r: string) => `${p.loaded.includes(r) ? "✓" : "✗"} ${r}`).join(", ") || "none"}`),
             "Prompts sent:", ...(c.prompts.length ? c.prompts.map((p: any) => `  ${p.file} (${p.phase ?? ""}, ~${p.tokens ?? 0} tokens)`) : ["  (none)"]),

@@ -1,6 +1,6 @@
 import { truncate, sha256 } from "../core/util.js";
 import { audit, db, getMeta, setMeta } from "../core/db.js";
-import { getProject, judgmentOn, loadSettings, type Settings } from "../core/config.js";
+import { getProject, judgmentOn, loadSettings, v310On, type Settings } from "../core/config.js";
 import { getTask, mergeData, partsOf, type Task } from "./tasks.js";
 import { untrusted } from "../agents/runner.js";
 
@@ -20,7 +20,7 @@ export type FlagMove = typeof FLAG_MOVES[number];
 export interface FlagRequest { what: string; why?: string; move: string; options?: string[] }
 export type FlagOutcome =
   | { kind: "reply"; reply: string }
-  | { kind: "ask"; question: { question: string; options: string[] }; reply: string };
+  | { kind: "ask"; question: { question: string; options: string[]; mustAsk?: boolean }; reply: string };
 
 const SECRET = /(sk-|ghp_|github_pat_|xox[bp]-|AKIA)[A-Za-z0-9_-]{8,}|password\s*[:=]/i;
 
@@ -64,7 +64,7 @@ export async function handleFlag(taskId: string, req: FlagRequest, isFrontend?: 
     if (front.length) {
       // a frontend repository: the screenshots go in the report and the PR – only you can waive them
       record({ asked: true });
-      return { kind: "ask", question: { question: `Skip the screenshots for ${ref}? ${what}${why ? ` (${why})` : ""}`, options: ["Take them", "Skip them"] },
+      return { kind: "ask", question: { question: `Skip the screenshots for ${ref}? ${what}${why ? ` (${why})` : ""}`, options: ["Take them", "Skip them"], mustAsk: true },
         reply: "The screenshots belong to a frontend repository – the question is recorded for the user. End your turn now; you will be resumed with the answer." };
     }
     for (const x of [t, ...parts]) mergeData(x.id, { screenshotsMode: "skip", screenshotsWaived: { by: "lead", why: what, at: new Date().toISOString() } });
@@ -77,7 +77,7 @@ export async function handleFlag(taskId: string, req: FlagRequest, isFrontend?: 
   }
   // stop_ticket: asked, never done alone
   record({ asked: true });
-  return { kind: "ask", question: { question: `Stop ${ref}? ${what}${why ? ` (${why})` : ""}`, options: ["Continue", "Stop it"] },
+  return { kind: "ask", question: { question: `Stop ${ref}? ${what}${why ? ` (${why})` : ""}`, options: ["Continue", "Stop it"], mustAsk: true },
     reply: "The question is recorded for the user. End your turn now. When you are resumed: if the answer is to stop, change no code and call finish with a summary that starts with \"Stopped:\" and the reason; otherwise carry on." };
 }
 
@@ -91,7 +91,7 @@ export interface SituationInput {
   /** an effector step (checkpointed: prepublish, publish…) – read, never retried */
   noRetry?: boolean;
 }
-export interface SituationReading { cause: string; move: "keep" | "retry_once" | "ask_user"; question?: string; options?: string[]; confidence: string; evidence: string }
+export interface SituationReading { cause: string; move: "keep" | "retry_once" | "ask_user" | "repair"; question?: string; options?: string[]; confidence: string; evidence: string }
 export type SituationDecision =
   | { kind: "keep"; reason: string }                                 // today's pause / failure (reason may carry the cause)
   | { kind: "retry"; reason: string; retryAt: string }               // run the same step again once
@@ -100,6 +100,8 @@ export type SituationDecision =
 /** Tests script the reading (the mock model never reads situations – existing tests keep today's texts). */
 let testRun: ((prompt: string) => Promise<any>) | undefined;
 export function setSituationReaderForTests(fn: ((prompt: string) => Promise<any>) | undefined): void { testRun = fn; }
+let repairRun: ((o: { taskId: string; projectId: string; repo: string; problem: string }) => Promise<import("./mechanic.js").MechanicResult>) | undefined;
+export function setSituationRepairForTests(fn: typeof repairRun): void { repairRun = fn; }
 /** The model call to use: the test script, none with the mock model, else the real one. */
 export function situationRunner(s: Settings, real: (prompt: string) => Promise<any>): ((prompt: string) => Promise<any>) | undefined {
   if (testRun) return testRun;
@@ -169,6 +171,17 @@ export async function decideSituation(i: SituationInput, run: (prompt: string) =
   if (r.move === "retry_once") {
     const tried = (i.jobData?.situationRetries ?? {})[i.step] ?? 0;
     if (tried < 1 && !i.noRetry && !NEVER_RETRY.test(i.step)) return { kind: "retry", reason: `Trying ${i.step.replace(/_/g, " ")} once more: ${cause}`, retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString() };
+  }
+  // 3.10: a computer / tool problem is repaired and the step runs again; you hear of it only when a person must act
+  if (r.move === "repair" && String(r.question ?? "").trim() && v310On("driver", s) && !i.noRetry && !NEVER_RETRY.test(i.step) && !((i.jobData?.situationRetries ?? {})[i.step])) {
+    try {
+      const t = getTask(i.item.id), part = partsOf(i.item.id).find((p) => p.worktree);
+      const o = { taskId: i.item.id, projectId: part?.project_id ?? i.item.project_id, repo: part?.worktree ?? t?.worktree ?? getProject(i.item.project_id)?.local?.path ?? "", problem: `${i.reason}\n\nTo repair: ${r.question}`.slice(0, 6000) };
+      const m = repairRun ? await repairRun(o) : await (await import("./mechanic.js")).runMechanic(o);
+      if (m.fixed) return { kind: "retry", reason: `Repaired on this computer (${truncate(m.summary, 200)}) – trying ${i.step.replace(/_/g, " ")} once more`, retryAt: new Date(Date.now() + 1000).toISOString() };
+      const n = m.needsUser[0];
+      if (n) return { kind: "ask", reason: `${i.reason}\n\nIn plain words: ${cause}\n${truncate(n.question, 400)}${n.options?.length ? `\nReply: ${n.options.join(" / ")}` : ""}` };
+    } catch { /* today's handling */ }
   }
   if (r.move === "ask_user" && String(r.question ?? "").trim()) {
     const opts = (Array.isArray(r.options) ? r.options : []).map((o) => String(o ?? "").trim()).filter(Boolean).slice(0, 4);

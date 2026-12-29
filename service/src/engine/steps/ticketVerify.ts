@@ -155,15 +155,28 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
   const fixedNote = prevOpen.length ? J.fixedBlock(prevOpen, heads) : "";
   const checkerTests = v38On("checkerTests", ctx.settings);
   const compact = checkerTests ? await checkerCompact(parts[0]) : undefined;
+  const { gateOn } = await import("../askGate.js");
+  const gated = gateOn(ctx);
   const runOne = async (c: Checker): Promise<Review> => {
     const req = checkerRequest(c, { shared, d, parts, checkerTests, compact, fixedNote });
-    const r = await ctx.agent("ticket-checker", req.prompt, req.opts);
+    let r = await ctx.agent("ticket-checker", req.prompt, req.opts);
+    // 3.10: a checker that did not finish is run again – that says nothing about the code
+    if (!r.ok && gated) r = await ctx.agent("ticket-checker", `${req.prompt}\n\nAn earlier run of this check ended without a result. Go straight to the most important points and give your verdict.`, req.opts);
     if (!r.ok) return cleanReview(c, { verdict: "fail", findings: [{ severity: "major", description: `the ${c} checker could not finish (${String((r as any).error ?? "out of turns")}) – not verified` }] }, heads, rounds + 1);
     return cleanReview(c, r.data, heads, rounds + 1);
   };
   const reviews = await Promise.all(CHECKERS.map(runOne));
   const all = [...(getTask(ctx.task.id)?.data.verifyReviews ?? []), ...reviews].slice(-30);
-  const blocking = blockingFindings(reviews);
+  const found = blockingFindings(reviews);
+  // 3.10: "I had no tool to run it" is not a problem of the code: never a fix round or a question – listed in the PR as not
+  // checked here (GitHub's CI runs the whole suite)
+  const unchecked = gated ? found.filter((f) => J.couldNotCheck(f.description)) : [];
+  const blocking = found.filter((f) => !unchecked.includes(f));
+  if (gated) {
+    const notes = unchecked.map((f) => ({ what: `Not checked independently here: ${truncate(f.description, 220)}`, why: "GitHub's CI runs the full suite on the PR", move: "note", by: "ticket_verify", gap: true, at: new Date().toISOString() }));
+    const kept = (getTask(ctx.task.id)?.data.situations ?? []).filter((s: any) => s.by !== "ticket_verify");
+    if (notes.length || kept.length !== (getTask(ctx.task.id)?.data.situations ?? []).length) ctx.save({ situations: [...kept, ...notes].slice(-30) });
+  }
   if (!blocking.length) {
     ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: null });
     return { status: "ok", note: `independent checks passed (${CHECKERS.join(", ")})` };
@@ -176,9 +189,17 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
     const { v38Num } = await import("../../core/config.js");
     const maxRounds = v38Num("maxCheckerRounds", 6, ctx.settings);
     const history = [...((d.verifyHistory ?? []) as { round: number; findings: OpenFinding[] }[]), { round: rounds + 1, findings: blocking }].slice(-10);
+    // 3.10: at the limit the judge decides first (a new way to fix it, mistaken, or a person) – at most 3 more rounds
+    const stuck = rounds + 1 >= maxRounds ? await J.judgeStuck(ctx, { used: rounds + 1 - maxRounds, max: 3, rounds: rounds + 1, cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!), findings: blocking, ci: evidenceBlock(d, parts) }) : undefined;
+    if (stuck?.verdict === "fix") { ctx.save({ verifyHistory: history }); return sendVerifyFix(ctx, parts, blocking, all, rounds, stuck.why); }
+    if (stuck?.verdict === "wrong" && blocking.every((f) => stuck.dismissed.some((x) => J.sameFinding(x, f.description)))) {
+      ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: null, verifyHistory: history, verifyDismissed: [...(d.verifyDismissed ?? []), ...blocking.map((f) => ({ ...f, by: "judge", why: stuck.why }))] });
+      return { status: "ok", note: `the judge found the remaining findings mistaken (${stuck.why.slice(0, 160)}) – listed in the PR question` };
+    }
     if (rounds + 1 >= maxRounds) {
       ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true, verifyHistory: history });
       return { status: "need_info", context: "Independent checks after the build", questions: [{
+        mustAsk: true, ...(stuck?.why ? { why: stuck.why } : {}),
         question: `The independent checks still find ${blocking.length} problem${blocking.length === 1 ? "" : "s"} after ${rounds + 1} rounds (the limit):\n${lines.slice(0, 12).join("\n")}${reopened.length ? `\n${reopened.length} came back after being reported fixed.` : ""}\nWhat should happen?`,
         options: ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"],
       }] };
@@ -206,11 +227,13 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
         ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking, verifyAsked: true, verifyHistory: history });
         const opts = judge.options?.length ? judge.options : ["Fix them – one more round by the ticket's session", "Accept them – list them in the PR and go on"];
         return { status: "need_info", context: "Independent checks after the build", questions: [{
+          mustAsk: true,
           question: `${judge.question || "The independent checks need your decision."}\n${lines.slice(0, 8).join("\n")}\nMy pick: ${judge.recommendation || opts[0]} – ${judge.why.slice(0, 200)}`,
           options: opts,
         }] };
       }
       ctx.save({ verifyHistory: history });
+      if (gated) return sendVerifyFix(ctx, parts, blocking, all, rounds, judge.why);
     }
     return sendVerifyFix(ctx, parts, blocking, all, rounds);
   }
@@ -225,14 +248,17 @@ export async function ticket_verify(ctx: StepCtx): Promise<StepResult> {
 }
 
 /** The ticket's own session fixes the findings (it wrote the code); the repositories it moved run their final checks again, then the checkers run on the new commits. */
-async function sendVerifyFix(ctx: StepCtx, parts: import("../tasks.js").Task[], blocking: OpenFinding[], all: Review[], rounds: number): Promise<StepResult> {
+async function sendVerifyFix(ctx: StepCtx, parts: import("../tasks.js").Task[], blocking: OpenFinding[], all: Review[], rounds: number, hint?: string): Promise<StepResult> {
   const S = await import("../steps.js");
   const { getTask } = await import("../tasks.js");
   const G = await import("../../git/git.js");
   const lines = verifyLines(blocking);
   const { fixWithSession } = await import("./claudeLead.js");
-  const r = await fixWithSession(ctx.task.id, undefined, `## The independent checkers found problems (round ${rounds + 1})\nThey read the ORIGINAL ticket, the ticket map and your diff. Fix each one (or, for a ticket line you cannot deliver, ask_user whether to leave its row out – never drop it yourself). Run the affected tests, commit, update the ticket map if it changed, then finish.\n${untrusted("verify", lines.join("\n"))}`).catch(() => ({ handled: false } as any));
+  const r = await fixWithSession(ctx.task.id, undefined, `## The independent checkers found problems (round ${rounds + 1})\nThey read the ORIGINAL ticket, the ticket map and your diff. Fix each one (or, for a ticket line you cannot deliver, ask_user whether to leave its row out – never drop it yourself). Run the affected tests, commit, update the ticket map if it changed, then finish.\n${untrusted("verify", lines.join("\n"))}${hint ? `\n\n## What to do differently this time\n${untrusted("judge", hint)}` : ""}`).catch(() => ({ handled: false } as any));
+  // 3.10: the fix needs a person – the question goes through the gate, and this check runs again with the answer
+  if (r?.asked?.length) return { status: "need_info", context: "Fixing what the independent checks found", questions: r.asked };
   ctx.save({ verifyReviews: all, verifyRounds: rounds + 1, verifyOpen: blocking });
+  if (r?.stuck) return { status: "pause", reason: r.stuck };
   if (!r?.handled) return { status: "pause", reason: `The independent checks found ${blocking.length} problem(s) and the ticket's session could not take the fix:\n${lines.slice(0, 8).join("\n")}` };
   for (const p of parts) {
     const fc = getTask(p.id)?.data.finalChecks;

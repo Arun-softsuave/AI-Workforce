@@ -222,8 +222,17 @@ export function liveStep(task: Task, step: string, total: number, phase: "start"
  * When every question was answered earlier, the step simply runs again with those answers (at most twice).
  */
 export async function runWithAskDesk(fn: (ctx: StepCtx) => Promise<import("./steps.js").StepResult>, ctx: StepCtx): Promise<import("./steps.js").StepResult> {
-  let r = await fn(ctx);
-  for (let round = 0; round < 2; round++) {
+  const AG = await import("./askGate.js");
+  const gated = AG.gateOn(ctx);
+  // 3.10: at most 4 questions at a time – the rest of the last batch comes before the step runs again
+  if (gated) {
+    const later: Question[] = getTask(ctx.task.id)?.data.askLater ?? [];
+    if (later.length) { ctx.save({ askLater: later.length > AG.MAX_AT_ONCE ? later.slice(AG.MAX_AT_ONCE) : null }); return { status: "need_info", questions: later.slice(0, AG.MAX_AT_ONCE), context: "The rest of my questions" }; }
+  }
+  const raw: Question[] = getTask(ctx.task.id)?.data.askRaw ?? [];
+  if (raw.length) ctx.save({ askRaw: null });
+  let r: StepResult = raw.length ? { status: "need_info", questions: raw, context: "While fixing a problem" } : await fn(ctx);
+  for (let round = 0; round < (gated ? 6 : 2); round++) {
     if (r.status !== "need_info") break;
     const need = r;
     const K = await import("../brain/shared/knowledge.js");
@@ -245,7 +254,22 @@ export async function runWithAskDesk(fn: (ctx: StepCtx) => Promise<import("./ste
       if (fresh.length) ctx.save({ decided: [...prev, ...fresh.map((a) => ({ ...a, at: new Date().toISOString() }))] });
       logger.info("ask-desk: answered from earlier decisions", { task: ctx.task.id, n: answered.length });
     }
-    if (kept.length) return { ...need, questions: kept };
+    if (kept.length && gated) {
+      const g = await AG.askGate(ctx, kept, need.context);
+      if (answered.length || g.settled.length) logger.info("question gate", { task: ctx.task.id, settled: g.settled.length, ask: g.ask.length });
+      if (g.ask.length) {
+        if (g.ask.length > AG.MAX_AT_ONCE) ctx.save({ askLater: g.ask.slice(AG.MAX_AT_ONCE) });
+        return { ...need, questions: g.ask.slice(0, AG.MAX_AT_ONCE) };
+      }
+    } else if (kept.length) return { ...need, questions: kept };
+    // 3.10: an answer from the decision log reaches the session as an answer (its resume message lists clarifications, not "decided")
+    if (gated && answered.length) {
+      const t = getTask(ctx.task.id)!;
+      const known = new Set((t.data.clarifications ?? []).flatMap((c: any) => c.questions ?? []));
+      const add = answered.filter((a) => !known.has(a.question));
+      if (add.length) ctx.save({ clarifications: [...(t.data.clarifications ?? []), ...add.map((a) => ({ questions: [a.question], answer: `${a.answer} (answered earlier)`, reply: a.answer, by: AG.GATE_BY, gate: "answered", delegated: true, at: new Date().toISOString() }))] });
+      else { const again = need.questions.filter((q) => known.has(q.question)); if (again.length) return { ...need, questions: again }; }
+    }
     r = await fn(ctx);
   }
   return r;

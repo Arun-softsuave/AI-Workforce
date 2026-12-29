@@ -183,6 +183,12 @@ export function usageLimitText(...texts: unknown[]): string | undefined {
   return t;
 }
 
+/** 3.10: the account itself refuses (signed out, disabled, no credit) – sending "carry on" again cannot help, a person must act. */
+export function accountErrorText(text: unknown): string | undefined {
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
+  return t.length < 400 && /organization has disabled Claude|^Invalid API key|OAuth token (has |is )?(expired|revoked|invalid)|please run \/login|^Not logged in|credit balance is too low/i.test(t) ? t : undefined;
+}
+
 // ------------------------------------------------------------------ 3.4.4: one worker budget for the whole computer
 
 /**

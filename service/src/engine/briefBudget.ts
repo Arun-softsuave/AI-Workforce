@@ -3,7 +3,8 @@
  * brief is held to a token budget (lower-priority blocks are cut first, each cut is LISTED with the tool that reads the
  * rest – nothing is cut silently), and the final text is saved for the context audit.
  */
-import { v38On, v38Num } from "../core/config.js";
+import { v38On, v38Num, v310On } from "../core/config.js";
+import { composeMessage } from "./contextBuilder.js";
 import { phaseBlock, type Phase } from "../agents/phaseSkills.js";
 import { estTokens, savePrompt } from "./sessionEvents.js";
 
@@ -67,6 +68,7 @@ export function fitBudget(text: string, budget: number): { text: string; cut: { 
 
 /** The prompt a lead session really gets: phase instructions + budget, saved for the audit. */
 export function leadPrompt(taskId: string, phase: Phase, text: string, o: { first: boolean; sessionId?: string }): string {
+  if (v310On("builder")) return composeMessage(taskId, phase, text, o);
   let out = text;
   const pb = phaseBlock(phase);
   if (pb && !out.includes("<phase_instructions>")) out = `${pb}\n\n${out}`;

@@ -1,4 +1,6 @@
 import path from "node:path";
+import fs from "node:fs";
+import { v310On } from "../core/config.js";
 import { isProtectedBranch, cleanBranch } from "../policy/gate.js";
 import { attributionHits } from "../core/attribution.js";
 
@@ -15,7 +17,7 @@ export interface LeadGuardCtx { worktrees: string[]; protectedBranches?: string[
   /** 3.8: the ticket's task / item ids and the current phase, for the context audit (skills, sources, compactions) */
   taskId?: string; itemId?: string; phase?: () => string;
   /** 3.8 (B2): the state that must survive a compaction, rebuilt from the stores after it */
-  afterCompact?: () => string;
+  afterCompact?: () => string | Promise<string>;
   /** 3.8 (D2): a Mechanic session – may repair the environment, never read secrets or change repo code */
   mechanic?: boolean }
 export type GuardResult = { allow: true } | { allow: false; reason: string };
@@ -404,6 +406,9 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
     try {
       const tool = String(input?.tool_name ?? "");
       if (ctx.taskId && (tool === "Task" || tool === "Agent")) {
+        // 3.10: a helper sent to the background reports later, past this hook – its report is held short when it stops
+        const id = /agent_?id["':\s]+([\w-]{6,})/i.exec(responseText(input?.tool_response) + JSON.stringify(input?.tool_response ?? "").slice(0, 2000))?.[1];
+        if (input?.tool_input?.run_in_background && id) background.add(id);
         const out = await capHelperReport(ctx.taskId, String(input?.tool_input?.subagent_type ?? input?.tool_input?.description ?? "helper"), input?.tool_response);
         if (out) return { hookSpecificOutput: { hookEventName: "PostToolUse" as const, updatedToolOutput: out } };
       }
@@ -413,12 +418,33 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
   // 2.6.5 (R9): a call Claude Code CANCELLED (after a long command went to the background) comes back worded like a
   // person's refusal. Right after the failure the agent is told what it really was; and a helper or the lead that
   // stops "because the user declined" is sent straight back to work instead of waiting for the next nudge.
+  // 3.10: "stopping, as the user asked" is only a misreading when a call really was cancelled in this turn – a session
+  // that stops because the owner said so stays stopped
+  const cancelled = new Set<string>();
+  const background = new Set<string>();
+  const longReport = async (input: any) => {
+    const id = String(input?.agent_id ?? "");
+    if (!v310On("toolMenu") || !ctx.taskId || !background.has(id) || input?.stop_hook_active) return undefined;
+    background.delete(id);
+    const cut = await capHelperReport(ctx.taskId, String(input?.agent_type ?? "helper"), String(input?.last_assistant_message ?? ""));
+    const file = cut && /The full report is in (.+?) – Read/.exec(cut)?.[1];
+    return file ? { decision: "block" as const, reason: `Your full report is saved in ${file}. Reply once more with a summary of at most 1,500 tokens (result, file:line, tests run, what is open) and that path – nothing else, no more tool calls.` } : undefined;
+  };
   const failed = async (input: any) => {
     if (!isCancelledCall(input?.error)) return {};
+    cancelled.add(input?.agent_id ? String(input.agent_id) : "lead");
     return { hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: CANCELLED_CONTEXT } };
   };
   const stop = async (input: any) => {
+    try { const long = await longReport(input); if (long) return long; } catch { /* the report goes as it is */ }
     if (input?.stop_hook_active || !stoppedForCancel(input?.last_assistant_message)) return {};
+    if (v310On("control")) {
+      // a helper answers for its own calls; the lead also for its helpers' (it reports "the builder's run was declined")
+      const own = input?.agent_id ? String(input.agent_id) : undefined;
+      const seen = (own ? cancelled.has(own) || cancelled.has("lead") : cancelled.size > 0) || isCancelledCall(input?.last_assistant_message)
+        || cancelledInTranscript(String(input?.agent_transcript_path ?? input?.transcript_path ?? ""));
+      if (!seen) return {};
+    }
     return { decision: "block" as const, reason: CONTINUE_AFTER_CANCEL };
   };
   // 3.8 (B2): a compaction is recorded, and right after it the state that must survive is given back from the stores
@@ -430,11 +456,14 @@ export function leadHooks(ctx: LeadGuardCtx, onToolUse?: (toolName: string, inpu
   const sessionStart = async (input: any) => {
     if (input?.source !== "compact" || !ctx.afterCompact) return {};
     let text = "";
-    try { text = ctx.afterCompact(); } catch { text = ""; }
+    try { text = await ctx.afterCompact(); } catch { text = ""; }
     return text ? { hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext: text } } : {};
   };
   const v38 = !!ctx.taskId;
+  // a new message starts a new turn: what was cancelled before no longer explains a stop
+  const newTurn = async () => { cancelled.clear(); return {}; };
   return {
+    UserPromptSubmit: [{ hooks: [newTurn] }],
     ...(v38 ? { PreCompact: [{ hooks: [preCompact] }], SessionStart: [{ hooks: [sessionStart] }] } : {}),
     PreToolUse: [{ hooks: [pre], onFailure: "block" as const }],
     PostToolUse: [{ hooks: [post] }],
@@ -500,6 +529,27 @@ export function stoppedForCancel(last: unknown): boolean {
   return /\b(stopped|stopping|holding|paused|waiting)\b[^.]{0,80}\b(declined|refused|denied|rejected|cancell?ed|you asked|as asked|the user (asked|said|doesn'?t want|declined))/i.test(t)
     || /\b(declined|refused|rejected|cancell?ed)\b[^]{0,120}\b(stopped|holding|won'?t run|until you)/i.test(t)
     || /\b(holding|waiting|paused|stopped)\b[^.]{0,40}\buntil you (say|tell|give|confirm)/i.test(t);
+}
+
+/** Was a tool call cancelled by the runtime since the last message of this session? Read from the end of its transcript. */
+export function cancelledInTranscript(file: string): boolean {
+  if (!file) return false;
+  try {
+    const size = fs.statSync(file).size;
+    const from = Math.max(0, size - 400_000);
+    const fd = fs.openSync(file, "r");
+    let text = "";
+    try { const b = Buffer.alloc(size - from); fs.readSync(fd, b, 0, b.length, from); text = b.toString("utf8"); } finally { fs.closeSync(fd); }
+    for (const l of text.split("\n").reverse()) {
+      let m: any; try { m = JSON.parse(l); } catch { continue; }
+      if (m?.type !== "user") continue;
+      const c = m.message?.content;
+      const results = Array.isArray(c) ? c.filter((x: any) => x?.type === "tool_result") : [];
+      if (!results.length) return false;                       // the message that started this turn
+      if (results.some((x: any) => x.is_error && isCancelledCall(typeof x.content === "string" ? x.content : JSON.stringify(x.content)))) return true;
+    }
+  } catch { /* unreadable: not seen */ }
+  return false;
 }
 
 /** 3.8 (D2): a path as seen from the worktree that holds it (the folders above it never count as an environment folder). */

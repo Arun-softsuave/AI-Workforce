@@ -901,7 +901,7 @@ export async function createCompactToolsServer(cwd: string, profile: CompactProf
       tool("run_tests", "Run the project's tests (optionally only some test files). Returns counts and each failure with file:line and its first message lines. failed: true re-runs the last ci_checks failures.", testsArg, wrap("run_tests")),
       tool("run_lint", "Run the project's lint / format / type checks on the changed files (or the given files). Returns only the errors with file:line.", filesArg, wrap("run_lint")),
       tool("git_diff_stat", "List the files changed so far with +/- line counts.", {}, wrap("git_diff_stat"), { annotations: { readOnlyHint: true } }),
-    ],
+    ].map((t: any) => (t.name === "run_tests" ? { ...t, _meta: { ...(t._meta ?? {}), "anthropic/alwaysLoad": true } } : t)),
   });
 }
 

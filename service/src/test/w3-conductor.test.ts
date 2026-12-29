@@ -575,13 +575,15 @@ test("2.6.2: a notice is written in the standard layout; its numbered choices ar
     questions: [{ question: "Which format?", options: ["CSV", "Excel"] }] } as any;
   setWriter(async (req) => { assert.match(req.prompt, /CHOICES FOLLOW/); return "**KAN-777 – export – question**\n\n**Summary:** The export needs one decision (PR #12).\n\nLink: https://acme.atlassian.net/browse/KAN-777"; });
   try {
+    assert.equal(await writtenChatText(notice), chatText(notice), "3.10: a question is shown in its own words – no rewritten copy");
+    process.env.AIW_V310_OFF = "questionFormat";
     const t = await writtenChatText(notice);
     assert.match(t, /^\*\*KAN-777 – export – question\*\*/);
     assert.ok(t.endsWith(`(If several things are waiting, start your reply with KAN-777.)`), t);
     assert.ok(t.includes(replyBlock(notice)), "choices appended unchanged");
     setWriter(async () => "**Summary:** The export needs one decision.");      // dropped KAN-777, PR #12 and the link
     assert.equal(await writtenChatText(notice), chatText(notice));
-  } finally { setWriter(undefined); }
+  } finally { delete process.env.AIW_V310_OFF; setWriter(undefined); }
 });
 
 test("2.6.1: status query 'sprint' lists every sprint ticket with its name, Jira status and where the plugin is", async () => {

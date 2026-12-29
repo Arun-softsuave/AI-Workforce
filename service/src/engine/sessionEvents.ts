@@ -9,7 +9,9 @@ import { v38On } from "../core/config.js";
 export type SessionEventKind = "brief_sent" | "skill_loaded" | "source_read" | "source_skip" | "tool_cleared" | "compacted"
   | "helper_report" | "fix_reported" | "finding_reopened" | "judge" | "mechanic" | "question_reused"
   // 3.9.4 (B6): the brain note ids that went into a brief (ref = project, detail = comma-separated ids)
-  | "brain_notes";
+  | "brain_notes"
+  // 3.10: a question the gate judged; a message to the session with its blocks and why; what the driver chose; a needed source
+  | "ask_gate" | "message" | "driver" | "scout" | "first_call";
 
 export interface SessionEvent { id: number; task_id: string; session_id: string | null; phase: string | null; kind: SessionEventKind;
   ref: string | null; detail: string | null; tokens: number | null; at: string }
@@ -50,6 +52,29 @@ export function savePrompt(taskId: string, phase: string, text: string, sessionI
     recordEvent(taskId, "brief_sent", { ref: path.basename(file), phase, sessionId, tokens: estTokens(text) });
     return file;
   } catch { return undefined; }
+}
+
+/** 3.10 (part 7): in order, everything Claude was told, asked for and decided for – with the reason. */
+export interface TimelineRow { at: string; kind: "message" | "driver" | "question" | "scout" | "first_call"; title: string; detail: string[]; tokens?: number; file?: string }
+export function contextTimeline(taskId: string): TimelineRow[] {
+  const out: TimelineRow[] = [];
+  for (const e of eventsOf(taskId)) {
+    let d: any; try { d = JSON.parse(e.detail ?? "{}"); } catch { continue; }
+    if (e.kind === "message") {
+      const b = (Array.isArray(d.blocks) ? d.blocks : []) as { heading: string; kind: string; as: string; tokens: number }[];
+      const name = (h: string) => h.replace(/^#+\s*/, "").slice(0, 90);
+      const of = (f: (x: typeof b[number]) => boolean) => b.filter(f).map((x) => `${name(x.heading)} (~${x.tokens})`).join(", ");
+      out.push({ at: e.at, kind: "message", title: `Told Claude (${e.phase ?? ""}): ${d.why ?? ""}`, tokens: e.tokens ?? undefined, file: e.ref ?? undefined, detail: [
+        d.text ? String(d.text).slice(0, 600) : "",
+        of((x) => x.kind === "must") && `Must know, word for word: ${of((x) => x.kind === "must")}`, of((x) => x.kind === "state" || x.kind === "instructions") && `State: ${of((x) => x.kind === "state" || x.kind === "instructions")}`,
+        of((x) => x.as === "link") && `As a link only: ${of((x) => x.as === "link")}`, of((x) => x.kind === "event") && `New: ${of((x) => x.kind === "event")}`,
+        d.unchanged?.length ? `Not repeated (Claude already has it): ${d.unchanged.map(name).join(", ")}` : ""].filter(Boolean) as string[] });
+    } else if (e.kind === "driver") out.push({ at: e.at, kind: "driver", title: `Next step chosen: ${String(e.ref ?? "").replace(/_/g, " ")}${d.times > 1 ? ` (same failure ${d.times}×)` : ""}`, detail: [d.instruction, d.reason && `Why: ${d.reason}`].filter(Boolean) });
+    else if (e.kind === "ask_gate") out.push({ at: e.at, kind: "question", title: ({ answered: "Question answered without you", repair: "Question avoided: repaired", decide: "Small choice made for you", ask: "Question sent to you" } as Record<string, string>)[e.ref ?? ""] ?? "Question", detail: [d.question, d.answer && `→ ${d.answer}`, d.source && `Source: ${d.source}`, d.reason && `Why: ${d.reason}`].filter(Boolean) });
+    else if (e.kind === "scout" && Array.isArray(d)) out.push({ at: e.at, kind: "scout", title: e.ref === "added" ? "Claude found another source it needs" : "What this ticket depends on", detail: d.length ? d.map((n: any) => `${n.level}: ${n.id} – ${n.why}`) : [e.ref === "failed" ? "could not be worked out – the ticket's own links are required" : "nothing beyond the ticket's own links"] });
+    else if (e.kind === "first_call") out.push({ at: e.at, kind: "first_call", title: `Session started (${e.phase ?? ""})`, detail: [`${d.tools} tools, ${d.skills} skills, ${d.helpers} helpers listed`] });
+  }
+  return out;
 }
 
 /** The audit as one object: for the dashboard Context tab and `aiw explain --context`. */

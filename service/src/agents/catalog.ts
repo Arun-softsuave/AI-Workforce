@@ -389,11 +389,12 @@ export const AGENTS: Record<string, AgentDef> = {
       "Decide what really happened (cause, in plain words a developer understands at once) and the ONE best next move:",
       "- retry_once: a passing glitch (a timeout, a network error, a session that stopped early, a lock held a moment) – running the same step again will most likely work;",
       "- ask_user: the developer must decide or provide something – write one concrete question with 2-4 short options, the recommended one first;",
+      "- repair: a problem of this computer or a tool, not of the code (a command that cannot start, a missing package, a service that is down, a full disk) – question = what has to be repaired;",
       "- keep: the pipeline's own handling is right (or you are not sure).",
       "Never suggest skipping an approval, pushing, or treating a failed check as passed. When the evidence does not prove your reading, answer keep with confidence low. evidence: the exact line(s) from what you were given that prove it.",
       "Never mention AI, Claude or any tool.",
     ].join("\n"),
-    schema: obj({ cause: str, move: { type: "string", enum: ["keep", "retry_once", "ask_user"] }, question: str, options: { type: "array", items: str }, confidence: { type: "string", enum: ["high", "medium", "low"] }, evidence: str }),
+    schema: obj({ cause: str, move: { type: "string", enum: ["keep", "retry_once", "ask_user", "repair"] }, question: str, options: { type: "array", items: str }, confidence: { type: "string", enum: ["high", "medium", "low"] }, evidence: str }),
     tools: [],
   },
   // 3.0: what each CI job of a repository really is and how it stores money – decided once per repository (brain/repoFacts.ts)

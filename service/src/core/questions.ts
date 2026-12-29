@@ -13,7 +13,19 @@
  * Agents return { question, options[] } with the recommended option FIRST. Older agents (and tests) may still
  * return plain strings; those become questions without options.
  */
-export interface Question { question: string; options: string[] }
+export interface Question {
+  question: string;
+  /** the option labels, the recommended one FIRST */
+  options: string[];
+  /** 3.10: a short title, why it is asked, and what each option leads to (same order as options) */
+  title?: string; why?: string; effects?: string[];
+  /** several options may be chosen */
+  multi?: boolean;
+  /** no option is recommended (the asker really has no preference) – no ⭐ */
+  noPick?: boolean;
+  /** only the user may answer: leaving out part of the ticket, accepting a failure or a gap, anything that affects other people */
+  mustAsk?: boolean;
+}
 
 /** Choices for an approval. The number the user types maps to the action. */
 export const APPROVAL_CHOICES: Record<string, string[]> = {
@@ -50,11 +62,38 @@ export function normaliseQuestions(raw: unknown, max = 4): Question[] {
   for (const q of raw) {
     if (typeof q === "string" && q.trim()) out.push({ question: q.trim(), options: [] });
     else if (q && typeof q === "object" && typeof (q as any).question === "string" && (q as any).question.trim()) {
-      const opts = Array.isArray((q as any).options) ? (q as any).options.filter((o: unknown) => typeof o === "string" && o.trim()).map((o: string) => o.trim()) : [];
-      out.push({ question: (q as any).question.trim(), options: opts.slice(0, 4) });
+      out.push(normaliseOne(q as any));
     }
   }
   return out.slice(0, max);
+}
+
+const words = (x: unknown): string => (typeof x === "string" ? x.trim() : "");
+/** 3.10: options as plain strings or { label, effect }; the option named (or numbered, 1-based) in `recommended` moves to the front. */
+function normaliseOne(q: Record<string, any>): Question {
+  const given: string[] | undefined = Array.isArray(q.effects) ? q.effects.map(words) : undefined;
+  let opts = (Array.isArray(q.options) ? q.options : []).map((o: any, i: number) => ({
+    label: words(typeof o === "string" ? o : o?.label ?? o?.text), effect: words(typeof o === "string" ? given?.[i] : o?.effect) || (given?.[i] ?? ""),
+  })).filter((o: { label: string }) => o.label);
+  const rec = q.recommended;
+  const at = typeof rec === "number" ? rec - 1 : words(rec) ? opts.findIndex((o: { label: string }) => sameOption(o.label, words(rec))) : -1;
+  if (at > 0 && at < opts.length) opts = [opts[at], ...opts.filter((_: unknown, i: number) => i !== at)];
+  opts = opts.slice(0, 4);
+  const out: Question = { question: words(q.question), options: opts.map((o: { label: string }) => o.label) };
+  if (words(q.title)) out.title = words(q.title).slice(0, 80);
+  if (words(q.why)) out.why = words(q.why);
+  if (opts.some((o: { effect: string }) => o.effect)) out.effects = opts.map((o: { effect: string }) => o.effect);
+  if (q.multi === true && opts.length > 1) out.multi = true;
+  if (q.noPick === true) out.noPick = true;
+  if (q.mustAsk === true) out.mustAsk = true;
+  return out;
+}
+/** "Use X" / "Use X – because it is shorter" name the same option. */
+export function sameOption(label: string, rec: string): boolean {
+  const n = (x: string) => x.toLowerCase().replace(/\s+/g, " ").replace(/[.!]+$/, "").trim();
+  const a = n(label), b = n(rec);
+  if (!a || !b) return false;
+  return a === b || (b.startsWith(a) && /^[\s–—:;,.(-]/.test(b.slice(a.length)));
 }
 
 export const questionTexts = (qs: unknown) => normaliseQuestions(qs, 10).map((q) => q.question);
@@ -65,10 +104,10 @@ export const optionNumber = (i: number) => (i < 9 ? `${i + 1}️⃣` : `**${i + 
 export const plainNumbers = (text: string) => text.replace(/(\d)️?⃣/g, "$1");
 
 /** Options, one per block (a blank line between them gives a visible gap in Teams); the recommended one is marked. */
-function optionBlocks(options: string[]): string[] {
+function optionBlocks(options: string[], effects?: string[], noPick?: boolean): string[] {
   return options.map((o, i) => {
     const drops = dropsOf(o);
-    return `${optionNumber(i)}  ${optionText(o)}${i === 0 && options.length > 1 && !drops.length ? "   ⭐ recommended" : ""}${drops.length ? `\n   ⚠ leaves out part of the ticket (${drops.join(", ")}) – only you can choose this` : ""}`;
+    return `${optionNumber(i)}  ${optionText(o)}${i === 0 && options.length > 1 && !drops.length && !noPick ? "   ⭐ recommended" : ""}${effects?.[i] ? `\n   → ${effects[i]}` : ""}${drops.length ? `\n   ⚠ leaves out part of the ticket (${drops.join(", ")}) – only you can choose this` : ""}`;
   });
 }
 
@@ -76,11 +115,13 @@ export function formatQuestions(qs: Question[]): string {
   if (!qs.length) return "";
   const blocks: string[] = [];
   qs.forEach((q, i) => {
-    blocks.push(`❓ **${qs.length > 1 ? `Question ${i + 1} of ${qs.length}` : "Question"}**\n${q.question}`);
-    blocks.push(...optionBlocks(q.options));
+    const head = qs.length > 1 ? `Question ${i + 1} of ${qs.length}` : "Question";
+    blocks.push(`❓ **${q.title ? (qs.length > 1 ? `${head}: ${q.title}` : q.title) : head}**\n${q.question}${q.why ? `\n_Why I ask:_ ${q.why}` : ""}${q.multi ? "\n(You can choose more than one.)" : ""}`);
+    blocks.push(...optionBlocks(q.options, q.effects, q.noPick));
   });
   const anyOptions = qs.some((q) => q.options.length);
   if (qs.length > 1) blocks.push(anyOptions ? `↩️ Reply with one number per question, in order (e.g. "${qs.map(() => 1).join(", ")}"), or write your own answers.` : "↩️ Reply with your answers.");
+  else if (qs[0].multi) blocks.push("↩️ Reply with one or more numbers (e.g. \"1, 3\"), or write your own answer.");
   else blocks.push(anyOptions ? "↩️ Reply with a number, or write your own answer." : "↩️ Reply with your answer.");
   return blocks.join("\n\n");
 }
@@ -117,9 +158,17 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
     return q.options.find((o) => o.toLowerCase() === t.toLowerCase() || o.toLowerCase().split(/\s[–-]\s/)[0] === t.toLowerCase());
   };
   const isNumberList = /^\d+(\s*[,;/ ]\s*\d+)*$/.test(text);
+  /** 3.10: "1, 3" on a question that allows several choices */
+  const pickMany = (q: Question, token: string): string | undefined => {
+    if (!q.multi) return undefined;
+    const nums = token.trim().split(/[\s,;/&+]+|\band\b/i).filter(Boolean);
+    if (nums.length < 2 || !nums.every((n) => /^\d+$/.test(n))) return undefined;
+    const labels = [...new Set(nums)].map((n) => q.options[Number(n) - 1]);
+    return labels.every(Boolean) ? labels.join(" + ") : undefined;
+  };
   if (qs.length === 1) {
     const q = qs[0];
-    const chosen = pick(q, text);
+    const chosen = pick(q, text) ?? pickMany(q, text);
     if (chosen) return { ok: true, answer: `${q.question} → ${chosen}` };
     if (isNumberList) return { ok: false, message: q.options.length ? `Please reply with a number from 1 to ${q.options.length}, or write your own answer.` : "Please write your answer in words." };
     return { ok: true, answer: `${q.question} → ${text}` };
@@ -134,7 +183,7 @@ export function resolveReply(qs: Question[], reply: string): { ok: true; answer:
     return { ok: true, answer: qs.map((q, i) => `${q.question} → ${chosen[i]}`).join("\n") };
   }
   const split = splitNumberedReply(text, qs.length);
-  if (split) return { ok: true, answer: qs.map((q, i) => `${q.question} → ${pick(q, split[i]) ?? split[i]}`).join("\n") };
+  if (split) return { ok: true, answer: qs.map((q, i) => `${q.question} → ${pick(q, split[i]) ?? pickMany(q, split[i]) ?? split[i]}`).join("\n") };
   return { ok: true, answer: `${qs.map((q) => q.question).join(" / ")} → ${text}` };
 }
 
@@ -154,6 +203,8 @@ export function resolveEach(qs: Question[], answers: string[], fallback: string)
       if (!keep && q.options.length) return { ok: false, message: `Question ${i + 1}: every option leaves out part of the ticket – only you can choose; please pick one.` };
       lines.push(`${q.question} → ${keep ?? fallback}`); continue;
     }
+    const many = q.multi && /^\d+(\s*,\s*\d+)+$/.test(raw) ? raw.split(",").map((x) => q.options[Number(x.trim()) - 1]) : undefined;
+    if (many?.every(Boolean)) { lines.push(`${q.question} → ${many.join(" + ")}`); continue; }
     const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (Number.isFinite(n)) {
       if (n < 1 || n > q.options.length) return { ok: false, message: `Question ${i + 1} has ${q.options.length ? `options 1 to ${q.options.length}` : "no options – write your answer"}.` };

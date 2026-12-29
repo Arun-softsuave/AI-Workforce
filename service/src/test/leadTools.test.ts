@@ -19,7 +19,7 @@ const mk = (itemId = "LEAD-1", taskId = "task-lead-1") => {
 test("lead tool names and rule", () => {
   assert.equal(LEAD_SERVER, "aiw_lead");
   const names = leadToolNames();
-  assert.equal(names.length, 21);   // 3.9: + brain_search;2.6.7: + ci_checks; 3.1: + request_info, flag_situation; 3.3.3: + ci_checks_result; 3.5.1: + accept_failures; 3.7: + requirements_map
+  assert.equal(names.length, 22);   // 3.10: + need_source; 3.9: + brain_search;2.6.7: + ci_checks; 3.1: + request_info, flag_situation; 3.3.3: + ci_checks_result; 3.5.1: + accept_failures; 3.7: + requirements_map
   for (const t of ["ask_user", "request_plan_approval", "report_progress", "design_doc_outline", "design_doc_section", "design_doc_update", "handoff_note", "finish", "send_teams", "queue_change", "source_skip"])
     assert.ok(names.includes(`mcp__aiw_lead__${t}`), t);
   assert.ok(!names.includes("mcp__aiw_lead__design_doc_read"), "3.8 (B3): folded into design_doc_section");
@@ -46,7 +46,7 @@ test("ask_user records the questions; an empty list is rejected", async () => {
   // 23 Nov (§8): questions keep their options (recommended first) so Teams and the dashboard can offer them
   await h.ask_user({ questions: [{ question: "Refund limit?", ...lad, options: ["1000", "500", "none"] }] });
   assert.deepEqual((holder as LeadHolder).outcome?.questions?.map((q: any) => q.options), [["1000", "500", "none"]]);
-  assert.match(text(await h.ask_user({ questions: Array.from({ length: 9 }, (_, i) => `q${i}`) })), /at most 8/);
+  assert.match(text(await h.ask_user({ questions: Array.from({ length: 9 }, (_, i) => `q${i}`) })), /at most 4/);
 });
 
 test("request_plan_approval records the plan and writes it into the design document (created when missing)", async () => {

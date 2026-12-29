@@ -30,6 +30,8 @@ import { CRITERIA_VERIFY_STEPS } from "./criteriaVerify.js";
 import { TICKET_VERIFY_STEPS, TICKET_CHECKER_AGENT } from "./ticketVerify.js";
 import { DESIGN_MATCHER_AGENT } from "../figmaMatch.js";
 import { JUDGE_AGENT } from "../verifyJudge.js";
+import { ASK_GATE_AGENT } from "../askGate.js";
+import { SCOUT_AGENT } from "../contextNeeds.js";
 import { MECHANIC_AGENT } from "../mechanic.js";
 import { RETRO_AGENT, RETRO_STEPS } from "../retro.js";
 import { GOLDFISH_AGENTS } from "../../knowledge/goldfish.js";
@@ -51,6 +53,8 @@ export const WAVE4_AGENTS: Record<string, AgentDef> = {
   "ticket-checker": TICKET_CHECKER_AGENT,
   // 3.8: the verify judge (C3), the Project Mechanic (D1, D2) and the end-of-ticket retrospective (E1)
   "verify-judge": JUDGE_AGENT,
+  "ask-gate": ASK_GATE_AGENT,
+  "context-scout": SCOUT_AGENT,
   mechanic: MECHANIC_AGENT,
   retrospective: RETRO_AGENT,
   knowledge: { ...KNOWLEDGE_AGENT, tools: [] },

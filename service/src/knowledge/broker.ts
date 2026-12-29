@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import { db } from "../core/db.js";
 import { nowIso, safeJson, sha256, truncate } from "../core/util.js";
-import { getProject } from "../core/config.js";
+import { getProject, v310On } from "../core/config.js";
 import { git } from "../git/git.js";
 import { getRunner, type Runner } from "../agents/runner.js";
 import { wrapUntrusted, UNTRUSTED_NOTE } from "../policy/untrusted.js";
@@ -205,7 +205,29 @@ async function figmaVersion(fileKey: string, deps: BrokerDeps): Promise<string> 
   return v;
 }
 
-export async function figma(args: { frame: string; need?: FrameNeed; link?: string }, ctx: BrokerCtx, deps: BrokerDeps = {}): Promise<BrokerResult> {
+/**
+ * 3.10: a large frame as an outline – the first levels with their exact values, deeper ones by name, type and id. A value
+ * is shown exactly or not at all (never rounded); asking for a [node id] gives everything inside it.
+ */
+export const FIGMA_OUTLINE_OVER = 12_000;
+export function figmaOutline(text: string, budget = 9_000): string {
+  const lines = text.split("\n").map((l) => ({ l, d: (/^( *)- /.exec(l)?.[1].length ?? 0) / 2 }));
+  let shallow = 0;
+  const size = (d: number) => lines.reduce((n, x) => n + (x.d <= d ? x.l.length + 1 : 0), 0);
+  while (shallow < 6 && size(shallow + 1) <= budget) shallow++;
+  // the levels with values are always there; names of the next level as far as there is room
+  let room = budget * 1.3 - size(shallow), hidden = 0;
+  const out: string[] = [];
+  for (const { l, d } of lines) {
+    if (d <= shallow) { out.push(l); continue; }
+    const name = d === shallow + 1 ? l.replace(/(\[[^\]]+\]): .*$/, "$1") : "";
+    if (!name || name.length + 1 > room) { hidden++; continue; }
+    out.push(name); room -= name.length + 1;
+  }
+  return `${out.join("\n")}\n(Outline of a large frame: ${hidden} deeper layers are not shown and layers without values are only named. Before you build or check a part, call figma with that part's [node id] – you get all its exact values. all: true returns the whole frame.)`;
+}
+
+export async function figma(args: { frame: string; need?: FrameNeed; link?: string; all?: boolean }, ctx: BrokerCtx, deps: BrokerDeps = {}): Promise<BrokerResult> {
   const where = resolveFrame(args.frame, ctx, args.link);
   if (typeof where === "string") return fail("figma", where);
   const need: FrameNeed = args.need === "visual" ? "visual" : "values";
@@ -214,6 +236,11 @@ export async function figma(args: { frame: string; need?: FrameNeed; link?: stri
     const version = await figmaVersion(where.fileKey, deps);
     const hit = cacheGet(source, version);
     let body = hit?.text;
+    const shown = (b: string) => {
+      if (args.all || !v310On("toolMenu") || b.length <= FIGMA_OUTLINE_OVER) return b;
+      const m = /^([\s\S]*?<untrusted[^>]*>\n)([\s\S]*)(\n<\/untrusted>\s*)$/.exec(b);
+      return m ? `${m[1]}${figmaOutline(m[2])}${m[3]}` : b;
+    };
     let image: string | undefined;
     if (!body || need === "visual") {
       const fr = await getFrame(where.fileKey, where.nodeId, need, { ...(deps.figma ?? {}), version });
@@ -234,7 +261,7 @@ export async function figma(args: { frame: string; need?: FrameNeed; link?: stri
       }
     }
     if (hit) brokerStats.hits++; else brokerStats.misses++;
-    return result(source, version, `${body}${image ? `\n\nFrame image (PNG, file version ${version}): ${image}` : ""}`, !!hit, { image });
+    return result(source, version, `${shown(body)}${image ? `\n\nFrame image (PNG, file version ${version}): ${image}` : ""}`, !!hit, { image });
   } catch (e: any) {
     return fail(source, `Figma lookup failed: ${truncate(e?.message ?? String(e), 200)}`);
   }
@@ -406,9 +433,21 @@ export async function contract(_args: unknown, ctx: BrokerCtx): Promise<BrokerRe
 }
 
 /** What happened so far: decisions in force, the design document's short summary, the last steps. */
-export async function history(_args: unknown, ctx: BrokerCtx): Promise<BrokerResult> {
-  const it = itemRow(ctx.itemId);
-  if (!it) return fail("history", "No item for this run.");
+export async function history(args: { ticket?: string } | undefined, ctx: BrokerCtx): Promise<BrokerResult> {
+  const own = itemRow(ctx.itemId);
+  if (!own) return fail("history", "No item for this run.");
+  // 3.10: an earlier ticket of the same product by its key
+  const want = String(args?.ticket ?? "").trim().toUpperCase();
+  let it = own;
+  if (want && want !== String(own.source_ref ?? "").toUpperCase()) {
+    const { groupMembers } = await import("../engine/routing.js");
+    const pr = getProject(own.project_id);
+    const ids = pr ? groupMembers(pr).map((p) => p.id) : [own.project_id];
+    const row = db().prepare(`SELECT id FROM tasks WHERE upper(source_ref)=? AND kind='assigned' AND project_id IN (${ids.map(() => "?").join(",")}) ORDER BY updated_at DESC LIMIT 1`).get(want, ...ids) as { id: string } | undefined;
+    const past = row && itemRow(row.id);
+    if (!past) return fail("history", `No earlier ticket ${want} was worked on here – jira_get_issue reads the ticket itself.`);
+    it = past;
+  }
   const parts: string[] = [];
   const dec = decisionsBlock(it.id);
   if (dec) parts.push(`Decisions:\n${dec}`);
@@ -523,7 +562,7 @@ export const BROKER_TOOLS: BrokerTool[] = [
   {
     name: "figma",
     description: "One Figma frame with its EXACT values (sizes, spacing, colours, type, tokens, states) – never rounded. frame = a frame name from the design document, a node id (12:34) or a Figma link with node-id. need \"visual\" also gives the frame image path. Cached by file version: asking again is free.",
-    shape: { frame: z.string(), need: z.enum(["values", "visual"]).optional(), link: z.string().optional().describe("Figma file link when frame is a bare node id") },
+    shape: { frame: z.string(), need: z.enum(["values", "visual"]).optional(), link: z.string().optional().describe("Figma file link when frame is a bare node id"), all: z.boolean().optional().describe("true = the whole of a large frame instead of its outline") },
     available: () => true,
     run: (a, ctx, deps) => figma(a, ctx, deps),
   },
@@ -599,8 +638,8 @@ export const BROKER_TOOLS: BrokerTool[] = [
   },
   {
     name: "history",
-    description: "What was decided and done on this item so far (decisions, design-document summary, last steps).",
-    shape: {},
+    description: "What was decided and done on this ticket so far, or on an EARLIER ticket (pass its key): decisions, design-document summary, last steps. Use it when the work builds on something done before.",
+    shape: { ticket: z.string().optional().describe("key of an earlier ticket; empty = this ticket") },
     available: (ctx) => !!ctx.itemId,
     run: (a, ctx) => history(a, ctx),
   },

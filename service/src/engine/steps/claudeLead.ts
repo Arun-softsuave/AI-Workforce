@@ -19,12 +19,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, v38On, v38Num, v39On, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
+import { GATE_BY } from "../askGate.js";
+import { decideNext, driverMessage, driverOn, seenFailure, type DriverFact, type DriverTrigger } from "../driver.js";
+import type { Question } from "../../core/questions.js";
+import { mustsOf, type ContextNeed } from "../contextNeeds.js";
+import { loadSettings, getProject, judgmentOn, efficiency, localCiMode, v37On, v38On, v38Num, v39On, v310On, type ProjectConfig, type EfficiencySettings } from "../../core/config.js";
 import { infoBlock, pastNeeds, missingLines } from "../../knowledge/infoRequest.js";
 import { situationLines } from "../situations.js";
 import { serviceRoot } from "../../core/paths.js";
 import { logger } from "../../core/log.js";
 import { audit } from "../../core/db.js";
+import { truncate } from "../../core/util.js";
 import { NO_ATTRIBUTION_RULE } from "../../core/attribution.js";
 import { rulesText } from "../../agents/rules.js";
 import { handoffBlock } from "../../knowledge/handoff.js";
@@ -236,7 +241,7 @@ export function acceptFailures(leadId: string, parts: Task[], repo: string, test
   const lc = part.data.leadCi;
   if (!lc?.head || lc.ok) return `${part.project_id} has no failing ci_checks result to accept – run ci_checks first.`;
   const lead = getTask(leadId);
-  const answers = ((lead?.data.clarifications ?? []) as { at?: string; by?: string; delegated?: boolean }[]).filter((c) => c.at && Date.parse(c.at) > Date.parse(lc.at ?? "") );
+  const answers = ((lead?.data.clarifications ?? []) as { at?: string; by?: string; delegated?: boolean }[]).filter((c) => c.at && c.by !== GATE_BY && Date.parse(c.at) > Date.parse(lc.at ?? "") );
   const last = answers[answers.length - 1];
   if (!last) return "Refused: no user answer is newer than this check. Ask the user first (ask_user) – only they can accept failing tests.";
   if (!reason) return "Give the reason in the user's terms.";
@@ -271,7 +276,15 @@ export function ciWorktrees(parts: Task[], repo?: string): string[] {
 export const LEAD_BASH_MAX_OUTPUT = "8000";
 /** A Claude usage / rate limit – continuing would only fail again (3.2: kept in engine/machine.ts for every step). */
 export { USAGE_LIMIT, usageResetAt } from "../machine.js";
-import { USAGE_LIMIT, usageResetAt, usageLimitText } from "../machine.js";
+import { USAGE_LIMIT, usageResetAt, usageLimitText, accountErrorText } from "../machine.js";
+/**
+ * 3.10: did the session hit Claude's usage limit? Ordinary words count only in the CLI's own limit wording ("the login
+ * has a rate limit of 5" is about the ticket); an ERROR counts with the wide pattern as before.
+ */
+export function limitHit(text: unknown, error: unknown): boolean {
+  if (!v310On("control")) return USAGE_LIMIT.test(`${text ?? ""} ${error ?? ""}`);
+  return !!usageLimitText(text, error) || (!!error && USAGE_LIMIT.test(`${text ?? ""} ${error}`));
+}
 /** Where Claude Code writes background-task output (L15). */
 export const LEAD_TEMP_DIR = path.join(os.tmpdir(), "claude");
 
@@ -358,7 +371,8 @@ async function hasFigmaFrames(lead: Task): Promise<boolean> {
 export function helperAgents(subagents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>, mode: LeadMode, figma: boolean,
   opts: { eff?: Required<EfficiencySettings>; size?: string | null; repos?: number; /** 3.3 (B1): each repository's rules card */ rulesCards?: { repo: string; card: string }[];
     /** 3.4.6 (B5): the repositories' run_tests tools – a helper that must cite a test it ran (criteria, review) can run one */ testTools?: string[];
-    /** 3.9 (T8): the owner's Teams inputs – each helper gets the ones that matter for its work */ userInputs?: import("../userInputs.js").UserInput[] } = {}): Record<string, any> {
+    /** 3.9 (T8): the owner's Teams inputs – each helper gets the ones that matter for its work */ userInputs?: import("../userInputs.js").UserInput[];
+    /** 3.10: what this ticket depends on (the scout) – each helper gets the ones for its part */ needs?: ContextNeed[] } = {}): Record<string, any> {
   const readOnly = ["Read", "Grep", "Glob", "Skill"];
   const agents: Record<string, any> = {};
   // 3.2 (Step 4): routine building on sonnet for S/M tickets (one or more repositories – the user's choice, 1 Dec); L keeps
@@ -382,13 +396,37 @@ export function helperAgents(subagents: Record<string, { description: string; pr
     const reportCap = v38On("helperReports") ? `\n\n${HELPER_REPORT_RULE}` : "";
     const compactAt = mode !== "chat" && v38On("clearTools") ? { autoCompactWindow: HELPER_COMPACT_WINDOW } : {};
     const userIn = opts.userInputs?.length ? helperInputsBlock(name, opts.userInputs) : "";
-    agents[name] = { description: a.description, prompt: `${a.prompt}${userIn}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}${reportCap}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}), ...compactAt };
+    agents[name] = { description: a.description, prompt: `${a.prompt}${userIn}${helperNeeds(name, opts.needs ?? [])}${needsRules ? builderCheatSheet(opts.rulesCards) : ""}${budget}${reportCap}\n\n${NO_ATTRIBUTION_RULE}`, ...(tools ? { tools } : {}), ...(model ? { model } : {}), ...compactAt };
     if (builder && cheapBuilders && mode !== "chat") {
       const { model: _m, ...strong } = agents[name];
       agents[`${name}-strong`] = { ...strong, description: `${a.description} The same helper on the strongest model – only for a task that failed the same way twice.` };
     }
   }
   return agents;
+}
+
+/** 3.10: the facts of this ticket a helper's own part depends on (notes word for word, the rest with how to open it). */
+export function helperNeeds(name: string, needs: ContextNeed[]): string {
+  const base = name.replace(/-strong$/, "");
+  const ui = new Set(["frontend-dev", "design-checker"]), all = new Set(["planner", "backend-dev", "frontend-dev", "reviewer", "tester", "qa", "qa-verifier"]);
+  const mine = needs.filter((n) => (n.kind === "figma" ? ui.has(base) || base === "planner" : all.has(base)));
+  return mine.length ? `\n\n## What this ticket depends on (data; open what touches your part)\n${mine.slice(0, 10).map((n) => `- ${n.label}${n.text ? "" : ` → ${n.how}`}`).join("\n")}` : "";
+}
+
+/** 3.10 (part 6): the built-in tools per kind of turn – everything else is not even listed. */
+export const BUILT_IN_TOOLS: Record<LeadMode, string[]> = {
+  work: ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "BashOutput", "KillShell", "TaskOutput", "TaskStop", "Agent", "Task", "SendMessage", "TodoWrite", "Skill", "ToolSearch"],
+  fix: ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "BashOutput", "KillShell", "TaskOutput", "TaskStop", "Agent", "Task", "SendMessage", "TodoWrite", "Skill", "ToolSearch"],
+  chat: ["Read", "Grep", "Glob", "Agent", "Task", "Skill", "ToolSearch"],
+};
+
+/** The skills a ticket session lists: the lead kit's and the repositories' own – not the ones of plugins on this computer. */
+export async function ticketSkills(dirs: string[]): Promise<string[]> {
+  const out = new Set<string>();
+  const names = (d: string) => { try { return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() && fs.existsSync(path.join(d, e.name, "SKILL.md"))).map((e) => e.name); } catch { return []; } };
+  for (const p of leadKitPlugins()) for (const n of names(path.join(p.path, "skills"))) { out.add(n); try { out.add(`${JSON.parse(fs.readFileSync(path.join(p.path, ".claude-plugin", "plugin.json"), "utf8")).name}:${n}`); } catch { /* the plain name is enough */ } }
+  for (const d of dirs) for (const n of names(path.join(d, ".claude", "skills"))) out.add(n);
+  return [...out];
 }
 
 /** 3.8 (B4): the helpers' final report size (condensed 1-2k token summaries) – details go to the design document. */
@@ -694,7 +732,7 @@ export async function ticketContext(lead: Task): Promise<string> {
     S.scopeNoteBlock(lead).trim(),
     feedback ? `## Feedback from the user (all of it – apply every point)\n${feedback}` : "",
     infoBlock(lead.data),
-    (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (put the ones still open after reading the code in your ONE ask_user batch)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
+    (lead.data.laterQuestions ?? []).length ? `## Questions triage had but did not ask yet (settle them from the ticket, the documents, the team's notes and the code; ask only one that is written nowhere and costly to guess)\n${(lead.data.laterQuestions as string[]).map((q) => `- ${q}`).join("\n")}` : "",
     await siblingsFor(lead),
     await v38Blocks(lead),
     await manifestFor(lead, frames ? frames.split("\n").length : 0),
@@ -704,6 +742,7 @@ export async function ticketContext(lead: Task): Promise<string> {
 /** 3.8: the required sources (A2), the project's confirmed rules (E2) and its proven run profile (D1). */
 async function v38Blocks(lead: Task): Promise<string> {
   const out: string[] = [];
+  try { const b = (await import("../contextNeeds.js")).needsBlock(getTask(lead.id) ?? lead); if (b) out.push(b); } catch { /* no scout */ }
   try { const SL = await import("../sourceLedger.js"); const b = await SL.requiredSourcesBlock(lead); if (b) out.push(b); } catch { /* none */ }
   const repos = [...new Set([lead.project_id, ...partsOf(lead.id).map((p) => p.project_id)])];
   try { const K = await import("../../brain/shared/knowledge.js"); for (const r of repos) { const b = K.rulesText(r); if (b) out.push(b.replace("## Project rules you gave", `## Project rules you gave – ${r}`)); } } catch { /* none */ }
@@ -946,7 +985,7 @@ export async function projectKnowledge(parts: Pick<Task, "project_id" | "worktre
     if (!pr) continue;
     const bits: string[] = [];
     let rules = "";
-    try { const { rulesBlock } = await import("../../brain/conventions.js"); rules = rulesBlock(pr, 5000); if (rules) bits.push(rules); } catch { /* not onboarded */ }
+    try { const { rulesBlock } = await import("../../brain/conventions.js"); rules = rulesBlock(pr, 5000); if (rules) { if (v310On("builder")) out.push(`## Team rules – ${pr.id}\n${rules.replace(/^#{1,2} /gm, "### ")}`); else bits.push(rules); } } catch { /* not onboarded */ }
     try {
       const c = pr.conventions;
       const tpl = c?.commitTemplate ?? "{key}: {summary}";
@@ -1047,7 +1086,7 @@ export async function buildSessionPrompt(lead: Task, parts: Task[], resumeText: 
     ciFactsBlock(parts, designFolders(design)),
     news,
     handoffBlock(lead.id),
-    design ? `## Design document (the parts the build needs; design_doc_section for the rest)\n${design}` : "",
+    design ? `## Design document (the parts the build needs; design_doc_section for the rest)\n${v310On("builder") ? design.replace(/^#{1,2} /gm, "### ") : design}` : "",
     await projectKnowledge(parts, lead.id),
   ].filter(Boolean).join("\n\n");
 }
@@ -1082,7 +1121,10 @@ export function UI_resumeBlock(leadId: string): string {
 function resumePrompt(lead: Task, seen: { clar: number; feedback: number; plan?: string }, parts: Task[] = []): { text: string; seen: typeof seen } {
   const lines: string[] = [`${RESUMED_LINE} Start from what you know (the design document: design_doc_outline then the sections you need; the code notes below; \`git status\` in each folder) – do not re-read code that has not changed – then continue.`];
   const clar = (lead.data.clarifications ?? []).slice(seen.clar);
-  if (clar.length) lines.push(`## The user's answers\n${clar.map((c: any) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n")}`);
+  const answerLines = (xs: any[]) => xs.map((c: any) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n");
+  const own = clar.filter((c: any) => c.by !== GATE_BY), settled = clar.filter((c: any) => c.by === GATE_BY);
+  if (own.length) lines.push(`## The user's answers\n${answerLines(own)}`);
+  if (settled.length) lines.push(`## Your questions, settled without the user (found in the project, repaired, or a small choice made for you – if you can prove one is wrong, say so with the proof)\n${answerLines(settled)}`);
   // Teams messages that arrived while the session was working and that it has not read yet
   const inbox = Array.isArray(lead.data.leadInbox) ? lead.data.leadInbox : [];
   if (inbox.length) {
@@ -1139,6 +1181,49 @@ export function setLeadRunnerForTests(f?: (lead: Task, parts: Task[], prompt: st
   leadRunner = f ? async (...a) => ({ tokensIn: 0, tokensOut: 0, costUsd: 0, ...(await f(...a)) }) : (l, p, pr, r, h) => runLead(l, p, pr, r, h);
 }
 
+/** 3.10: what the driver sees and may attach – facts from the plugin's records, copied exactly. */
+export async function driverFacts(leadId: string, parts: Task[]): Promise<DriverFact[]> {
+  const t = getTask(leadId);
+  if (!t) return [];
+  const out: DriverFact[] = [];
+  const add = (id: string, title: string, text: string) => { if (text.trim()) out.push({ id, title, text: truncate(text.trim(), 6000) }); };
+  try { const SL = await import("../sourceLedger.js"); if (!planApprovedFor(t)) { const miss = await SL.unreadSources(leadId); add("unread", "Required sources not opened yet", miss.map((m) => `- ${m.label} → ${m.how}`).join("\n")); } } catch { /* none */ }
+  try { const R = await import("../rtm.js"); if (t.data.rtm?.rows?.length) add("map", "The ticket map", R.rtmBlock(t.data.rtm, t.data)); } catch { /* none */ }
+  add("findings", "Open findings of the checkers", ((t.data.verifyOpen ?? []) as any[]).map((f) => `- [${f.repo ?? f.checker ?? ""}] ${f.description ?? ""}${f.fix ? ` → fix: ${f.fix}` : ""}`).join("\n"));
+  try { add("checks", "The last check results", storedCiResults(parts)); } catch { /* none */ }
+  add("answers", "The user's answers", ((t.data.clarifications ?? []) as any[]).filter((c) => !c.gate).slice(-6).map((c) => `- ${(c.questions ?? []).join(" / ")} → ${c.answer}`).join("\n"));
+  try { const c = [...pendingChanges(leadId).map((x) => String((x as any).text ?? (x as any).reason ?? "")), String((latestApproval(leadId) as any)?.state === "rejected" ? (latestApproval(leadId) as any).reason ?? "" : "")].filter(Boolean); add("asked", "What the user asked for last", c.slice(-4).map((x) => `- ${x}`).join("\n")); } catch { /* none */ }
+  add("state", "Where the ticket stands", situationBlock(parts).replace(/^## .*\n/, ""));
+  return out;
+}
+const planApprovedFor = (t: Task) => t.data.lead?.phase === "build" || t.data.lead?.livePhase === "build";
+/** What this phase has to end with. */
+export function driverGoal(t: Task, phase: string): string {
+  const k = t.data.ticket ?? {};
+  const done = ((t.data.rtm?.criteria ?? []) as string[]).slice(0, 25).map((c) => `- ${c}`).join("\n") || String(k.acceptanceCriteria ?? "").slice(0, 1500);
+  const end = phase === "plan" ? "a plan sent with request_plan_approval (no code before that)" : phase === "fix" ? "the described fix, tested and committed, then finish" : "everything built, tested and reviewed, then finish with the evidence per criterion";
+  return `${jiraKey(t) || t.source_ref || t.id}: ${t.title ?? ""}. This phase ends with ${end}.${done ? `\nDone when:\n${untrusted("ticket", done)}` : ""}`;
+}
+/** Commits and uncommitted files since `before`, per folder ("" = nothing). */
+export function changedSince(dirs: string[], before: string[]): string {
+  return dirs.map((d, i) => {
+    try {
+      const log = before[i] ? G.git(d, ["log", "--oneline", "-15", `${before[i]}..HEAD`], { allowFail: true }).trim() : "";
+      const st = G.git(d, ["status", "--porcelain"], { allowFail: true }).trim().split("\n").slice(0, 20).join("\n").trim();
+      return [log && `new commits:\n${log}`, st && `not committed:\n${st}`].filter(Boolean).join("\n");
+    } catch { return ""; }
+  }).filter(Boolean).join("\n");
+}
+const pushedWhy = (t: string): string => /^\[ci_checks result/.test(t) ? "a background check finished" : /^New message from the user/.test(t) ? "the user wrote to you" : /^Context update/.test(t) ? "something the ticket depends on changed" : (/^Why you get this message: (.+?)\.\n/.exec(t)?.[1] ?? "the work continues");
+/** 3.10 (part 7): what the session was started with – counts of tools, skills and helpers (the first call's extra weight). */
+function noteFirstCall(taskId: string, phase: string, sessionId: string | undefined, m: any): void {
+  void import("../sessionEvents.js").then((E) => {
+    if (E.eventsOf(taskId, "first_call").some((e) => e.session_id === sessionId)) return;
+    const n = (x: unknown) => (Array.isArray(x) ? x.length : 0);
+    E.recordEvent(taskId, "first_call", { phase, sessionId, detail: JSON.stringify({ tools: n(m.tools), skills: n(m.skills), helpers: n(m.agents), builtIn: (Array.isArray(m.tools) ? m.tools : []).filter((x: string) => !String(x).startsWith("mcp__")) }) });
+  }).catch(() => { /* audit only */ });
+}
+
 async function runLead(lead: Task, parts: Task[], prompt: string, resume: string | undefined, holder: any, mode: LeadMode = "work"): Promise<LeadRun> {
   const project = getProject(lead.project_id);
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
@@ -1161,7 +1246,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   if (!env.BASH_MAX_OUTPUT_LENGTH) env.BASH_MAX_OUTPUT_LENGTH = LEAD_BASH_MAX_OUTPUT;
   // 3.8 (B3): the lead's own tools are loaded at the start – no searching for them again and again (24-37 ToolSearch
   // calls per lead on the 3.7 tickets)
-  if (v38On("tools") && env.ENABLE_TOOL_SEARCH === undefined) env.ENABLE_TOOL_SEARCH = "false";
+  // 3.10 (part 6): tool search on, with the tools most tickets use loaded from the start (alwaysLoad) – both gains together
+  const menu = v310On("toolMenu", settings);
+  if (env.ENABLE_TOOL_SEARCH === undefined) { if (menu) env.ENABLE_TOOL_SEARCH = "true"; else if (v38On("tools")) env.ENABLE_TOOL_SEARCH = "false"; }
   const dirs = parts.map((p) => p.worktree!).filter(Boolean);
   // one session per phase: a work turn must leave a handoff note before its plan and its finish
   const requireHandoff = mode === "work" && perPhaseSessions(settings);
@@ -1268,38 +1355,79 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
   })() : undefined;
   const { survivalBlock } = await import("../compactState.js");
   const hooks = LH.leadHooks({ worktrees: dirs, protectedBranches, wholeSuiteGuard: mode !== "chat", efficiency: efficiencyCtx, ciBusy: () => ci.busy(),
-    taskId: lead.id, itemId: lead.id, phase: phaseNow, ...(v38On("compactRules") ? { afterCompact: () => survivalBlock(lead.id, parts) } : {}) }, (tool, input, response, agent) => {
+    taskId: lead.id, itemId: lead.id, phase: phaseNow, ...(v38On("compactRules") ? { afterCompact: async () => {
+      const kept = survivalBlock(lead.id, parts);
+      if (!v310On("builder")) return kept;
+      // 3.10: the must-know facts word for word again (the conversation was summarised)
+      const CB = await import("../contextBuilder.js");
+      const now = getTask(lead.id) ?? lead;
+      return [CB.mustKnowAgain(`# Ticket ${jiraKey(now) || now.source_ref || now.id}: ${now.title ?? ""}\n\n${await ticketContext(now)}`, phaseNow()), kept].filter(Boolean).join("\n\n");
+    } } : {}) }, (tool, input, response, agent) => {
     recordActivity(lead.id, agent || "lead", "claude_lead", LH.activityLine(tool, input, response));
   });
   const { readRulesCard } = await import("../../brain/rulesCard.js");
   const rulesCards = parts.map((p) => ({ repo: p.project_id, card: readRulesCard(p.project_id) ?? "" }));
-  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards, testTools: allowed.filter((n) => /__run_tests$/.test(n)), userInputs: UI_inputsOf(lead) });
+  const agents = helperAgents(await leadSubagents(), mode, await hasFigmaFrames(lead), { eff, size: lead.size, repos: parts.length, rulesCards, testTools: allowed.filter((n) => /__run_tests$/.test(n)), userInputs: UI_inputsOf(lead), needs: v310On("toolMenu") ? mustsOf(getTask(lead.id) ?? lead) : [] });
   // chat turns answer questions only: no edits, no shell (a requested change is queued for the next work turn).
   // Skill: the lead-kit checklists load only when used (without it in the list, dontAsk mode refuses them)
   const baseTools = mode === "chat" ? ["Read", "Grep", "Glob", "Task", "Skill"] : ["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit", "Bash", "Task", "TodoWrite", "Skill"];
   const plugins = leadKitPlugins();
 
   const used = { tokensIn: 0, tokensOut: 0, freshIn: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+  // 3.10: a resumed session reports its running TOTAL – this run's own cost is that total minus what was there before
+  const ownCost = v310On("control");
+  const totals: Record<string, number> = getTask(lead.id)?.data?.leadCostTotals ?? {};
+  const costBefore = ownCost && resume ? Number(totals[resume] ?? 0) : 0;
+  let runningTotal = 0;
   // 3.9.1 (C5 in flight): on a key, the cost is counted as the session streams and the session stops at the daily cap
   const MAk = await import("../../core/modelAccess.js");
   const meter = settings.models.provider === "claude-login" && MAk.activeKeyLabel()
-    ? new MAk.KeySpendMeter((await import("../../bench/costView.js")).priceUsd, modelFor("large")) : undefined;
+    ? new MAk.KeySpendMeter((await import("../../bench/costView.js")).priceUsd, modelFor("large"), new Date(), undefined, costBefore) : undefined;
   const addResult = (r: any) => {
     const u = splitUsage(r.usage);
-    used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; used.costUsd = Math.max(used.costUsd, r.total_cost_usd ?? 0);
+    used.tokensIn += u.tokensIn; used.tokensOut += u.tokensOut; used.freshIn += u.freshIn; used.cacheRead += u.cacheRead; used.cacheWrite += u.cacheWrite; 
+    runningTotal = Math.max(runningTotal, r.total_cost_usd ?? 0);
+    used.costUsd = Math.max(0, runningTotal - (runningTotal >= costBefore ? costBefore : 0));
   };
   // 3.2 (Step 6, L17): streaming input keeps the session's input open for the whole step, so the turns Claude Code starts
   // by itself when a background helper finishes still have their control channel (hooks, permissions). With a plain
   // string prompt the channel closed after the first result and every call in those turns came back as "The user
   // doesn't want to take this action right now" (~30 times on KAN-127). Nudges go into the same open session.
   let streamNudges = 0;
+  // 3.10 (part 4): why did it stop, and what is the next concrete step? – the fixed text only when the driver is not available
+  let told = headsOf(dirs), waits = 0;
+  const nextStep = async (trigger: DriverTrigger, reply: string, fixed: string): Promise<{ text?: string; wait?: boolean }> => {
+    const account = v310On("control", settings) ? accountErrorText(reply) : undefined;
+    if (account) { holder.outcome = { kind: "stuck", reason: `Claude does not answer on this computer: "${account.slice(0, 200)}". Sign in again or check the model access (\`aiw model\`).` }; return {}; }
+    const phase = phaseNow();
+    const changed = changedSince(dirs, told);
+    const facts = await driverFacts(lead.id, parts);
+    const d = await decideNext({ taskId: lead.id, phase, trigger, reply, changed, facts, goal: driverGoal(getTask(lead.id) ?? lead, phase),
+      ...(changed ? {} : { failure: `stopped with nothing changed: ${reply}` }) });
+    if (!d) return { text: fixed };
+    if (d.action === "wait") return ++waits > 5 ? { text: fixed } : { wait: true };
+    waits = 0; told = headsOf(dirs);
+    if (d.action === "ask") { holder.outcome = { kind: "ask", questions: [{ question: d.instruction, options: [] }] }; return {}; }
+    if (d.action === "stuck") { holder.outcome = { kind: "stuck", reason: d.instruction }; return {}; }
+    if (d.action === "repair") {
+      const fix = await (await import("../mechanic.js")).runMechanic({ taskId: lead.id, projectId: parts[0].project_id, repo: dirs[0], problem: d.instruction });
+      if (!fix.fixed && fix.needsUser.length) { holder.outcome = { kind: "ask", questions: fix.needsUser.map((n) => ({ question: n.question, why: n.why, options: n.options, mustAsk: true })) }; return {}; }
+      return { text: driverMessage({ ...d, instruction: fix.fixed ? `The environment was repaired for you: ${fix.summary.slice(0, 400)} Run what failed again and go on.` : `The environment could not be repaired automatically (${fix.summary.slice(0, 300)}). Find another way to do the same check, or say with ask_user what a person must do.` }, facts) };
+    }
+    return { text: driverMessage(d, facts) };
+  };
   const once = async (text: string, resumeId?: string): Promise<LeadRun> => {
     let sessionId = resumeId; let result: any;
     // 3.3.3: a background ci_checks result that finished while no session input was open starts this one
     const pending = ci.results.splice(0);
     const input = stream ? leadInput(pending.length ? `${text}\n\n${pending.join("\n\n")}` : text) : undefined;
     liveInput = input;
-    if (input) liveInputs.set(lead.id, input);
+    if (input) {
+      liveInputs.set(lead.id, input);
+      const push = input.push.bind(input);
+      input.push = (t: string) => { void import("../contextBuilder.js").then((CB) => CB.noteMessage(lead.id, sessionId, phaseNow(), pushedWhy(t), t)).catch(() => {}); push(t); };
+    }
+    let seq = 0;
     let quiet: ReturnType<typeof setTimeout> | undefined;
     let liveTasks = 0;
     const closeInput = () => { if (quiet) clearTimeout(quiet); quiet = undefined; input?.close(); };
@@ -1317,7 +1445,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           systemPrompt: altitude(leadSystemPrompt(LT.LEAD_TOOLS_RULE, mode, mode === "work" ? efficiencyRules(eff, settings.models.provider, parts.length) : "")),
           agents,
           mcpServers,
-          allowedTools: [...allowed, ...baseTools],
+          allowedTools: [...allowed, ...baseTools, ...(menu ? ["ToolSearch"] : [])],
+          // 3.10: only the built-in tools a ticket can use (no scheduling, publishing, notebooks), and only its own skills
+          ...(menu ? { tools: BUILT_IN_TOOLS[mode], skills: await ticketSkills(dirs) } : {}),
           ...(mode === "chat" ? { disallowedTools: ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] } : {}),
           ...(plugins.length ? { plugins } : {}),
           hooks,
@@ -1337,8 +1467,9 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       let tokens = 0;
       let liveSaved = false;
       for await (const m of q as AsyncIterable<any>) {
-        watch.alive();
+        watch.alive(); seq++;
         if (m?.session_id) sessionId = m.session_id;
+        if (m?.type === "system" && m.subtype === "init") noteFirstCall(lead.id, phaseNow(), sessionId, m);
         if (meter && !meter.stopped && meter.see(m)) {
           holder.keyCapStop = true;
           logger.warn("lead: API key daily cap reached during the session – stopping it", { lead: lead.id, costUsd: meter.costUsd });
@@ -1346,7 +1477,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         }
         // 3.3 (F2): the running session is known at once, so the dashboard can show what it and its helpers read so far
         // (the totals were only saved when the run ended – the drawer showed 3.5M while ~43M had been read)
-        if (sessionId && !liveSaved && mode !== "chat") { liveSaved = true; try { mergeData(lead.id, { leadLive: { sessionId, cwd: dirs[0], at: new Date().toISOString() } }); } catch { /* display only */ } }
+        if (sessionId && !liveSaved && mode !== "chat") { liveSaved = true; try { (await import("../contextBuilder.js")).bindMessages(lead.id, sessionId); mergeData(lead.id, { leadLive: { sessionId, cwd: dirs[0], at: new Date().toISOString() } }); } catch { /* display only */ } }
         if (m?.type === "assistant") {
           // L2 / L18: every token of this run (fresh, cached and written input + output), shown live – not only when the turn ends
           const u = m.message?.usage ?? {};
@@ -1363,16 +1494,24 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           if (input) {
             addResult(m);
             // the step can act now (ask / plan / finish), or more turns would only fail the same way: end the session's input
-            if (holder.outcome || USAGE_LIMIT.test(String(m.result ?? "")) || (m.subtype !== "success")) closeInput();
+            if (holder.outcome || limitHit(m.result, m.is_error ? m.result : undefined) || (m.subtype !== "success")) closeInput();
             // helpers still run in the background: their notifications start the next turn by themselves – just wait
             // 3.3.3: …and a background ci_checks: its result arrives as the next message
             else if (liveTasks > 0 || ci.busy().length) { /* wait */ }
-            else quiet = setTimeout(() => {
-              quiet = undefined;
-              if (holder.outcome || streamNudges >= LEAD_CONTINUATIONS) return closeInput();
-              streamNudges++;
-              input.push(CONTINUE_LEAD);
-            }, LEAD_STREAM_QUIET_MS);
+            else {
+              const nudge = async () => {
+                quiet = undefined;
+                if (holder.outcome || streamNudges >= LEAD_CONTINUATIONS) return closeInput();
+                const at = seq;
+                const n = await nextStep("stopped", String(m.result ?? ""), CONTINUE_LEAD).catch(() => ({ text: CONTINUE_LEAD } as { text?: string; wait?: boolean }));
+                if (seq !== at || input.closed) return;                    // it went on by itself meanwhile
+                if (n.wait) { quiet = setTimeout(() => void nudge(), LEAD_STREAM_QUIET_MS * 2); return; }
+                if (!n.text) return closeInput();
+                streamNudges++;
+                input.push(n.text);
+              };
+              quiet = setTimeout(() => void nudge(), LEAD_STREAM_QUIET_MS);
+            }
           }
         }
       }
@@ -1399,7 +1538,8 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       if (!d.calls) return run;
       const cost = d.agents.reduce((s, a) => s + (priceUsd(a.model || modelFor("large"), { input_tokens: a.freshIn, cache_read_input_tokens: a.cacheRead, cache_creation_input_tokens: a.cacheWrite, output_tokens: a.out }) ?? 0), 0);
       return { ...run, tokensIn: d.tokensIn, tokensOut: d.out, freshIn: d.freshIn, cacheRead: d.cacheRead, cacheWrite: d.cacheWrite,
-        costUsd: Math.max(run.costUsd, cost), usage: d };
+        // 3.10: the price of the calls made in THIS run (lead and helpers); the session's reported total only when a price is unknown
+        costUsd: ownCost && cost > 0 && d.agents.every((a) => priceUsd(a.model || modelFor("large"), { input_tokens: 1 }) != null) ? cost : Math.max(run.costUsd, cost), usage: d };
     } catch { return run; }
   };
   try {
@@ -1419,7 +1559,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
       // a ci_checks still running (it outlives a stopped session) keeps the new watchdog paused until it ends
       for (let i = 0; i < ci.active; i++) watch.pause();
     };
-    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && !holder.keyCapStop && run.sessionId &&!USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`); more++) {
+    for (let more = 0; mode !== "chat" && more < LEAD_CONTINUATIONS && !holder.outcome && !holder.keyCapStop && run.sessionId && !limitHit(run.text, run.error); more++) {
       // streaming input: the nudges already went into the open session – only a silent stop is continued here
       if (stream && !ctrl.signal.aborted) break;
       if (ctrl.signal.aborted) {
@@ -1432,7 +1572,7 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
           heads = now;
           fresh();
           logger.warn("lead reached its time limit while still committing work – continuing the same session", { lead: lead.id, round: maxRetries });
-          run = await once(CONTINUE_AFTER_MAX, run.sessionId);
+          { const n = await nextStep("max", run.text ?? "", CONTINUE_AFTER_MAX); if (!n.text && !n.wait) break; run = await once(n.text ?? CONTINUE_AFTER_MAX, run.sessionId); }
           continue;
         }
         // 2.6.6 (G): stopped for SILENCE (not by you: pause / cancel set no watchdog reason) – usually a helper waiting for
@@ -1441,12 +1581,15 @@ async function runLead(lead: Task, parts: Task[], prompt: string, resume: string
         idleRetries++;
         fresh();
         logger.warn("lead was silent – continuing the same session once", { lead: lead.id });
-        run = await once(CONTINUE_AFTER_IDLE, run.sessionId);
+        { const n = await nextStep("idle", run.text ?? "", CONTINUE_AFTER_IDLE); if (!n.text && !n.wait) break; run = await once(n.text ?? CONTINUE_AFTER_IDLE, run.sessionId); }
         continue;
       }
-      run = await once(CONTINUE_LEAD, run.sessionId);
+      const n = await nextStep("stopped", run.text ?? "", CONTINUE_LEAD);
+      if (!n.text && !n.wait) break;
+      run = await once(n.text ?? CONTINUE_LEAD, run.sessionId);
     }
     if (meter) run = { ...run, costUsd: Math.max(run.costUsd, meter.costUsd) };
+    if (ownCost && run.sessionId && runningTotal) try { mergeData(lead.id, { leadCostTotals: { ...(getTask(lead.id)?.data?.leadCostTotals ?? {}), [run.sessionId]: runningTotal } }); } catch { /* cost display only */ }
     return fromTranscripts(run);
   } finally {
     watch.stop();
@@ -1488,7 +1631,7 @@ export async function leadTurn(ref: string, message: string, mode: Exclude<LeadM
   // 2.4 (T4): a chat turn knows where the ticket stands now – its PRs, the last fixes – not only what its session saw
   const header = mode === "chat"
     ? `## Message from the user in Teams\n${untrusted("teams:user", message)}\n\n${chatStatus(lead, parts)}\n\n${replyRule}`
-    : `## Work on your pull request\n${message}`;
+    : `## Work on your pull request\n${v310On("builder") ? message.replace(/^#{1,2} /gm, "### ") : message}`;
   // §4: a fix days later starts from the code note (and only the files that changed), not a fresh read of the code
   const notes = mode === "fix" ? await codeNotesForResume(lead, parts) : "";
   const perPhase = perPhaseSessions();
@@ -1560,7 +1703,7 @@ export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "id" | "pro
     `## Ticket ${jiraKey(lead) || lead.source_ref || lead.id}: ${lead.title ?? ""}\nYou start fresh on this fix: what was asked, built and decided is below – read more only where the fix needs it (R8).\n${repos}`,
     await ticketContext(lead),
     handoffBlock(lead.id),
-    design ? `## Design document (the parts a fix needs; design_doc_section for the rest)\n${design}` : "",
+    design ? `## Design document (the parts a fix needs; design_doc_section for the rest)\n${v310On("builder") ? design.replace(/^#{1,2} /gm, "### ") : design}` : "",
     rules ? `## The team's rules\n${rules}` : "",
     // 3.6.0-A (gap 11): the same CI facts, machine limits and project knowledge the build session had
     (() => { try { return ciFactsBlock(parts as Task[], designFolders(design)); } catch { return ""; } })(),
@@ -1576,21 +1719,51 @@ export async function fixSessionPrompt(lead: Task, parts: Pick<Task, "id" | "pro
  * the ticket's OWN session (it knows the code it wrote), not to a fresh agent. Only for a Claude-led ticket whose
  * workspace is `wt`; otherwise, or when the session is busy or gone, the caller's usual agent does it (handled=false).
  */
-export async function fixWithSession(taskId: string, wt: string | undefined, brief: string): Promise<{ handled: boolean; summary?: string; error?: string; text?: string }> {
+export async function fixWithSession(taskId: string, wt: string | undefined, brief: string): Promise<{ handled: boolean; summary?: string; error?: string; text?: string;
+  /** 3.10: only a person can settle this fix – the caller asks (through the question gate) */ asked?: Question[]; /** nothing left to try */ stuck?: string }> {
   const lead = leadOf(taskId);
   if (!lead?.data?.lead?.sessionId) return { handled: false };
   if (wt) {
     const mine = partsOf(lead.id).some((p) => p.worktree && path.resolve(p.worktree) === path.resolve(wt));
     if (!mine) return { handled: false };
   }
+  // 3.10: the same failure again is not sent round unchanged – the driver says what to do differently, repairs or asks
+  let text = brief;
+  if (driverOn()) {
+    const times = seenFailure(lead.id, brief);
+    if (times > 1) {
+      const parts = partsOf(lead.id).filter((p) => p.worktree);
+      const facts = await driverFacts(lead.id, parts);
+      const d = await decideNext({ taskId: lead.id, phase: "fix", trigger: "failure", times, failure: brief, reply: String((lead.data.lead?.lastFixes ?? []).slice(-1)[0]?.summary ?? ""), changed: "", facts, goal: driverGoal(lead, "fix") }).catch(() => undefined);
+      if (d?.action === "ask") return { handled: true, asked: [{ question: d.instruction, options: [] }] };
+      if (d?.action === "stuck") return { handled: false, stuck: d.instruction, error: d.instruction };
+      if (d?.action === "repair") {
+        const fix = await (await import("../mechanic.js")).runMechanic({ taskId: lead.id, projectId: parts[0]?.project_id ?? lead.project_id, repo: wt ?? parts[0]?.worktree ?? "", problem: d.instruction });
+        if (!fix.fixed && fix.needsUser.length) return { handled: true, asked: fix.needsUser.map((n) => ({ question: n.question, why: n.why, options: n.options, mustAsk: true })) };
+        text = `${brief}\n\n## The environment\n${fix.fixed ? "Repaired for you" : "Could not be repaired automatically"}: ${fix.summary.slice(0, 400)}`;
+      } else if (d) text = `${brief}\n\n${driverMessage(d, facts)}`;
+    }
+  }
   try {
-    const r = await leadTurn(taskId, brief, "fix");
+    const r = await leadTurn(taskId, text, "fix");
+    if (r.outcome?.kind === "ask") return { handled: true, asked: (r.outcome.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { ...q, options: q.options ?? [] })) };
+    if (r.outcome?.kind === "stuck") return { handled: false, stuck: String(r.outcome.reason), error: String(r.outcome.reason) };
     if (r.busy || (!r.ok && !r.outcome)) return { handled: false, error: r.error, text: r.text };
     return { handled: true, summary: String(r.outcome?.summary ?? r.text ?? "").slice(0, 600) };
   } catch (e: any) { return { handled: false, error: String(e?.message ?? e) }; }
 }
 
 // ------------------------------------------------------------------ steps
+
+/** 3.10: a source the plan needs is on a service that is down – look again every 10 minutes, then say so and pause. */
+export const SOURCE_WAIT_MS = 10 * 60_000, SOURCE_WAITS = 12;
+export function waitForSources(ctx: StepCtx, reason: string | undefined): StepResult | undefined {
+  const n = Number(getTask(ctx.task.id)?.data.sourceWaits ?? 0);
+  if (!reason) { if (n) ctx.save({ sourceWaits: 0 }); return undefined; }
+  if (n >= SOURCE_WAITS) { ctx.save({ sourceWaits: 0 }); return { status: "pause", reason: `I waited two hours: ${reason}. Reconnect it, then reply \`resume ${ctx.task.source_ref ?? ctx.task.id}\`.` }; }
+  ctx.save({ sourceWaits: n + 1 });
+  return { status: "later", reason: `${reason} – I look again in 10 minutes`, retryAt: new Date(Date.now() + SOURCE_WAIT_MS).toISOString() };
+}
 
 export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
   /** 3.2 (Step 7): the end of a bench run – record tokens and quality in `benchmarks`, remove its worktrees and branches. */
@@ -1696,6 +1869,14 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
     const perPhase = perPhaseSessions(ctx.settings);
     // 3.8 (C2): answers to questions marked project-wide are kept for every later ticket of the project
     try { (await import("../askLadder.js")).rememberProjectAnswers(lead.id); } catch { /* best effort */ }
+    // 3.10: what does this ticket depend on? – before the first message (again when the ticket text changed while planning)
+    if (!state.phase || state.phase === "plan") {
+      await (await import("../contextNeeds.js")).scout(ctx, lead.id);
+      lead = getTask(lead.id)!;
+      const down = await (await import("../sourceLedger.js")).sourcesDown(lead).catch(() => []);
+      const w = waitForSources(ctx, down.length ? `${[...new Set(down.map((d) => d.provider))].join(" and ")} cannot be reached; the plan needs ${down.map((d) => d.label).join(", ")}` : undefined);
+      if (w) return w;
+    }
     if (state.sessionId) {
       const r = resumePrompt(lead, seen, parts);
       const notes = await codeNotesForResume(lead, parts);           // §4: the code note, not a re-read
@@ -1757,7 +1938,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         return { status: "later", reason: `API key daily cap reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC when the Claude login resets (same session, nothing is lost)`, retryAt };
       }
       // 2.4 (G4): a usage limit is waited out – the same session resumes by itself at the reset time
-      if (!o && USAGE_LIMIT.test(`${run.text ?? ""} ${run.error ?? ""}`)) {
+      if (!o && limitHit(run.text, run.error)) {
         const retryAt = usageResetAt(`${run.text ?? ""} ${run.error ?? ""}`);
         // 3.9 (C2): with workflow.v39.limitFallback "api-key" the same session goes on with a labelled key until the reset.
         // 3.9.1: only the CLI's own usage-limit wording switches to a (paid) key – "rate limit" text (a test, an API's
@@ -1765,8 +1946,11 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         if (usageLimitText(run.text, run.error) && (await MA.switchToKey(retryAt)).ok) { round--; continue; }
         return { status: "later", reason: `Claude usage limit reached – I carry on by myself at ${retryAt.slice(11, 16)} UTC (same session, nothing is lost)`, retryAt };
       }
+      // 3.10: nothing left to try, or it kept stopping – a pause that says what is in the way, not a crash
+      if (o?.kind === "stuck") return { status: "pause", reason: `${String(o.reason)} Reply with what to do, or \`resume ${lead.source_ref ?? lead.id}\` to let me try again.` };
+      if (!o && driverOn() && !run.error) return { status: "pause", reason: `I stopped ${LEAD_CONTINUATIONS} times without getting further. The last thing I said: ${truncate(String(run.text ?? "").replace(/\s+/g, " "), 300)} Reply \`resume ${lead.source_ref ?? lead.id}\` to continue the same session.` };
       if (!o) return { status: "fail", reason: `The lead session stopped without asking, planning or finishing${run.error ? `: ${run.error}` : ""}. Say "resume ${lead.source_ref}" to continue the same session.` };
-      const asked = o.kind === "ask" ? (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { question: q.question, options: q.options ?? [] })) : [];
+      const asked = o.kind === "ask" ? (o.questions ?? []).map((q: any) => (typeof q === "string" ? { question: q, options: [] } : { ...q, options: q.options ?? [] })) : [];
       if (o.kind === "ask" && lead.data.bench) {
         const { benchAnswers } = await import("../../bench/replay.js");
         const answers = benchAnswers(asked, lead.data.bench.answers ?? []);
@@ -1778,6 +1962,7 @@ export const CLAUDE_STEPS: Record<string, (ctx: StepCtx) => Promise<StepResult>>
         continue;
       }
       if (o.kind === "ask") return { status: "need_info", questions: asked };
+      if (o.kind === "wait") return waitForSources(ctx, String(o.reason))!;
       if (o.kind === "finish") {
         // 3.1: what could not be fetched and what was flagged as a gap go to the PR text and the report with the session's gaps
         const fresh = getTask(lead.id)!.data;

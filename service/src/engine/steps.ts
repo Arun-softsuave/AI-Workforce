@@ -103,13 +103,13 @@ export type WaitsFor = "part_ready" | "credentials" | "base_merged" | "env" | "p
 export class BudgetPause extends Error {}
 
 /** Agents that get the read-only lookup tools. Reviewers deliberately don't: they judge only the ticket, plan and diff. */
-export const LOOKUP_AGENTS = new Set(["pr-reviewer", "comment-resolver", "qa-planner", "qa-triager", "explorer", "analyst", "planner", "implementer", "interviewer", "lead", "contract", "lead-planner", "coordinator", "integration-reviewer"]);
+export const LOOKUP_AGENTS = new Set(["pr-reviewer", "comment-resolver", "qa-planner", "qa-triager", "explorer", "analyst", "planner", "implementer", "interviewer", "lead", "contract", "lead-planner", "coordinator", "integration-reviewer", "ask-gate"]);
 
 /**
  * Agents that understand, plan, build or fix an item also get the knowledge broker (W5 / §9.1: figma, code_search,
  * code_read, code_map, ticket, prd, contract, history, ask) scoped to this item. Reviewers never do.
  */
-export const BROKER_AGENTS = new Set(["explorer", "analyst", "planner", "implementer", "lead", "contract", "lead-planner", "coordinator", "comment-resolver", "interviewer"]);
+export const BROKER_AGENTS = new Set(["explorer", "analyst", "planner", "implementer", "lead", "contract", "lead-planner", "coordinator", "comment-resolver", "interviewer", "ask-gate"]);
 
 /** The lookup scope of one agent call: the same fields in the same order every time, so the tool list stays byte-stable. */
 export function lookupScopeFor(ctx: StepCtx, base: string): import("../agents/lookup.js").LookupScope {
@@ -201,10 +201,12 @@ export function ticketText(t: Task, max = Infinity): string {
   const seen = new Set<string>();
   const once = (line: string) => { const key = line.replace(/\s+/g, " ").trim().toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; };
   const answers = [
-    ...[...(t.data.leadClarifications ?? []), ...(t.data.clarifications ?? [])].map((c: any) => `- Q: ${c.questions?.join(" / ") || "(general)"}\n  A (${c.by}): ${c.answer}`),
+    ...[...(t.data.leadClarifications ?? []), ...(t.data.clarifications ?? [])].filter((c: any) => !c.gate).map((c: any) => `- Q: ${c.questions?.join(" / ") || "(general)"}\n  A (${c.by}): ${c.answer}`),
     // answered from the decision log before it reached you (O4)
     ...(t.data.decided ?? []).map((d: any) => `- Q: ${d.question}\n  A (decided earlier): ${d.answer}`),
   ].filter(once).join("\n");
+  // 3.10: settled by the question gate – shown apart, never as the assignee's word
+  const settled = [...(t.data.leadClarifications ?? []), ...(t.data.clarifications ?? [])].filter((c: any) => c.gate).map((c: any) => `- ${c.questions?.join(" / ")} → ${c.answer}`).filter(once).join("\n");
   const meta = [
     k.issueType ? `Type: ${k.issueType}` : "", k.priority ? `Priority: ${k.priority}` : "", k.labels?.length ? `Labels: ${k.labels.join(", ")}` : "",
     k.fixVersions?.length ? `Fix version: ${k.fixVersions.join(", ")}` : "",
@@ -218,6 +220,7 @@ export function ticketText(t: Task, max = Infinity): string {
     `${k.key ?? t.source_ref ?? ""}: ${k.title ?? t.title ?? ""}`,
     meta,
     answers ? `Clarifications from the assignee (use these – they override assumptions and the text below):\n${answers}` : "",
+    settled ? `Settled without asking the assignee (found in the project, or a small choice – correct it when you can prove it wrong):\n${settled}` : "",
     k.acceptanceCriteria ? `Acceptance criteria (from the ticket's field):\n${k.acceptanceCriteria}` : "",
   ].filter(Boolean).join("\n\n");
   const tail = [
@@ -240,7 +243,7 @@ export function ticketText(t: Task, max = Infinity): string {
  * Clarification rounds are capped so a task never asks forever (settings.workflow.questionRounds, all steps together);
  * after the cap it proceeds with the recommended options and states its assumptions.
  */
-export const clarifyRoundsLeft = (t: Task, s: Settings = loadSettings()) => s.workflow.questionRounds - (t.data.clarifications ?? []).length;
+export const clarifyRoundsLeft = (t: Task, s: Settings = loadSettings()) => s.workflow.questionRounds - (t.data.clarifications ?? []).filter((c: any) => !c.gate).length;
 
 export const TICKET_BLOCK_CHARS = 9000;
 /** The ticket as data. 2.4: the description is shortened before anything else – the answers are never cut. */
@@ -2162,6 +2165,11 @@ async function sessionFix(ctx: StepCtx, wt: string | undefined, brief: string): 
     // 3.2 (Step 5): the session hit the usage limit – the fallback agent would hit it too; the step waits for the reset
     const lim = usageLimitText(r.error, r.text);
     if (!r.handled && lim) throw new UsageLimit(lim);
+    if (r.asked?.length) {                      // 3.10: asked before the ticket's next step (through the gate), never lost
+      const lead = ctx.task.data.leadId ?? ctx.task.id;
+      mergeData(lead, { askRaw: [...(getTask(lead)?.data.askRaw ?? []), ...r.asked] });
+      return { ok: true, data: { summary: "waiting for the user's answer" } };
+    }
     if (!r.handled) return undefined;
     if (!ctx.usage.agents.includes("lead")) ctx.usage.agents.push("lead");     // its tokens are added to the ticket by the turn
     return { ok: true, data: { summary: r.summary ?? "" } };
@@ -2666,6 +2674,8 @@ export async function sendFixes(lead: Task, items: { part: Task; msg: string }[]
   const { fixWithSession } = await import("./steps/claudeLead.js");
   const brief = todo.map((i) => `### Repository ${i.part.project_id}\n${i.msg}`).join("\n\n");
   const r = await fixWithSession(lead.id, undefined, `## ${what} – fix these, run the affected tests, commit, then finish\nFor a ticket line you cannot deliver: ask_user whether to leave its row out – never drop it yourself.\n${untrusted("checks", brief)}`).catch(() => ({ handled: false } as any));
+  if (r?.asked?.length) return { status: "need_info", context: what, questions: r.asked };
+  if (r?.stuck) return { status: "pause", reason: r.stuck };
   if (!r?.handled) return { status: "pause", reason: `${what}: the ticket's session could not take the fix:\n${truncate(brief, 1200)}` };
   let moved = 0;
   for (const p of partsOf(lead.id)) {
@@ -3933,15 +3943,30 @@ export const STEPS: Record<string, StepFn> = {
     // 3.0: past the usual 2 rounds the fixing goes on only while the blocking items keep dropping (hard cap fixRounds)
     const lastCount = typeof ctx.task.data.integration?.blockingCount === "number" ? ctx.task.data.integration.blockingCount : Number.POSITIVE_INFINITY;
     const noProgress = rounds >= 2 && (!judgmentOn("progressRounds", ctx.settings) || rounds >= fixRoundsFor(ctx.settings) || !(blocking.length + failingTests.length < lastCount));
-    if (noProgress) {
+    // 3.10: "N rounds are over" is no reason to ask – a fresh judge reads what is stuck: fix it another way, the finding is
+    // wrong, or a person must decide (at most 3 more rounds)
+    let judged: Awaited<ReturnType<typeof import("./verifyJudge.js").judgeStuck>> | undefined;
+    if (noProgress && v37On("verify", ctx.settings) && !ctx.task.data.integrationAccepted && !failingTests.length) {
+      const J = await import("./verifyJudge.js");
+      judged = await J.judgeStuck(ctx, { used: ctx.task.data.integrationJudged ?? 0, max: 3, rounds, cwd: parts[0].worktree!, dirs: parts.slice(1).map((p) => p.worktree!),
+        findings: blocking.map((x: any) => ({ checker: "integration", severity: x.severity ?? "major", description: String(x.description ?? ""), repo: x.repo, fix: x.fix })) });
+      if (judged?.verdict === "wrong" && blocking.every((b: any) => judged!.dismissed.some((x) => J.sameFinding(x, String(b.description ?? ""))))) {
+        ctx.save({ integration: { ...integ, pass: true, rounds, dismissed: blocking, why: judged.why } });
+        return { status: "ok", note: `the remaining integration findings are mistaken (${truncate(judged.why, 160)})` };
+      }
+      if (judged?.verdict === "fix") ctx.save({ integrationJudged: (ctx.task.data.integrationJudged ?? 0) + 1 });
+    }
+    if (noProgress && judged?.verdict !== "fix") {
       ctx.save({ integration: { ...integ, pass: false, rounds, blockingCount: blocking.length + failingTests.length } });
       // 3.7 (G-20): blockers left after the fix rounds are not waved through – you decide (accept → listed in the PR)
       if (v37On("verify", ctx.settings) && !ctx.task.data.integrationAccepted) {
         const list = [...blocking.map((x: any) => `- [${x.severity ?? "major"}${x.repo ? ` · ${x.repo}` : ""}] ${x.description}`), ...failingTests.map((p) => `- [${p.project_id}] tests failing`)];
         ctx.save({ integrationAsked: true });
         return { status: "need_info", context: "Integration check", questions: [{
+          mustAsk: true,
           question: `After ${rounds} fix rounds the repositories still don't fit together in ${list.length} point${list.length === 1 ? "" : "s"}:\n${list.slice(0, 12).join("\n")}\nWhat should happen?`,
           options: ["Fix them – one more round", "Accept them – list them in the PR and go on"],
+          ...(judged?.why ? { why: judged.why } : {}),
         }] };
       }
       return { status: "ok", note: `${blocking.length} integration issues remain – ${ctx.task.data.integrationAccepted ? "you accepted them; " : ""}shown at the PR approval` };
@@ -3952,7 +3977,7 @@ export const STEPS: Record<string, StepFn> = {
     if (ctx.task.playbook === "dev-claude") {
       const lines = blocking.map((x: any) => `- [${x.repo || "both"}] ${x.description}${x.fix ? ` → fix: ${x.fix}` : ""}`);
       if (failingTests.length) lines.push(...failingTests.map((p) => `- [${p.project_id}] the tests are failing – make them pass`));
-      const viaSession = await sessionFix(ctx, "", `## The integration check of ${ids.join(" and ")} found problems (round ${rounds + 1})\nFix each one on the side it names, keep the contract identical on both sides, run the tests of every repository you change, commit, then finish.\n${untrusted("integration", lines.join("\n"))}`).catch(() => undefined);
+      const viaSession = await sessionFix(ctx, "", `## The integration check of ${ids.join(" and ")} found problems (round ${rounds + 1})\nFix each one on the side it names, keep the contract identical on both sides, run the tests of every repository you change, commit, then finish.\n${untrusted("integration", lines.join("\n"))}${judged?.verdict === "fix" ? `\n\n## What to do differently this time\n${untrusted("judge", judged.why)}` : ""}`).catch(() => undefined);
       if (viaSession) {
         // 2.5 (B4): only the repositories the session's fix moved go through the final checks again
         for (const p of parts) {

@@ -465,7 +465,7 @@ export async function toolDecide(args: ToolArgs, ctx: ToolCtx): Promise<ToolResu
     const pendingAction = p.approvals.find((x) => x.task.id === t.id)?.approval.action;
     const { REPLAN_ACTIONS } = await import("../approvals/approvals.js");
     if (pendingAction && !REPLAN_ACTIONS.has(pendingAction)) {
-      const r = await decideAndApply(ref, "rejected", ctx.who, (ctx.channel ?? "teams-personal") as any, `Make this change first, then ask again: ${change}`);
+      const r = await decideAndApply(ref, "rejected", ctx.who, (ctx.channel ?? "teams-personal") as any, `Make this change first, then ask again: ${change}`, { understood: true });
       return said(r.ok ? `✏️ Got it – making your change to ${ref} first: "${truncate(change, 120)}". It comes back here before anything goes out.` : r.message, r.ok);
     }
     mergeData(t.id, { planChanges: [...(t.data.planChanges ?? []), { text: change, by: ctx.who, at: new Date().toISOString() }] });
@@ -656,12 +656,8 @@ export async function toolControl(args: ToolArgs, ctx: ToolCtx): Promise<ToolRes
       }
       // 3.5.1 (L34): a pause stops now – the ticket's Claude session and the checks / tests running in its folders
       try {
-        const { abortLead } = await import("../engine/steps/claudeLead.js");
-        const { stopProcessesIn } = await import("../core/procs.js");
-        const all = [t, ...members, ...partsOf(t.id)];
-        for (const x of all) abortLead(x.id);
-        const stopped = stopProcessesIn(all.map((x: any) => x.worktree));
-        if (stopped) audit(`user:${ctx.who}`, "task.processes_stopped", t.id, { stopped });
+        const { stopWork } = await import("../engine/stopWork.js");
+        await stopWork([t, ...members], `user:${ctx.who}`);
       } catch (e: any) { logger.warn("pause: could not stop the running work", { error: e?.message }); }
       recordUndo({ kind: "pause", itemId: t.id, ref, at: Date.now() });
       return said(`⏸️ Paused ${ref}${members.length ? (parts.length === members.length ? ` in ${parts.length === 2 ? "both" : parts.length} repositories` : ` and its ${members.length} ticket${members.length === 1 ? "" : "s"}`) : ""}${untilText}${notUnderstood}. Say "resume ${ref}" to continue${untilIso ? " earlier" : ""}.`);

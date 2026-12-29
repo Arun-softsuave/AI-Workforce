@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { v310On } from "../core/config.js";
 import fs from "node:fs";
 import { truncate, sha256 } from "../core/util.js";
 import { clients, isConnected } from "../connectors/registry.js";
@@ -211,10 +212,13 @@ export async function runLookup(name: string, args: any, ctx: LookupScope = {}):
   const t = LOOKUP_TOOLS.find((x) => x.name === name);
   if (!t || !t.available(ctx)) return { text: `${name} is not available (the service is not connected).`, isError: true };
   // 3.7 (G-26): what this item's agents looked up is recorded – the plan gate names what nobody opened
-  if (ctx.itemId) { try { (await import("../knowledge/research.js")).recordLookup(ctx.itemId, name, args); } catch { /* best effort */ } }
+  // 3.10: only a lookup that ANSWERED counts as opened (a Figma that was down used to pass the plan gate)
+  const opened = async () => { if (ctx.itemId) { try { (await import("../knowledge/research.js")).recordLookup(ctx.itemId, name, args); } catch { /* best effort */ } } };
+  const strict = v310On("scout");
+  if (!strict) await opened();
   if (t.raw) {
     // broker tools: the broker counts, caches and answers repeats itself
-    try { return { text: await t.run(args ?? {}, ctx), isError: false }; }
+    try { const text = await t.run(args ?? {}, ctx); if (strict) await opened(); return { text, isError: false }; }
     catch (e: any) { return { text: `Lookup failed: ${truncate(e.message ?? String(e), 300)}`, isError: true }; }
   }
   const { full, ...rest } = args ?? {};
@@ -227,6 +231,7 @@ export async function runLookup(name: string, args: any, ctx: LookupScope = {}):
     const gv = name.startsWith("code_") ? graphVersion(ctx, rest.repo) : undefined;
     if (gv) out = cacheGet(`lookup:${callKey}`, gv)?.text;
     if (out === undefined) { out = await t.run(rest, ctx); if (gv) cachePut(`lookup:${callKey}`, gv, out); }
+    if (strict && !/^Could not read /.test(out)) await opened();
     const hash = sha256(out).slice(0, 16);
     const seen = lookupSeen.get(ctx) ?? new Map<string, string>();
     if (seen.get(callKey) === hash && !full) return { text: `[unchanged since your earlier ${name} result with the same arguments in this run – it is above in your context. Ask again with full: true if you no longer have it.]`, isError: false };
@@ -245,9 +250,12 @@ export async function lookupServer(ctx: LookupScope): Promise<any> {
     tools: availableLookups(ctx).map((t) => tool(t.name, t.description, { ...t.shape, full: FULL_ARG } as any, async (args: any) => {
       const r = await runLookup(t.name, args, ctx);
       return { content: [{ type: "text" as const, text: r.text }], isError: r.isError };
-    }, { annotations: { readOnlyHint: true } })),
+    }, { annotations: { readOnlyHint: true } })).map((t: any) => (ALWAYS_LOADED_LOOKUPS.has(t.name) ? { ...t, _meta: { ...(t._meta ?? {}), "anthropic/alwaysLoad": true } } : t)),
   });
 }
+
+/** 3.10 (part 6): the lookups most tickets need are there from the first call; the rest is found by tool search. */
+export const ALWAYS_LOADED_LOOKUPS = new Set(["figma", "prd", "doc_section", "ticket", "jira_get_issue", "history", "code_query", "code_search", "code_affected"]);
 
 export const CODE_GRAPH_RULE =
   "A code graph of the repositories is available: code_query (plain-words question), code_explain (one symbol: definition + connections), code_affected (what depends on it), code_path (how two symbols connect). " +
