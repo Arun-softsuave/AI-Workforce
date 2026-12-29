@@ -11,6 +11,7 @@ import { syncProject } from "./index.js";
 import { brainStatus } from "./controls.js";
 import { formatNotes } from "./reader.js";
 import { mcpSession, parseChatList, isReadTool } from "./sources/toolPolicy.js";
+import { teamsHeaders, TEAMS_SIGN_IN } from "./sources/teamsMcp.js";
 
 export interface SetupIo {
   ask(question: string): Promise<string>;
@@ -22,11 +23,14 @@ const list = (v: unknown) => (typeof v === "string" ? v.split(",").map((x) => x.
 
 /** List the user's chats through the MCP's list/search tool (read-only by name). */
 export async function listTeamsChats(url: string, f: typeof fetch = fetch): Promise<{ id: string; title: string }[]> {
-  const s = await mcpSession(url, {}, f);
+  // 3.9.7: signed in like the reader (before, every listing was refused by a server that needs a sign-in)
+  let s: Awaited<ReturnType<typeof mcpSession>>;
+  try { s = await mcpSession(url, await teamsHeaders(url), f); }
+  catch (e: any) { throw e?.status === 401 || e?.status === 403 ? Object.assign(new Error(TEAMS_SIGN_IN), { signIn: true }) : e; }
   const tools = (await s.listTools()).filter(isReadTool);
   const tool = tools.find((t) => /list.*chat|chats|get.*chats|conversations/i.test(t)) ?? tools.find((t) => /list/i.test(t));
   if (!tool) return [];
-  return parseChatList(await s.callTool(tool, {}));
+  return parseChatList(await s.callTool(tool, s.params(tool).includes("limit") ? { limit: 100 } : {}));
 }
 
 /** The chat picker (setup and `aiw chats add`): list the chats the MCP returns, the user types the numbers to read. */
@@ -106,6 +110,7 @@ export async function sharedCommand(verb: string, projectId: string | undefined,
       `  notes cached ${s.cached}, outbox ${s.outbox}, last 24 h: ${s.stats.fresh} new, ${s.stats.updated} updated, ${s.stats.open} open, ${s.stats.wrong} wrong`,
       `  sources: ${s.sources.map((x) => `${x.id} ${x.enabled ? (x.down ? "DOWN" : x.ok === false ? "failed" : "on") : "off"}`).join(", ")}`,
       `  git share: ${s.gitShare === undefined ? (s.backend === "server" ? "off (the team server shares the knowledge)" : "not asked yet") : s.gitShare ? "yes" : "no"}`,
+      ...(autoStatus(s.project)?.ok ? [`  ${autoStatus(s.project)!.reason}`] : []),
       ...(s.migrated ? [`  local knowledge uploaded: ${s.migrated}`] : []),
       ...(s.byKind && Object.keys(s.byKind).length ? [`  notes by kind: ${Object.entries(s.byKind).sort().map(([k, v]) => `${k} ${v}`).join(", ")}`] : [])].join("\n")).concat(notConnected).join("\n\n");
   }
@@ -120,7 +125,7 @@ export async function sharedCommand(verb: string, projectId: string | undefined,
   if (!projectId) return `Usage: aiw brain shared ${verb} <project>`;
   // 3.9.4: --full fetches the whole space again (repairs a cache that missed notes) and regenerates the local views
   if (verb === "sync" && rest.includes("--full")) { const { resetCacheSince } = await import("./cache.js"); resetCacheSince(projectId); }
-  if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }
+  if (verb === "sync") { const r = await syncProject(projectId); return r.ok ? `Synced ${projectId}: ${r.sent} outbox batch(es) sent, ${r.changed} note(s) changed, ${r.total} cached.${r.readOnly ? ` You can read this brain but not add to it (no push access): ${r.left} batch(es) of yours wait on this computer.` : ""}` : `Sync failed: ${r.error} – ${r.left} batch(es) stay in the outbox.`; }
   if (verb === "search") { const q = rest.join(" "); if (!q) return "Usage: aiw brain shared search <project> <words>"; const n = await (await import("./knowledge.js")).searchTeam(projectId, q, 10); return n.length ? formatNotes(n) : "Nothing found."; }
   if (verb === "read") { const { runReader } = await import("./reader.js"); return (await runReader(projectId)).map((r) => `${r.source}: ${r.status}${r.detail ? ` – ${r.detail}` : ""}`).join("\n") || "No sources are set up."; }
   return "Usage: aiw brain shared setup|status|sync|search|read|migrate <project>";

@@ -5,7 +5,8 @@
  */
 import { v39On, getProject, upsertProject, loadProjects, type ProjectBrain } from "../../core/config.js";
 import { spaceOf } from "./backend.js";
-import { teamsMcpUrl } from "./sources/teamsMcp.js";
+import { teamsMcpUrl, teamsLoginService } from "./sources/teamsMcp.js";
+import { hasMcpLogin } from "../../connectors/mcpOAuth.js";
 import { cursorRows } from "./sources/types.js";
 
 export const CHATS_OFF = "Team chats reading is switched off (workflow.v39.brainChatsStep).";
@@ -23,7 +24,7 @@ export function chatsConfiguredFor(projectId: string, projects = loadProjects())
   return projects.some((p) => hasChats(p.brain) && (p.id === projectId || spaceOf(p.id) === space));
 }
 
-export interface ChatsCheck { disabled: boolean; configured: boolean; projects: string[]; missing: string[]; message: string }
+export interface ChatsCheck { /** 3.9.7: signed in to the Teams chat service on this computer (undefined: no service set) */ teamsSignedIn?: boolean; disabled: boolean; configured: boolean; projects: string[]; missing: string[]; message: string }
 
 /** The onboarding step's first look: switched off, already set up (every project's space has chosen chats), or to ask. */
 export function chatsCheck(): ChatsCheck {
@@ -31,7 +32,8 @@ export function chatsCheck(): ChatsCheck {
   if (!chatsOn()) return { disabled: true, configured: false, projects, missing: [], message: CHATS_OFF };
   const missing = projects.filter((id) => !chatsConfiguredFor(id));
   const configured = projects.length > 0 && missing.length === 0;
-  return { disabled: false, configured, projects, missing,
+  const url = teamsMcpUrl();
+  return { disabled: false, configured, ...(url ? { teamsSignedIn: hasMcpLogin(teamsLoginService(url)) } : {}), projects, missing,
     message: configured ? CHATS_ALREADY : projects.length ? `Chats are not chosen yet for: ${missing.join(", ")}.` : "No project yet – chats are chosen per project." };
 }
 

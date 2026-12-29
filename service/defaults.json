@@ -1,8 +1,9 @@
 {
-  "_comment": "Plugin-level defaults shipped with this copy of AI Workforce. settings.yaml (workflow.v39.*) overrides them; projects.<id>.brain.url overrides brainUrl per project.",
+  "_comment": "Plugin-level defaults shipped with this copy of AI Workforce. settings.yaml (workflow.v39.*) overrides them; projects.<id>.brain.url overrides brainUrl per project, projects.<id>.brain.teamsMcpUrl the Teams chat service.",
   "workflow": {
     "v39": {
-      "brainUrl": "https://aiw-brain.softsuaveai.space"
+      "brainUrl": "https://aiw-brain.softsuaveai.space",
+      "teamsMcpUrl": "https://teams-mcp.softsuaveai.space/mcp"
     }
   }
 }

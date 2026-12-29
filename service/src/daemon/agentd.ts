@@ -43,7 +43,7 @@ async function main(): Promise<void> {
   // Connector health (W3): every 5 min one cheap call per connector; down -> work that needs it waits, one reconnect message
   const stopHealth = startHealthLoop();
   // 3.9.2: every project joins its repository's notes space on the team server with the GitHub sign-in (background)
-  void import("../brain/shared/autoConnect.js").then((A) => A.autoConnectAll())
+  void import("../brain/shared/autoConnect.js").then((A) => A.autoConnectAll({ recheck: true }))
     .then((r) => { if (Object.keys(r).length) logger.info("shared brain auto-connect", Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.ok ? `ok ${v.space}` : v.reason]))); })
     // 3.9.3: then the one-time upload of local knowledge (G4) and a cache sync + local refresh of every shared project (G2)
     .then(async () => {

@@ -37,7 +37,7 @@ Setup
   aiw brain onboard <project> [--no-ai] [--full] | confirm <project> | show <project> | ask <project> "question" | rebuild <project>
   aiw brain shared setup <project> | status [project] | sync <project> | search <project> <words> | read <project>   the team's shared brain (server / git / local)
   aiw brain view [project] [--no-open]   see the project's whole brain in the browser: graph, notes, search (this computer only)
-  aiw chats [check] | add <project> [--list] [--teams-chats a,b] [--slack-channels c1,c2] | remove <project> <chat> | pause|resume <project>   team chats read into the brain
+  aiw chats [check] | login | logout | add <project> [--list] [--teams-chats a,b] [--slack-channels c1,c2] | remove <project> <chat> | pause|resume <project>   team chats read into the brain
   aiw conventions detect|show|confirm <project>   team rules: base branch, branch/commit style, rule files, PR template, checks
   aiw graph [status|install|build [project]|query <project> "<q>"]   code graphs (Graphify, code only, no AI tokens) the agents search first
   aiw conventions set <project> [--base dev] [--branch "{type}/{key}/{slug}"] [--commit "{type}({scope}): {summary} {key}"] [--checks "a;;b"]

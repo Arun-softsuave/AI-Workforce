@@ -6,7 +6,8 @@ import { Store } from "./store.js";
 import { authenticate } from "./auth.js";
 import { LIMITS, safeName } from "./notes.js";
 import { GitHubAuth, githubToken } from "./github.js";
-import { spaceRepos, planRegister, recordSpace, loadSpaces } from "./spaces.js";
+import { spaceRepos, planRegister, recordSpace, loadSpaces, resolveSpace, findSpaces, restoreMerged } from "./spaces.js";
+import { joinSpace } from "./join.js";
 import { issueViewToken, checkViewToken } from "./viewtoken.js";
 import { GRAPH_HTML } from "./graphPage.js";
 import { homeHtml, HOME_CSP } from "./homePage.js";
@@ -62,7 +63,7 @@ function readBody(req) {
 
 /**
  * Create the server (not yet listening).
- * @param {{vault: string, log?: (m: string) => void, githubApi?: string, githubCacheMs?: number}} opts
+ * @param {{vault: string, log?: (m: string) => void, githubApi?: string, githubCacheMs?: number, backupDir?: string}} opts
  * githubApi: the GitHub API base URL (default env GITHUB_API_URL, else https://api.github.com) – tests point it at a fake.
  */
 export async function createMemoryServer(opts) {
@@ -70,12 +71,21 @@ export async function createMemoryServer(opts) {
   const store = new Store({ vault: opts.vault, log });
   await store.init();
   // 3.9.4 (O2): a new space folder gets its own Obsidian vault config; the host's AIW registers it with Obsidian
+  // 3.9.7: a merge that was cut off (power, restart) between the forwarding entry and the move is finished now
+  for (const [from, m] of Object.entries(loadSpaces(opts.vault).movedTo || {})) {
+    const r = await store.migrate(from, m.to, m.by || "aiw-memory-server");
+    if (r.moved) log(`finished merging ${from} into ${m.to}: ${r.moved} note(s)`);
+  }
   store.onNewSpace = opts.onNewSpace || ((space) => log(`new space ${space}: Obsidian vault config written`));
   // 3.9.3 (G8): hand edits in the vault (Obsidian on the host) – on unless watch: false / --no-watch / AIW_MEMORY_WATCH=0
   // (started when the server listens, stopped when it closes – a store used without a listening server never watches)
   const watchOn = opts.watch ?? process.env.AIW_MEMORY_WATCH !== "0";
   const locks = new Locks();
   const gh = new GitHubAuth({ api: opts.githubApi, cacheMs: opts.githubCacheMs });
+  // 3.9.7: joining decides and records in one go – two people joining at the same moment are served one after the other
+  let joining = Promise.resolve();
+  const oneAtATime = (fn) => { const r = joining.then(fn); joining = r.catch(() => {}); return r; };
+  const at = (space) => resolveSpace(opts.vault, space);       // a merged space's old name leads to the new one
 
   const server = httpServer(async (req, res) => {
     try {
@@ -92,11 +102,12 @@ export async function createMemoryServer(opts) {
         if (!vt) return send(res, 401, { error: "view token invalid or expired – run: aiw brain graph" });
         if (path === "/graph") return sendHtml(res, GRAPH_HTML);
         if (path === "/graph.json") {
-          if ((q.space || vt.space) !== vt.space) return send(res, 403, { error: "view token is for another space" });
+          vt.space = at(vt.space);
+          if (at(q.space || vt.space) !== vt.space) return send(res, 403, { error: "view token is for another space" });
           return send(res, 200, store.graph(vt.space));
         }
         const n = store.get(decodeURIComponent(path.slice(6)));
-        if (!n || n.project !== vt.space) return send(res, 404, { error: "not found" });
+        if (!n || n.project !== at(vt.space)) return send(res, 404, { error: "not found" });
         return send(res, 200, n);
       }
       // who is calling: a GitHub token (checked against GitHub, never stored) or an invite key (admin / scripts)
@@ -122,6 +133,23 @@ export async function createMemoryServer(opts) {
       };
       const deny = (space, need) => send(res, 403, { error: `${user} has no ${need === "read" ? "read (pull)" : "write (push)"} access to a GitHub repository of space ${space}` });
 
+      /** Move notes saved under local project ids (before repo spaces) into the space – once; the folder is gone after. */
+      const migrateOld = async (space) => {
+        const migrated = {};
+        const known = loadSpaces(opts.vault).spaces;
+        // 3.9.7: someone who may only read still joins – there is just nothing they can move
+        if (!Array.isArray(body.migrateFrom) || !(await can(space, "write"))) return migrated;
+        for (const from of body.migrateFrom.slice(0, 20).map(String)) {
+          if (!safeName(from) || from === space || from.includes("__") || known[from]) continue;
+          const m = await store.migrate(from, space, user);
+          if (m.moved) { migrated[from] = m.moved; log(`moved ${m.moved} note(s) from ${from} to ${space} by ${user}`); }
+        }
+        return migrated;
+      };
+      /** @type {any} */ let body;
+
+      if (q.project) q.project = at(q.project);
+      if (q.space) q.space = at(q.space);
       if (req.method === "GET" && (path === "/search" || path === "/changes")) {
         if (q.project && !safeName(q.project)) return send(res, 400, { error: "bad project" });
         if (who.kind === "github" && !q.project) return send(res, 400, { error: "project (space) required" });
@@ -142,16 +170,24 @@ export async function createMemoryServer(opts) {
         return send(res, 200, store.graph(q.space));
       }
       if (req.method === "GET" && path.startsWith("/spaces/")) {
-        const space = decodeURIComponent(path.slice(8));
-        if (!safeName(space)) return send(res, 400, { error: "bad space" });
+        if (!safeName(decodeURIComponent(path.slice(8)))) return send(res, 400, { error: "bad space" });
+        const space = at(decodeURIComponent(path.slice(8)));
         return send(res, 200, { space, repos: spaceRepos(opts.vault, space), read: await can(space, "read"), write: await can(space, "write") });
       }
       if (req.method !== "POST") return send(res, 404, { error: "not found" });
-      const body = await readBody(req);
+      body = await readBody(req);
+
+      if (path === "/spaces/join" && process.env.AIW_MEMORY_JOIN !== "0") {
+        const r = await oneAtATime(() => joinSpace({ vault: opts.vault, store, gh, token: who.token ?? null, user, repos: body.repos, log, backupDir: opts.backupDir || `${opts.vault}-backups` }));
+        const migrated = await migrateOld(r.space);
+        return send(res, 200, { ...r, joined: !r.created, repos: spaceRepos(opts.vault, r.space), migrated,
+          notes: [...store.notes.values()].filter((n) => n.project === r.space).length, read: await can(r.space, "read"), write: await can(r.space, "write") });
+      }
 
       if (path === "/spaces/register") {
-        const space = String(body.space || "");
+        const space = at(String(body.space || ""));
         if (!safeName(space)) return send(res, 400, { error: "bad space" });
+        const refused = await oneAtATime(async () => {
         const plan = planRegister(opts.vault, space, body.repos);
         if (plan.error) return send(res, plan.status, { error: plan.error });
         if (who.kind === "github") {
@@ -159,20 +195,22 @@ export async function createMemoryServer(opts) {
             for (const r of plan.added) if (!(await gh.permission(/** @type {string} */ (who.token), r)).push) return send(res, 403, { error: `${user} needs push access to ${r} to add it to space ${space}` });
           } else if (!(await can(space, "read"))) return deny(space, "read");
         }
-        if (plan.added.length) { recordSpace(opts.vault, space, plan.repos, user); log(`space ${space} ${plan.create ? "created" : "grew"} by ${user}: ${plan.added.join(", ")}`); }
-        // move notes saved under local project ids (before repo spaces) into the space – once; the folder is gone after
-        const migrated = {};
-        const known = loadSpaces(opts.vault).spaces;
-        for (const from of Array.isArray(body.migrateFrom) ? body.migrateFrom.slice(0, 20).map(String) : []) {
-          if (!safeName(from) || from === space || from.includes("__") || known[from]) continue;
-          if (!(await can(space, "write"))) return deny(space, "write");
-          const m = await store.migrate(from, space, user);
-          if (m.moved) { migrated[from] = m.moved; log(`moved ${m.moved} note(s) from ${from} to ${space} by ${user}`); }
+        // 3.9.7: a repository is in one space only – plugins before 3.9.7 name the space themselves and would split a brain
+        if (process.env.AIW_MEMORY_JOIN !== "0" && plan.added.length) {
+          const ids = [];
+          for (const r of plan.added) ids.push({ name: r, id: who.token ? (await gh.permission(who.token, r)).id : undefined });
+          const folders = [...new Set([...store.notes.values()].map((n) => n.project))];
+          if (findSpaces(opts.vault, ids, folders).some((s) => s !== space)) return send(res, 409, { error: "this repository already has a shared brain under another name – update the AI Workforce plugin to 3.9.7 or later to join it" });
         }
+        if (plan.added.length) { recordSpace(opts.vault, space, plan.repos, user); log(`space ${space} ${plan.create ? "created" : "grew"} by ${user}: ${plan.added.join(", ")}`); }
+        return null;
+        });
+        if (refused !== null) return;
+        const migrated = await migrateOld(space);
         return send(res, 200, { space, repos: spaceRepos(opts.vault, space), migrated, read: await can(space, "read"), write: await can(space, "write") });
       }
       if (path === "/view-token") {
-        const space = String(body.space || "");
+        const space = at(String(body.space || ""));
         if (!safeName(space)) return send(res, 400, { error: "bad space" });
         if (!(await can(space, "read"))) return deny(space, "read");
         const t = issueViewToken(opts.vault, space, user, body.ttlSec);
@@ -183,7 +221,9 @@ export async function createMemoryServer(opts) {
         const list = Array.isArray(body) ? body : Array.isArray(body.notes) ? body.notes : null;
         if (!list) return send(res, 400, { error: "body must be an array of notes or {notes: [...]}" });
         if (list.length > LIMITS.notesPerRequest) return send(res, 413, { error: `at most ${LIMITS.notesPerRequest} notes per request` });
+        for (const c of list) if (c && typeof c.project === "string") c.project = at(c.project);
         for (const sp of new Set(list.map((c) => c?.project).filter(safeName))) if (!(await can(sp, "write"))) return deny(sp, "write");
+        for (const c of list) if (c && typeof c.project === "string") c.project = at(c.project);   // merged while access was checked
         const r = await store.save(list, user);
         log(`save by ${user}: ${r.results.length} candidate(s), commit ${r.commit || "none"}`);
         return send(res, 200, r);
@@ -197,6 +237,7 @@ export async function createMemoryServer(opts) {
       }
       if (path === "/lock/acquire" || path === "/lock/release") {
         if (!safeName(body.project) || !body.source) return send(res, 400, { error: "project and source required" });
+        body.project = at(body.project);
         if (!(await can(body.project, "write"))) return deny(body.project, "write");
         const holder = String(body.holder || user);
         const r = path.endsWith("acquire") ? locks.acquire(body.project, String(body.source), holder, body.ttlSec) : locks.release(body.project, String(body.source), holder);
@@ -207,11 +248,12 @@ export async function createMemoryServer(opts) {
         if (who.kind === "github") {
           const touched = await store.commitProjects(commit);
           if (!touched.length) return send(res, 403, { error: "only note commits can be undone with a GitHub token" });
-          for (const sp of touched) if (!(await can(sp, "write"))) return deny(sp, "write");
+          for (const sp of touched) if (!(await can(at(sp), "write"))) return deny(sp, "write");
         }
         const r = await store.undo(commit);
         if (r.error) return send(res, r.status || 400, { error: r.error });
-        log(`undo by ${user}: ${r.reverted}`);
+        const back = restoreMerged(opts.vault, [...new Set([...store.notes.values()].map((n) => n.project))]);
+        log(`undo by ${user}: ${r.reverted}${back.length ? ` (spaces apart again: ${back.join(", ")})` : ""}`);
         return send(res, 200, r);
       }
       return send(res, 404, { error: "not found" });

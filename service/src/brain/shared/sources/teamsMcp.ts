@@ -5,29 +5,49 @@
  *    update denied. If listing fails, the session gets the server and the guard checks every call by name.
  *  - Only the chats in brain.teamsChats can be read: the PreToolUse guard refuses any other chat argument.
  */
+import { createHash } from "node:crypto";
 import { getSecret, type SecretName } from "../../../core/secrets.js";
-import { loadSettings } from "../../../core/config.js";
+import { loadSettings, pluginDefaults, v39On } from "../../../core/config.js";
+import { mcpAccessToken, type McpService } from "../../../connectors/mcpOAuth.js";
 import { brainOf } from "../backend.js";
-import { discoverTools, splitTools, readGuard } from "./toolPolicy.js";
+import { mcpSession, splitTools, readGuard } from "./toolPolicy.js";
 import type { SourceAdapter } from "./types.js";
 
 export const TEAMS_SERVER = "brain_teams";
 
-export function teamsMcpUrl(projectId: string): string | undefined {
-  const b = brainOf(projectId);
-  if (b.teamsMcpUrl) return b.teamsMcpUrl;
-  try { const v = (loadSettings().workflow as any)?.v39?.teamsMcpUrl; return v ? String(v) : undefined; } catch { return undefined; }
+/** The endpoint: the project's own, else the user's setting, else the plugin's defaults.json (3.9.7). */
+export function teamsMcpUrl(projectId?: string): string | undefined {
+  const own = projectId ? brainOf(projectId).teamsMcpUrl : undefined;
+  if (own) return own;
+  let v: unknown;
+  try { v = (loadSettings().workflow as any)?.v39?.teamsMcpUrl; } catch { /* no settings */ }
+  v ??= pluginDefaults().workflow?.v39?.teamsMcpUrl;
+  return typeof v === "string" && /^https?:\/\//i.test(v.trim()) ? v.trim() : undefined;
 }
 
-/** Optional bearer token for the MCP (OS vault brain.teamsMcp.token); the MCP's own sign-in is used when absent. */
-function headers(): Record<string, string> {
-  const t = getSecret("brain.teamsMcp.token" as SecretName);
+/** 3.9.7: the browser sign-in for one endpoint (tokens encrypted on this computer; another endpoint has its own). */
+export const teamsLoginService = (url: string): McpService =>
+  ({ id: "teams-chats", label: "Microsoft Teams (your chats)", url, store: `teams-chats-${createHash("sha256").update(url).digest("hex").slice(0, 10)}`, grants: ["authorization_code"] });
+
+/** The one place that signs requests to the Teams MCP: a token kept by hand (OS vault), else the browser sign-in. */
+export async function teamsHeaders(url: string): Promise<Record<string, string>> {
+  const t = getSecret("brain.teamsMcp.token" as SecretName) ?? (v39On("brainTeamsLogin") ? await mcpAccessToken(teamsLoginService(url)) : undefined);
   return t ? { authorization: `Bearer ${t}` } : {};
 }
 
-let discover: typeof discoverTools = discoverTools;
+export const TEAMS_SIGN_IN = "Teams needs a sign-in to read your chats: aiw chats login (or /aiw-chats)";
+type Discover = (url: string, headers: Record<string, string>) => Promise<string[] | undefined>;
+/** Its tools – or an error: a source that cannot be reached must never look like "no new messages". */
+const askTools: Discover = async (url, h) => {
+  try { const names = await (await mcpSession(url, h)).listTools(); return names.length ? names : undefined; }
+  catch (e: any) {
+    if (e?.status === 401 || e?.status === 403) throw Object.assign(new Error(TEAMS_SIGN_IN), { signIn: true });
+    throw new Error(`the Teams chat service could not be reached (${String(e?.message ?? e).slice(0, 120)})`);
+  }
+};
+let discover: Discover = askTools;
 /** For tests: replace tool discovery. */
-export function setTeamsDiscovery(f?: typeof discoverTools): void { discover = f ?? discoverTools; }
+export function setTeamsDiscovery(f?: Discover): void { discover = f ?? askTools; }
 
 export const teamsSource: SourceAdapter = {
   id: "teams", kind: "teams",
@@ -35,7 +55,7 @@ export const teamsSource: SourceAdapter = {
   async listNew(projectId, since) {
     const url = teamsMcpUrl(projectId)!;
     const chats = brainOf(projectId).teamsChats ?? [];
-    const h = headers();
+    const h = await teamsHeaders(url);
     const names = await discover(url, h);
     const full = (n: string) => `mcp__${TEAMS_SERVER}__${n}`;
     const split = names ? splitTools(names.map(full)) : undefined;
@@ -51,8 +71,9 @@ export const teamsSource: SourceAdapter = {
         allow: split ? split.allow : [`mcp__${TEAMS_SERVER}`],
         deny: split ? split.deny : [],
         guard: readGuard(TEAMS_SERVER, chats),
-        instructions: `Read the messages posted between ${sinceIso} and ${now} in ONLY these Teams chats: ${chats.map((c) => `"${c}"`).join(", ")}. Use only the ${TEAMS_SERVER} read/search tools, and pass the chat in every call (chatId) – calls across all chats are refused. Never send, reply or react. Each note's source_ref is "<chat>/<message id>" with the chat exactly as listed above (notes from any other chat are dropped).`,
+        instructions: `Read the messages posted between ${sinceIso} and ${now} in ONLY these Teams chats: ${chats.map((c) => `"${c}"`).join(", ")}. Use only the ${TEAMS_SERVER} read/search tools, and pass the chat's id in every call – calls across all chats are refused. Tools return the newest messages first and only a limited number: when a call returns as many as its limit, ask again with a higher limit or for the messages before the oldest one you got, until you reached the start of that time. Never send, reply or react. Each note's source_ref is "<chat>/<message id>" with the chat exactly as listed above (notes from any other chat are dropped).`,
         refsWithin: chats,
+        check: async () => { await discover(url, h); },
       },
     };
   },

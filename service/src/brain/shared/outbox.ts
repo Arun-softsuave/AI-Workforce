@@ -35,14 +35,15 @@ export function queueSave(projectId: string, candidates: Candidate[]): number {
 export function outboxSize(projectId: string): number { return readOutbox(projectId).reduce((n, e) => n + e.candidates.length, 0); }
 
 /** Send the waiting saves in order; stops at the first failure (kept for the next try). Returns how many entries went out. */
-export async function replayOutbox(projectId: string, save: (c: Candidate[]) => Promise<unknown>): Promise<{ sent: number; left: number; error?: string }> {
+export async function replayOutbox(projectId: string, save: (c: Candidate[]) => Promise<unknown>): Promise<{ sent: number; left: number; error?: string; status?: number }> {
   const list = readOutbox(projectId);
   let sent = 0;
   let error: string | undefined;
+  let status: number | undefined;
   while (list.length) {
     try { await save(list[0].candidates); list.shift(); sent++; }
-    catch (e: any) { list[0].tries++; error = String(e?.message ?? e); break; }
+    catch (e: any) { list[0].tries++; error = String(e?.message ?? e); status = e?.status; break; }
   }
   write(projectId, list);
-  return { sent, left: list.length, error };
+  return { sent, left: list.length, error, status };
 }

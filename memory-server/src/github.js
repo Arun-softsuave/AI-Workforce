@@ -83,7 +83,10 @@ export class GitHubAuth {
     return this.remember(k, login);
   }
 
-  /** {pull, push} of the token's user in one repository (both false when it cannot see it). */
+  /**
+   * {pull, push} of the token's user in one repository (both false when it cannot see it), and – when it can – GitHub's
+   * permanent id, the current name (a renamed repository answers under its new one) and what a fork was made from.
+   */
   async permission(token, repo) {
     const n = normRepo(repo);
     if (!n) return { pull: false, push: false };
@@ -97,6 +100,8 @@ export class GitHubAuth {
       const push = !!(p.push || p.admin || p.maintain);
       // a PUBLIC repository is readable by every GitHub user: team notes are not, so reading one needs push there
       v = { pull: r.body?.private === false ? push : !!(p.pull || p.triage || push), push };
+      const name = normRepo(r.body?.full_name), source = r.body?.fork ? normRepo(r.body?.source?.full_name) : null;
+      if (v.pull) Object.assign(v, { name: name || n, ...(Number.isInteger(r.body?.id) ? { id: r.body.id } : {}), ...(source ? { source } : {}) });
     } else if (r.status !== 404 && r.status !== 403 && r.status !== 401) throw new GitHubError(503, `GitHub /repos answered ${r.status}`);
     return this.remember(k, v);
   }

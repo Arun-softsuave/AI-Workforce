@@ -550,8 +550,23 @@ export async function main(argv: string[]): Promise<number> {
         const slack = listConnections().some((x) => x.provider === "slack" && x.status === "connected");
         out(json ? { ...c, slackConnected: slack } : c.message, json); return 0;
       }
+      // 3.9.7: sign in to the Teams chat service in the browser (the user's own account; read-only use)
+      if (verb === "login" || verb === "logout") {
+        if (!v39On("brainTeamsLogin")) { out("The Teams sign-in is switched off (workflow.v39.brainTeamsLogin).", json); return 1; }
+        const T = await import("../brain/shared/sources/teamsMcp.js");
+        const M = await import("../connectors/mcpOAuth.js");
+        const url = str(a["teams-mcp-url"]) ?? T.teamsMcpUrl(third);
+        if (!url) { out("No Teams chat service address yet – add --teams-mcp-url <https://…>.", json); return 1; }
+        const svc = T.teamsLoginService(url);
+        if (verb === "logout" || a.relogin) M.forgetMcpLogin(svc);
+        if (verb === "logout") { out("Signed out of the Teams chat service on this computer. The chosen chats are kept; reading waits until you sign in again.", json); return 0; }
+        try {
+          await M.mcpLogin(svc, (u) => console.log(`\nSign in to Teams in your browser (it should open automatically):\n  ${u}\n\nUse the PERSONAL Microsoft account whose chats you want to read (work or school Teams is not supported, and the service may only accept invited people).\nWaiting (up to 10 minutes)...\n`));
+          out("Signed in to Teams. Only the chats you choose are read, and nothing is ever sent.", json); return 0;
+        } catch (e: any) { out(`Teams sign-in failed: ${e.message}\nThis service takes personal Microsoft accounts only, and may need an invite from its admin.`, json); return 1; }
+      }
       const pid = third;
-      if (!pid || !getProject(pid)) { out(pid ? `No project ${pid}.` : "Usage: aiw chats [check] | add <project> [--list] [--teams-mcp-url U] [--teams-chats a,b] [--slack-channels c1,c2] [--no-read] | remove <project> <chat> | pause|resume <project>", json); return 1; }
+      if (!pid || !getProject(pid)) { out(pid ? `No project ${pid}.` : "Usage: aiw chats [check] | login [--relogin] | logout | add <project> [--list] [--teams-mcp-url U] [--teams-chats a,b] [--slack-channels c1,c2] [--no-read] | remove <project> <chat> | pause|resume <project>", json); return 1; }
       if (verb === "pause" || verb === "resume") {
         Ch.setChatsPaused(pid, verb === "pause");
         out(verb === "pause" ? `Paused reading the chats of ${pid} (the choice is kept; aiw chats resume ${pid}).` : `Reading the chats of ${pid} again.`, json); return 0;
@@ -584,6 +599,7 @@ export async function main(argv: string[]): Promise<number> {
         progress("chats", "done", `${pid}: Teams ${brain.teamsChats?.length ?? 0} chat(s), Slack ${brain.slackChannels?.length ?? 0} channel(s)`);
         const lines = [`${pid} now reads Teams ${brain.teamsChats?.length ?? 0} chat(s) and Slack ${brain.slackChannels?.length ?? 0} channel(s) into the brain (read-only; notes are saved automatically).`];
         if (brain.teamsChats?.length && !url) lines.push("No Teams Personal MCP address is set – add it with --teams-mcp-url so the Teams chats can be read.");
+        for (const c of slack) { const why = await (await import("../brain/shared/sources/slack.js")).slackProblem(c); if (why) lines.push(`Slack channel ${c} cannot be read yet: ${why}.`); }
         if (brain.chatsPaused) lines.push(`Reading is paused – aiw chats resume ${pid}.`);
         else if (!a["no-read"]) {
           // one read now; after that the service's brain timer keeps reading
@@ -593,7 +609,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         out(json ? { ok: true, project: pid, brain: { teamsChats: brain.teamsChats, slackChannels: brain.slackChannels, paused: !!brain.chatsPaused }, message: lines.join("\n") } : lines.join("\n"), json); return 0;
       }
-      out("Usage: aiw chats [check] | add <project> | remove <project> <chat> | pause|resume <project>", json); return 1;
+      out("Usage: aiw chats [check] | login | logout | add <project> | remove <project> <chat> | pause|resume <project>", json); return 1;
     }
 
     case "brain": {
@@ -1342,7 +1358,13 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
     fs.mkdirSync(paths.projectDir(pid), { recursive: true });
     audit("user", "project.add", pid, { keys, repo });
     // 3.9.2: join the repository's notes space on the team server with the GitHub sign-in (no prompts; the reason when not)
-    try { const { autoConnect } = await import("../brain/shared/autoConnect.js"); await autoConnect(pid); } catch { /* shown in aiw brain shared status */ }
+    // 3.9.7: and its notes are here at once – the user sees which brain it is and how much the team already knows
+    let brainLine: string | undefined;
+    try {
+      const r = await (await import("../brain/shared/autoConnect.js")).autoConnect(pid);
+      if (r.ok) await (await import("../brain/shared/index.js")).syncProject(pid);
+      brainLine = r.reason;
+    } catch { /* shown in aiw brain shared status */ }
     progress("project", "done", `${pid} → ${keys.join(",") || "no Jira"} · ${repo ?? "no GitHub remote"} · ${abs}`);
     // 21 Nov (E2): the setup gaps (paired backend, cloud keys, CI that only runs on GitHub, Docker / uv, disk) are found
     // now, once – not in the middle of the first ticket. Fast: no agent, no lint or test run (`aiw ready` does those).
@@ -1353,7 +1375,7 @@ async function projectCmd(sub: string | undefined, id: string | undefined, a: Ar
       ready = R.readyText([{ project: pid, items, ok: !items.some((i) => i.state === "fail"), at: new Date().toISOString() }], R.machineReady());
     } catch (e: any) { ready = `The setup check could not run: ${String(e?.message ?? e).slice(0, 200)}`; }
     out({ project: p, warning: clash ? `Jira key(s) also used by project "${clash.id}" – add --jql-extra to split them (e.g. by component).` : undefined,
-      ready, next: `aiw brain onboard ${pid}` }, json);
+      brain: brainLine, ready, next: `aiw brain onboard ${pid}` }, json);
     return 0;
   }
   out("Usage: aiw project add|list|show|set|remove", json);

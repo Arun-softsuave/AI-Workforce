@@ -87,6 +87,8 @@ export async function githubToken(): Promise<string | undefined> {
 
 export class HttpError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
+export interface JoinResult { space: string; repos: string[]; created: boolean; joined: boolean; merged: string[]; notAdded: string[]; migrated: Record<string, number>; notes: number; read: boolean; write: boolean }
+
 export class ServerBackend implements BrainBackend {
   readonly kind = "server" as const;
   /** key: the Bearer value – an invite key, or "gh:<GitHub token>" for GitHub sign-in (3.9.2). */
@@ -95,6 +97,10 @@ export class ServerBackend implements BrainBackend {
   /** 3.9.2: register this space's repositories (and move notes kept under old local project ids into it). */
   async registerSpace(repos: string[], migrateFrom: string[] = []): Promise<{ space: string; repos: string[]; migrated: Record<string, number>; read: boolean; write: boolean }> {
     return this.call("POST", "/spaces/register", { space: this.project, repos, migrateFrom });
+  }
+  /** 3.9.7: ask the server which space these repositories belong to – it joins, creates or merges (memory-server/src/join.js). */
+  async joinSpace(repos: string[], migrateFrom: string[] = []): Promise<JoinResult> {
+    return this.call("POST", "/spaces/join", { repos, migrateFrom });
   }
   /** 3.9.3 (G7): a short-lived (≤ 12 h) read-only view token for the web graph of this space. */
   async viewToken(ttlSec?: number): Promise<{ space: string; token: string; expires: string; path: string }> {

@@ -21,6 +21,17 @@ let fetcher: typeof fetch | undefined;
 /** For tests: replace fetch. */
 export function setSlackFetch(f?: typeof fetch): void { fetcher = f; }
 
+/** 3.9.7: can this channel be read? Undefined when it can, else Slack's reason in plain words (checked once, when it is chosen). */
+export async function slackProblem(channel: string): Promise<string | undefined> {
+  if (!getSecret("slack.botToken")) return "Slack is not connected yet: aiw connect slack (it needs a bot token, usually approved by a workspace admin)";
+  try { await slackRead("conversations.history", { channel, limit: "1" }, fetcher ?? fetch); return undefined; }
+  catch (e: any) {
+    const m = String(e?.message ?? e);
+    return /not_in_channel/.test(m) ? "the bot is not in this channel – invite it there (/invite @<bot name>)" : /channel_not_found/.test(m) ? "Slack does not know this channel id, or the bot may not see it (private channel: invite the bot)"
+      : /missing_scope/.test(m) ? "the bot may not read messages – add the channels:history permission (groups:history for private channels)" : m;
+  }
+}
+
 export const slackSource: SourceAdapter = {
   id: "slack", kind: "slack",
   enabled: (projectId) => !brainOf(projectId).chatsPaused && (brainOf(projectId).slackChannels ?? []).length > 0,

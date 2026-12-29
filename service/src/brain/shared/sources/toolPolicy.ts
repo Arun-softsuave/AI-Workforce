@@ -26,11 +26,15 @@ const CHAT_KEY = /^(chat|chats|chatid|chat_id|chatids|conversation|conversationi
 
 export function chatArgs(input: Record<string, unknown>): string[] {
   const out: string[] = [];
-  for (const [k, v] of Object.entries(input ?? {})) {
-    if (!CHAT_KEY.test(k.replace(/[-\s]/g, ""))) continue;
-    if (typeof v === "string") out.push(v);
-    else if (Array.isArray(v)) out.push(...v.map(String));
-  }
+  // 3.9.7: at any depth – a gateway tool takes the real arguments nested ({action, args: {conversationId}})
+  const walk = (o: unknown, depth: number): void => {
+    if (depth > 6 || !o || typeof o !== "object") return;
+    for (const [k, v] of Object.entries(o)) {
+      if (!Array.isArray(o) && CHAT_KEY.test(k.replace(/[-\s]/g, "")) && (typeof v === "string" || (Array.isArray(v) && v.every((x) => typeof x !== "object")))) out.push(...(Array.isArray(v) ? v.map(String) : [v]));
+      else walk(v, depth + 1);
+    }
+  };
+  walk(input, 0);
   return out;
 }
 
@@ -44,6 +48,8 @@ export function readGuard(server: string, chosen: string[]): (tool: string, inpu
   return (tool, input) => {
     if (!tool.startsWith(`mcp__${server}__`)) return undefined;              // not this source's tool
     if (!isReadTool(tool)) return `Refused: ${tool} is not a read-only tool (the brain reader never sends or changes anything).`;
+    // 3.9.7: a tool that runs other actions by name is refused – its inner call could reach any chat; the named tools do the same
+    if (/(^|_)(query|run|execute|call|invoke|do)$/i.test(tool) || ["action", "code", "tool"].some((k) => k in (input ?? {}))) return `Refused: ${tool} runs other actions – use the named read tools with the chat's id.`;
     const chats = chatArgs(input);
     if (!chats.length) return `Refused: ${tool} must be limited to one of the chosen chats (${[...ok].join(", ") || "none"}) – pass it as chatId (or chat / conversationId). Searches and lists across all chats are not allowed.`;
     const bad = chats.filter((c) => !ok.has(c.trim().toLowerCase()));
@@ -66,8 +72,9 @@ export async function discoverTools(url: string, headers: Record<string, string>
  * A minimal MCP client over streamable HTTP. callTool refuses any tool that is not read-only by name (isReadTool) –
  * used at setup to list the user's chats, never to send.
  */
-export async function mcpSession(url: string, headers: Record<string, string> = {}, f: typeof fetch = fetch, timeoutMs = 10_000): Promise<{ listTools(): Promise<string[]>; callTool(name: string, args: Record<string, unknown>): Promise<string> }> {
+export async function mcpSession(url: string, headers: Record<string, string> = {}, f: typeof fetch = fetch, timeoutMs = 10_000): Promise<{ listTools(): Promise<string[]>; params(tool: string): string[]; callTool(name: string, args: Record<string, unknown>): Promise<string> }> {
   let session: string | undefined;
+  const shapes = new Map<string, string[]>();
   let nextId = 1;
   const rpc = async (body: any): Promise<any> => {
     const ctrl = new AbortController();
@@ -75,7 +82,7 @@ export async function mcpSession(url: string, headers: Record<string, string> = 
     try {
       const r = await f(url, { method: "POST", signal: ctrl.signal, headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers, ...(session ? { "mcp-session-id": session } : {}) }, body: JSON.stringify(body) });
       session = r.headers.get("mcp-session-id") ?? session;
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
       if (body.id === undefined) return undefined;
       if (r.status === 202) return undefined;
       const text = await r.text();
@@ -95,17 +102,20 @@ export async function mcpSession(url: string, headers: Record<string, string> = 
       let cursor: string | undefined;
       for (let page = 0; page < 10; page++) {
         const r = await rpc({ jsonrpc: "2.0", id: nextId++, method: "tools/list", params: cursor ? { cursor } : {} });
-        for (const t of r?.result?.tools ?? []) if (t?.name) names.push(String(t.name));
+        for (const t of r?.result?.tools ?? []) if (t?.name) { names.push(String(t.name)); shapes.set(String(t.name), Object.keys(t.inputSchema?.properties ?? {})); }
         cursor = r?.result?.nextCursor;
         if (!cursor) break;
       }
       return names;
     },
+    params: (tool: string) => shapes.get(tool) ?? [],
     async callTool(name: string, args: Record<string, unknown>) {
       if (!isReadTool(name)) throw new Error(`refused: ${name} is not a read-only tool`);
       const r = await rpc({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } });
       if (r?.error) throw new Error(String(r.error.message ?? "tool call failed"));
-      return (r?.result?.content ?? []).map((c: any) => (c?.type === "text" ? String(c.text) : "")).join("\n");
+      const text = (r?.result?.content ?? []).map((c: any) => (c?.type === "text" ? String(c.text) : "")).join("\n");
+      if (r?.result?.isError) throw new Error(text.slice(0, 300) || `${name} failed`);
+      return text;
     },
   };
 }
@@ -115,7 +125,9 @@ export function parseChatList(text: string): { id: string; title: string }[] {
   const out: { id: string; title: string }[] = [];
   const add = (id: unknown, title: unknown) => { const i = String(id ?? "").trim(); if (i && !out.some((x) => x.id === i)) out.push({ id: i, title: String(title ?? i).trim() || i }); };
   try {
-    const j = JSON.parse(text);
+    // a server may add a line of its own after the data
+    let j: any;
+    try { j = JSON.parse(text); } catch { j = JSON.parse(text.slice(0, Math.max(text.lastIndexOf("]"), text.lastIndexOf("}")) + 1)); }
     const arr = Array.isArray(j) ? j : (j.chats ?? j.items ?? j.value ?? j.results ?? []);
     for (const c of arr) add(c.id ?? c.chatId ?? c.conversationId, c.title ?? c.topic ?? c.name ?? c.displayName);
     if (out.length) return out;

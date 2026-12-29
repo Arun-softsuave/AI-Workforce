@@ -14,10 +14,11 @@ import { readSecure, writeSecure, deleteSecure } from "../core/secureStore.js";
  *   4. tokens are kept encrypted (key in the OS vault) and refreshed automatically.
  * Used for Notion (mcp.notion.com). Jira uses the same flow in atlassianMcp.ts.
  */
-export interface McpService { id: string; label: string; url: string; store: string }
+/** grants: only when the service supports less than the default (sign-in code + renewal). */
+export interface McpService { id: string; label: string; url: string; store: string; grants?: string[] }
 
 const CALLBACK_PORT = Number(process.env.AIW_OAUTH_PORT ?? 47831);
-interface Stored { client?: any; tokens?: any; verifier?: string; redirect?: string }
+interface Stored { client?: any; tokens?: any; tokensAt?: number; verifier?: string; redirect?: string }
 
 const redirectFor = (svc: McpService) => `http://127.0.0.1:${CALLBACK_PORT}/oauth/${svc.id}/callback`;
 
@@ -28,13 +29,13 @@ class Provider implements OAuthClientProvider {
   private save(p: Partial<Stored>) { writeSecure(this.svc.store, { ...this.s, ...p, redirect: this.redirectUrl }); }
   get redirectUrl() { return redirectFor(this.svc); }
   get clientMetadata() {
-    return { client_name: "AI Workforce (local)", redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"],
+    return { client_name: "AI Workforce (local)", redirect_uris: [this.redirectUrl], grant_types: this.svc.grants ?? ["authorization_code", "refresh_token"],
       response_types: ["code"], token_endpoint_auth_method: "none" } as any;
   }
   clientInformation() { const s = this.s; return s.redirect === this.redirectUrl ? s.client : undefined; }   // registered for this redirect only
   saveClientInformation(c: any) { this.save({ client: c }); }
   tokens() { return this.s.tokens; }
-  saveTokens(t: any) { this.save({ tokens: t }); }
+  saveTokens(t: any) { this.save({ tokens: t, tokensAt: Date.now() }); }
   redirectToAuthorization(url: URL) {
     if (!this.interactive) throw new Error(`${this.svc.label} sign-in expired – run \`aiw connect ${this.svc.id}\` to sign in again`);
     this.authUrl = url;
@@ -45,6 +46,20 @@ class Provider implements OAuthClientProvider {
 
 export const hasMcpLogin = (svc: McpService) => !!readSecure<Stored>(svc.store)?.tokens;
 export const forgetMcpLogin = (svc: McpService) => { deleteSecure(svc.store); shared.delete(svc.id); };
+
+/**
+ * 3.9.7: the access token for code that talks to the service itself (a reader session gets it as a header). Undefined when
+ * not signed in or when the sign-in ran out and cannot be renewed. Never logged or shown.
+ */
+export async function mcpAccessToken(svc: McpService): Promise<string | undefined> {
+  const s = readSecure<Stored>(svc.store);
+  const t = s?.tokens;
+  if (!t?.access_token) return undefined;
+  if (!t.expires_in || Date.now() < (s!.tokensAt ?? 0) + (Number(t.expires_in) - 60) * 1000) return t.access_token;
+  if (!t.refresh_token) return undefined;
+  try { const o = await open(svc, false); await o.client.connect(o.transport); await o.client.close(); } catch { return undefined; }   // connecting renews it
+  return readSecure<Stored>(svc.store)?.tokens?.access_token;
+}
 
 async function open(svc: McpService, interactive: boolean) {
   const provider = new Provider(svc, interactive);
@@ -80,7 +95,8 @@ function waitForCallback(svc: McpService, authUrl: string, onUrl: (url: string) 
       const code = u.searchParams.get("code");
       const err = u.searchParams.get("error_description") ?? u.searchParams.get("error");
       const esc = (s: string) => s.replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]!));
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      // closed after the answer: a kept-open connection would send the next sign-in to this finished listener
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
       res.end(`<html><body style="font-family:system-ui;padding:40px"><h2>${code ? `Signed in to ${esc(svc.label)} ✔` : "Sign-in failed"}</h2><p>${code ? "You can close this tab and return to Claude Code." : esc(String(err ?? "No code received"))}</p></body></html>`);
       clearTimeout(timer); server.close();
       if (code) resolve(code); else reject(new Error(`${svc.label} sign-in failed: ${err ?? "no code"}`));

@@ -168,8 +168,11 @@ test("path traversal and bad space names are rejected", async () => {
 test("register migrates a local project's notes into the space once (ids kept, project rewritten)", async () => {
   const s = await call("POST", "/save", [note({ project: "legacy-proj", subject: "db", claim: "Use Postgres" })], `Bearer ${adminKey}`);
   const id = s.body.results[0].id;
-  // a reader cannot migrate
-  assert.equal((await call("POST", "/spaces/register", { space: "acme__api", repos: ["acme/api"], migrateFrom: ["legacy-proj"] }, ghAuth("tok-reader"))).status, 403);
+  // a reader joins but moves nothing (3.9.7: it used to be refused, which kept read-only people out altogether)
+  const reader = await call("POST", "/spaces/register", { space: "acme__api", repos: ["acme/api"], migrateFrom: ["legacy-proj"] }, ghAuth("tok-reader"));
+  assert.equal(reader.status, 200);
+  assert.deepEqual(reader.body.migrated, {});
+  assert.ok(existsSync(join(vault, "legacy-proj")));
   const r = await call("POST", "/spaces/register", { space: "acme__api", repos: ["acme/api"], migrateFrom: ["legacy-proj", "acme__web", "../x"] }, ghAuth("tok-writer"));
   assert.equal(r.status, 200);
   assert.deepEqual(r.body.migrated, { "legacy-proj": 1 });

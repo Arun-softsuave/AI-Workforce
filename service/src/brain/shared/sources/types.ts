@@ -25,6 +25,8 @@ export interface McpGrant {
   instructions: string;
   /** 3.9.1: a note is kept only when its source_ref names one of these (the chosen chats) – checked in code. */
   refsWithin?: string[];
+  /** 3.9.7: called after the session; throws when the source stopped answering (its messages count as unread). */
+  check?: () => Promise<void>;
 }
 
 export interface SourceBatch { items: SourceItem[]; cursor: string; mcp?: McpGrant }

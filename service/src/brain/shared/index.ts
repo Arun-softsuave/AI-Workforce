@@ -39,15 +39,16 @@ export async function saveTeamNotes(projectId: string, candidates: Candidate[], 
   if (droppedSecrets) logger.warn("shared brain: dropped notes that looked like they contain a secret", { project: projectId, count: droppedSecrets });
   if (!clean.length) return { saved: false, queued: 0, droppedSecrets };
   try {
-    await replayOutbox(projectId, (c) => be.save(c)).then((r) => { if (r.error) throw new Error(r.error); });
+    await replayOutbox(projectId, (c) => be.save(c)).then((r) => { if (r.error) throw Object.assign(new Error(r.error), { status: r.status }); });
     const result = await saveBatches(be, clean);
-    upAgain(projectId, "server");
+    upAgain(projectId, "server"); upAgain(projectId, READ_ONLY);
     if (result.commit) { try { setMeta(`brain.lastCommit.${projectId}`, result.commit); } catch { /* no db */ } }
     await syncCache(projectId, be).catch(() => {});
     return { saved: true, queued: 0, result, droppedSecrets: droppedSecrets + (result.droppedSecrets ?? 0) };
   } catch (e: any) {
     const queued = queueSave(projectId, clean);
-    await alertDown(projectId, "server", String(e?.message ?? e));
+    if (e?.status === 403) await alertDown(projectId, READ_ONLY, String(e?.message ?? e));
+    else await alertDown(projectId, "server", String(e?.message ?? e));
     // the notes are still visible to this computer's tickets until the sync
     mergeIntoCache(projectId, clean.map((c, i) => pendingNote(projectId, c, i)));
     return { saved: false, queued, droppedSecrets, error: String(e?.message ?? e) };
@@ -81,10 +82,13 @@ function pendingNote(projectId: string, c: Candidate, i: number): Note {
 }
 
 /** Replay the outbox and refresh the cache. */
-export async function syncProject(projectId: string, be: BrainBackend = backendFor(projectId)): Promise<{ ok: boolean; sent: number; left: number; changed: number; total: number; error?: string }> {
+export async function syncProject(projectId: string, be: BrainBackend = backendFor(projectId)): Promise<{ ok: boolean; sent: number; left: number; changed: number; total: number; error?: string; readOnly?: boolean }> {
   try {
     const r = await replayOutbox(projectId, (c) => be.save(c));
-    if (r.error) throw new Error(r.error);
+    // 3.9.7: someone who may only read still gets everybody's notes – their own wait here until they may write
+    const readOnly = r.status === 403;
+    if (r.error && !readOnly) throw new Error(r.error);
+    if (readOnly) await alertDown(projectId, READ_ONLY, String(r.error)); else if (r.sent) upAgain(projectId, READ_ONLY);
     // drop the pending placeholders: the real notes arrive through the changes feed
     if (!r.left) dropPending(projectId);
     // 3.9.6: remember when the server says this person may no longer read the space (the viewer then hides its notes)
@@ -94,7 +98,7 @@ export async function syncProject(projectId: string, be: BrainBackend = backendF
     // 3.9.3 (G2): the local knowledge files become views of the shared brain
     // 3.9.4 (B2): with brainViews the files are regenerated from the WHOLE cache on every sync (not only what changed)
     try { const { materialize } = await import("./project.js"); await materialize(projectId, { all: v39On("brainViews") }); } catch (e: any) { logger.warn("shared brain: local refresh failed", { project: projectId, error: e?.message }); }
-    return { ok: true, sent: r.sent, left: r.left, changed: s.changed, total: s.total };
+    return { ok: true, sent: r.sent, left: r.left, changed: s.changed, total: s.total, ...(readOnly ? { readOnly } : {}) };
   } catch (e: any) {
     await alertDown(projectId, "server", String(e?.message ?? e));
     return { ok: false, sent: 0, left: outboxSize(projectId), changed: 0, total: cacheNotes(projectId).length, error: String(e?.message ?? e) };
@@ -109,6 +113,15 @@ export async function brainSearch(projectId: string, q: string, limit = 8): Prom
 }
 
 // ---------------------------------------------------------------------------- M10: one alert per outage
+
+/** 3.9.7: alertDown's "what" when the server refuses this person's notes (no push access), and when Teams needs a sign-in. */
+export const READ_ONLY = "read-only";
+const ALERTS: Record<string, { title: (p: string) => string; body: (error: string) => string }> = {
+  [READ_ONLY]: { title: (p) => `Shared brain: you can read ${p}'s notes, not add to them`,
+    body: () => "Adding notes needs push access to the project's GitHub repository. You still get everyone's notes; yours stay on this computer and are sent if you get access. You get this message once." },
+  "teams-sign-in": { title: (p) => `Teams chats: please sign in again (${p})`,
+    body: () => "The sign-in for reading your chosen Teams chats has ended. Run /aiw-chats in Claude Code (or: aiw chats login). Reading waits and then continues where it stopped, so no messages are missed. You get this message once." },
+};
 
 const downKey = (projectId: string, what: string) => `brain.down.${projectId}.${what}`;
 
@@ -128,7 +141,9 @@ export async function alertDown(projectId: string, what: string, error: string):
   if (!v39On("brainControls")) return false;
   try {
     const { notify } = await import("../../notify/router.js");
-    await notify({ kind: "connector_problem", title: `Shared brain: ${what} unreachable (${projectId})`,
+    const own = ALERTS[what];
+    if (own) await notify({ kind: "connector_problem", title: own.title(projectId), body: own.body(error), dedupeKey: `${projectId}.${what}` });
+    else await notify({ kind: "connector_problem", title: `Shared brain: ${what} unreachable (${projectId})`,
       body: `${error.slice(0, 200)}\nNotes are kept on this computer and sent when it is back. You get no more messages about this until it recovers.`, dedupeKey: `${projectId}.${what}` });
   } catch { /* best effort */ }
   return true;

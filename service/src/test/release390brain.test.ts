@@ -442,7 +442,7 @@ test("M11 setup: URL + hidden key into the OS vault (never YAML), chats chosen, 
   process.env.AIW_V39_OFF = "brainSetup";
   try { assert.equal((await sharedSetup("pb2", {}, io)).ok, false); } finally { delete process.env.AIW_V39_OFF; }
   const onb = fs.readFileSync(path.join(ROOT, "skills", "aiw-onboarding", "SKILL.md"), "utf8");
-  assert.match(onb, /Shared brain \(optional\)/); assert.match(onb, /aiw brain shared setup/);
+  assert.match(onb, /\*\*Shared brain\*\* – automatic/); assert.match(onb, /aiw brain shared status/);
   assert.match(fs.readFileSync(path.join(SRC, "cli", "main.ts"), "utf8"), /sub === "shared"/);
   upsertProject({ ...getProject("pb2")!, brain: { backend: "local", teamsChats: [], slackChannels: [] } });
 });

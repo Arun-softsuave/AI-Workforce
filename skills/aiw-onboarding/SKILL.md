@@ -101,7 +101,10 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
    `aiw chats check --json`: `disabled` → say it is switched off and go on (the step is skipped by itself);
    `configured` → say "Your team's chats are already being read into the brain" (the step is done).
    Otherwise options: *Choose chats now (Recommended)* · *Skip for now*.
-   - Choose → follow the aiw-chats skill's picker for each project in `missing` (Teams chats from the Teams Personal MCP;
+   - Choose → when `teamsSignedIn` is false, first run `aiw chats login` in the background (a browser page opens; the URL is printed
+     too). Say before: use the PERSONAL Microsoft account whose chats should be read; work or school Teams is not supported, and
+     the service may only accept invited people. Slack needs a bot token (often approved by a workspace admin) and the bot invited
+     to the channel. Then follow the aiw-chats skill's picker for each project in `missing` (Teams chats from the Teams Personal MCP;
      Slack channels too when `slackConnected`), then `aiw chats add <project> --teams-chats … [--slack-channels …]`
      saves them, starts the reader and reads once. With no project yet: `aiw setup skip chats --reason "no project yet"`, then offer the picker again right after step 8.
    - Skip → `aiw setup skip chats`, and tell the user they can do it later with `/aiw-chats`.
@@ -109,7 +112,7 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
 8. **Projects** – discover and OFFER options:
    - Jira projects (list them via the Jira connection) and GitHub repos (`gh repo list` / the GitHub connection), and local clones found on disk.
    - Several repos for one Jira project (backend + frontend)? Offer *One product, several repos (Recommended when the Jira project is shared)* →
-     add each repo with the same `--group <name>`; triage decides backend / frontend / both per ticket.
+     add each repo with the same `--group <name>` (also makes sure they share one brain); triage decides backend / frontend / both per ticket.
    - Autonomy options: *plan – approve the plan before any code (Recommended)* · *prepare – approve before any PR* · *observe – notify only*.
    `aiw project add --id <id> --path "<clone>" --jira-keys <KEY> [--group <name>] --roles <ids> --autonomy <level>`
    If the repo isn't cloned locally, offer to clone it first.
@@ -139,17 +142,18 @@ Run the `aiw` CLI with Bash. If `aiw` is not on PATH, use `node "<plugin root>/s
     *Looks right – confirm (Recommended)* · *I'll review the files first* · *Something is wrong (tell me)*. Confirm with `aiw brain confirm <project>`.
     Mention the Handbook lives in `<repo>/.ai-workforce/knowledge/` (uncommitted; commit it to share with the team).
 
-10a. **Shared brain (optional)** – one sentence: when several developers each run AI Workforce on the same project, a
-    shared brain keeps what the TEAM decided (in Teams chats, Slack channels, call transcripts and ticket retrospectives)
-    so every developer's AI uses it and nobody is asked twice. Ask: *Set it up now* · *Later (Recommended if you work alone)*.
-    If now, per project ask where the notes live: *a team memory server* (someone on the team runs `aiw-memory-server`;
-    they give you the URL and an API key from `aiw-memory-server invite <you>`) · *a shared private git repository* ·
-    *only this computer*. Then run in a terminal (the key is typed hidden there, never in this chat):
-    `aiw brain shared setup <project>` – it asks the URL, the key, the Teams Personal MCP address and which chats to read
-    (from the list the MCP shows), the Slack channel ids, and once whether confirmed code knowledge may be shared in
-    `.claude/aiw/` with ticket PRs (this is asked once and never again). Notes are saved automatically – no
-    confirmation; wrong ones are fixed in Teams with "brain wrong <words>" or "brain undo last". Check with
-    `aiw brain shared status`. Tell the user the team should know their chosen chats are summarised.
+10a. **Shared brain** – automatic, nothing to choose: each project has ONE brain for the whole team (frontend and backend
+    together). `aiw project add` already asked the brain server with the user's GitHub sign-in: a brain that knows one of the
+    project's repositories is joined, and only when there is none a new one is created. Run `aiw brain shared status` and
+    say in one line what it reports per project:
+    - "joined the project's existing brain (N notes)" → the team's knowledge is here already.
+    - "a new one was created" → they are the first; teammates who add the same repository join it by themselves.
+    - "no shared brain for this project yet" → they have read-only access and nobody with push access has joined yet; it joins by itself later.
+    - "cannot open any of these repositories" → the GitHub account signed in here has no access: `aiw connect github` with the right account.
+    - "could not decide" → the server or GitHub was not reachable; it is tried again automatically, nothing is lost.
+    Do NOT offer `aiw brain shared setup` here: it is only for a team with its own server or git repository, and it turns
+    the automatic joining off for that project. Notes are saved automatically – no confirmation; wrong ones are fixed in Teams
+    with "brain wrong <words>" or "brain undo last". Tell the user the team should know their chosen chats are summarised.
 
 10b. **Team conventions** – `aiw conventions detect <project>` for each project (also runs during Brain onboarding). Show the summary:
     base branch (from where PRs actually go), branch and commit style, instruction files (CLAUDE.md, AGENTS.md, CONTRIBUTING…), PR template,

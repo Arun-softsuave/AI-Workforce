@@ -36,8 +36,9 @@ if (cmd === "invite") {
 } else if (cmd === "serve") {
   const port = Number(a.port || process.env.PORT || 8787);
   const host = a.host || "127.0.0.1";
-  const { server } = await createMemoryServer({ vault: vaultDir, ...(a["no-watch"] ? { watch: false } : {}) });
-  if (a["backup-dir"]) scheduleBackups(vaultDir, a["backup-dir"] === "true" ? `${vaultDir}-backups` : resolve(a["backup-dir"]));
+  const backupDir = a["backup-dir"] && a["backup-dir"] !== "true" ? resolve(a["backup-dir"]) : `${vaultDir}-backups`;
+  const { server } = await createMemoryServer({ vault: vaultDir, backupDir, ...(a["no-watch"] ? { watch: false } : {}) });
+  if (a["backup-dir"]) scheduleBackups(vaultDir, backupDir);
   server.listen(port, host, () => console.log(`aiw-memory-server listening on http://${host}:${port} (vault ${vaultDir})`));
   const stop = () => server.close(() => process.exit(0));
   process.on("SIGINT", stop); process.on("SIGTERM", stop);
